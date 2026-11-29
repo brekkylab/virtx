@@ -127,11 +127,15 @@ async fn step_further(
             image.set_config(Some(config));
             return Ok(());
         }
-        // Relative to the one before, as a Dockerfile's is.
+        // Relative to the one before, or to the root where the config names none, as a
+        // Dockerfile's is.
         Step::Workdir(dir) => {
-            let dir = match config.working_dir() {
-                Some(at) if !dir.starts_with('/') => format!("{}/{dir}", at.trim_end_matches('/')),
-                _ => dir.clone(),
+            let dir = match dir.starts_with('/') {
+                true => dir.clone(),
+                false => {
+                    let at = config.working_dir().as_deref().unwrap_or("/");
+                    format!("{}/{dir}", at.trim_end_matches('/'))
+                }
             };
             config.set_working_dir(Some(dir));
             image.set_config(Some(config));
@@ -339,6 +343,41 @@ mod tests {
         .unwrap();
         let config = image.config().clone().unwrap();
         assert_eq!(config.working_dir().as_deref(), Some("/srv"));
+    }
+
+    /// A relative `WORKDIR` over a config that names no working directory, or names the root
+    /// or an empty one, is under the root.
+    #[tokio::test]
+    async fn a_relative_workdir_over_no_working_directory_is_under_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("images")).unwrap();
+        let spec = MachineSpec {
+            vcpus: 1,
+            ram_mib: 512,
+            gpu: false,
+            gpu_memory_mib: None,
+            network: false,
+        };
+        for before in [None, Some(""), Some("/")] {
+            let mut image = ImageConfiguration::default();
+            let mut config = image.config().clone().unwrap_or_default();
+            config.set_working_dir(before.map(str::to_owned));
+            image.set_config(Some(config));
+            let step = Step::Workdir("left".into());
+            build_step(
+                &store,
+                &mut image,
+                &mut Vec::new(),
+                &step,
+                &[],
+                &spec,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let config = image.config().clone().unwrap();
+            assert_eq!(config.working_dir().as_deref(), Some("/left"), "{before:?}");
+        }
     }
 
     /// Each step is kept after the base's history, as its instruction and with no layer of

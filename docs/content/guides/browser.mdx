@@ -16,7 +16,7 @@ The commands share one browser, with its tabs and sign-ins, until `browser close
 `snapshot -i` lists what on the page can be clicked or typed into, each with a ref such as `@e2` for the next command to act on.
 
 <Tabs syncKey="lang">
-<TabItem label="Python">
+<TabItem label="Python" icon="seti:python">
 
 ```python
 sandbox = await client.create_sandbox("alpine:latest", abins=["browser"])
@@ -32,7 +32,7 @@ await browser("close")
 ```
 
 </TabItem>
-<TabItem label="Node.js">
+<TabItem label="Node.js" icon="node">
 
 ```js
 const sandbox = await client.createSandbox('alpine:latest', { abins: ['browser'] })
@@ -47,7 +47,7 @@ await browser('close')
 ```
 
 </TabItem>
-<TabItem label="Rust">
+<TabItem label="Rust" icon="seti:rust">
 
 ```rust
 let args = SandboxCreateArgs::new("alpine:latest").abin("browser");
@@ -84,7 +84,7 @@ Pages outside the sandbox need its `network` on, as it is by default.
 This opens Wikipedia in a window and searches it for meerkats:
 
 <Tabs syncKey="lang">
-<TabItem label="Python">
+<TabItem label="Python" icon="seti:python">
 
 ```python
 from virtx import PortForwarder, Stdout
@@ -109,13 +109,13 @@ for cmd in [
 ]:
     await sandbox.exec(["sh", "-c", cmd]).complete(print=True)
 
-with PortForwarder.open(client, sandbox.ports[0]) as forwarder:
-    print(f"vnc://{forwarder.address}")
+with await PortForwarder.open(sandbox, 5900) as forwarder:
+    print(f"vnc://{forwarder.local}")
     input("Press Enter to stop watching")
 ```
 
 </TabItem>
-<TabItem label="Node.js">
+<TabItem label="Node.js" icon="node">
 
 ```js
 const readline = require('node:readline/promises')
@@ -141,8 +141,8 @@ for (const cmd of [
   await sandbox.exec(['sh', '-c', cmd]).complete({ print: true })
 }
 
-const forwarder = PortForwarder.open(client, sandbox.ports[0])
-console.log(`vnc://${forwarder.address}`)
+const forwarder = await PortForwarder.open(sandbox, 5900)
+console.log(`vnc://${forwarder.local}`)
 const prompt = readline.createInterface({ input: process.stdin, output: process.stdout })
 await prompt.question('Press Enter to stop watching')
 prompt.close()
@@ -150,7 +150,7 @@ forwarder.close()
 ```
 
 </TabItem>
-<TabItem label="Rust">
+<TabItem label="Rust" icon="seti:rust">
 
 ```rust
 let args = SandboxCreateArgs::new("alpine:latest")
@@ -177,8 +177,8 @@ for cmd in [
     sandbox.exec(&SandboxExecArgs::new(["sh", "-c", cmd])).complete(true).await?;
 }
 
-let forwarder = PortForwarder::open(&client, &sandbox.info().ports[0])?;
-println!("vnc://{}", forwarder.address());
+let forwarder = PortForwarder::open(&sandbox, 5900, PortSide::Sandbox, None).await?;
+println!("vnc://{}", forwarder.local());
 println!("Press Enter to stop watching");
 std::io::stdin().read_line(&mut String::new())?;
 ```

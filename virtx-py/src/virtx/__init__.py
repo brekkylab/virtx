@@ -1,7 +1,7 @@
 """A virtx client for Python, over the C ABI of ``libvirtx_core``.
 
 The client is not compiled into this package: ``libvirtx_core`` is opened at run time, from the
-path given to ``load``, or ``$VIRTX_CORE_LIB``, or the copy a wheel carries beside these files,
+path given to ``load``, or ``$VIRTX_CORE_LIB``, or the copy installed beside these files,
 or the system loader's search for its file name. So every module in a process can make its
 requests through the one library, and hand a ``Client`` between them as the ``VirtxClient*`` it
 is, with ``Client.as_raw``, ``Client.into_raw`` and ``Client.from_raw``.
@@ -27,12 +27,10 @@ known by its id or name is had with ``get_sandbox``, ``find_sandbox``, ``get_vol
 A project is answered as a ``Project``, carrying its client the same way: its members, and its
 removal. What is in it, a client reaches in the project ``Client.set_project`` names.
 
-A sandbox's port, a number or a ``PortSpec``, is reached at the ``url`` ``create_sandbox``
-answered for it, the one place it is given: a TCP one through a ``PortForwarder`` opened over a
-client with the port ``create_sandbox`` answered, or its ``url``, an address on this machine's
-loopback; an HTTP one by a browser. A port of a sandbox got again carries no ``url``, and a
-forwarder refuses it. What the library warns of, such as a forwarded connection that reached
-nothing, the ``virtx`` logger logs.
+A sandbox's port, a number or a ``PortSpec``, is on one side of it: in the sandbox, reached on
+this machine, or on local, this machine's, reached by its processes at ``10.0.2.2``. Either is
+forwarded by a ``PortForwarder``, opened with the sandbox and the port. What the library warns
+of, such as a forwarded connection that reached nothing, the ``virtx`` logger logs.
 """
 
 from ._library import LIBRARY_ENV, Source, VirtxError, library_path, load
@@ -58,9 +56,10 @@ from .image import (
     image_name,
 )
 from .job import LogEntry, StartedJob, Truncated
-from .portforward import PortForwarder
+from .port_forward import PortForwarder
 from .project import Project, ProjectMemberListOutputItem, Role
 from .sandbox import (
+    PortSide,
     PortSpec,
     Sandbox,
     SandboxJob,
@@ -115,6 +114,7 @@ __all__ = [
     "OnedriveSource",
     "Output",
     "PortForwarder",
+    "PortSide",
     "PortSpec",
     "Progress",
     "Project",

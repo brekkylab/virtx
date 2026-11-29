@@ -417,7 +417,8 @@ const NEW_ROOT: &str = "/newroot";
 
 /// Build the root the commands run in and step into it: the upper disk overlaid on the lower,
 /// the kernel's filesystems, the resolver named on the overlay, and over it each share where
-/// it was asked. Then stand in the working directory asked, made where the root has none.
+/// it was asked. Then stand in the working directory asked, made where the root has none, or
+/// in the root where it cannot be.
 ///
 /// libkrun's init stays PID 1 on the boot root it started this from, which is where it tells
 /// the host how the machine ended.
@@ -501,13 +502,30 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
         mount(Some(tag), at, Some("virtiofs"), 0, None)?;
     }
     // An image's config may name a directory none of its layers has, as a build leaves the
-    // one its last `WORKDIR` names when no `RUN` comes after.
-    fs::DirBuilder::new()
+    // one its last `WORKDIR` names when no `RUN` comes after. Made once the shares are
+    // mounted, as runc makes a container's, so one under a volume's mount point is made in
+    // the volume. One that cannot be made or stood in -- a file in its place, a read-only
+    // volume -- leaves the agent in the root rather than failing the boot, which would leave a
+    // sandbox none of whose jobs could reach its disk to put it right. Why goes to the kernel's
+    // log, which `dmesg` reads in the guest: the host keeps a booting machine's console only to
+    // tell why one did not start, and this agent's stderr goes nowhere.
+    if let Err(e) = fs::DirBuilder::new()
         .recursive(true)
         .mode(0o755)
         .create(&asked.workdir)
         .and_then(|()| std::env::set_current_dir(&asked.workdir))
-        .map_err(|e| io::Error::new(e.kind(), format!("standing in {}: {e}", asked.workdir)))
+    {
+        let said = format!(
+            "<4>{}: standing in {}: {e}; in / instead\n",
+            env!("CARGO_BIN_NAME"),
+            asked.workdir
+        );
+        let _ = File::options()
+            .write(true)
+            .open("/dev/kmsg")
+            .and_then(|mut kmsg| kmsg.write_all(said.as_bytes()));
+    }
+    Ok(())
 }
 
 /// The guest's one virtio-net interface, which the kernel names first.

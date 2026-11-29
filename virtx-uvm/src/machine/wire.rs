@@ -51,7 +51,7 @@ pub struct MachineInfo {
     /// The guest's network interface, on a machine with one.
     pub network: Option<GuestNetwork>,
     /// Where the agent, and so every command, stands: made where the root has no such
-    /// directory.
+    /// directory, and the root in its place where it cannot be made.
     pub workdir: String,
 }
 

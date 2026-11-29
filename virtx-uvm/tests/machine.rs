@@ -2217,14 +2217,14 @@ async fn a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config(home:
     close(sandbox).await;
 }
 
-/// A sandbox of an image whose config names a working directory none of its layers has stands
-/// there, in a directory made as its machine boots.
-async fn a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it(home: Home) {
+/// [`small`], of [`ALPINE`] stored again with `dir` as its config's working directory and its
+/// layers as they are.
+fn small_working_in(home: &Home, dir: &str) -> SandboxCreateArgs {
     let alpine: Reference = ALPINE.parse().unwrap();
     let alpine = home.images.get_tag(&alpine).unwrap().unwrap();
     let (mut image, layers) = home.images.get_image(&alpine).unwrap().unwrap();
     let mut config = image.config().clone().unwrap_or_default();
-    config.set_working_dir(Some("/made/here".into()));
+    config.set_working_dir(Some(dir.into()));
     image.set_config(Some(config));
     let image = home.images.insert_image(&image, &layers).unwrap();
 
@@ -2232,7 +2232,15 @@ async fn a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it
     args.image = ImageName::Digest {
         digest: image.to_string(),
     };
-    let sandbox = home.sandbox(&args, None).await;
+    args
+}
+
+/// A sandbox of an image whose config names a working directory none of its layers has stands
+/// there, in a directory made as its machine boots.
+async fn a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it(home: Home) {
+    let sandbox = home
+        .sandbox(&small_working_in(&home, "/made/here"), None)
+        .await;
     let ask = "pwd; stat -c %a . ..";
     let (lines, code) = run(&sandbox, &["sh", "-c", ask], None).await.unwrap();
     assert_eq!(
@@ -2240,6 +2248,51 @@ async fn a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it
         (vec!["/made/here".into(), "755".into(), "755".into()], 0)
     );
     close(sandbox).await;
+}
+
+/// A sandbox whose job left a file where its working directory was boots again standing in the
+/// root, and its guest's kernel log says why.
+async fn a_sandbox_whose_working_directory_cannot_be_made_stands_in_the_root(home: Home) {
+    let sandbox = home
+        .sandbox(
+            &small_working_in(&home, "/w"),
+            Some(Duration::from_millis(500)),
+        )
+        .await;
+    let replace = ["sh", "-c", "cd / && rm -rf /w && touch /w"];
+    assert_eq!(run(&sandbox, &replace, None).await.unwrap().1, 0);
+    until("parked", || sandbox.up_since().is_none()).await;
+    let ask = "pwd; dmesg | grep -o 'virtx-uvm-guest: .*'";
+    let (lines, code) = run(&sandbox, &["sh", "-c", ask], None).await.unwrap();
+    let why = "virtx-uvm-guest: standing in /w: File exists (os error 17); in / instead";
+    assert_eq!((lines, code), (vec!["/".into(), why.into()], 0));
+    close(sandbox).await;
+}
+
+/// An image's working directory under a volume's mount point is made in the volume, which keeps
+/// it; under a read-only mount, where it cannot be made, the sandbox stands in the root.
+async fn an_image_s_working_directory_under_a_volume_is_made_in_the_volume(home: Home) {
+    let volume = home.volumes.create("data").unwrap();
+    let image = small_working_in(&home, "/data/app");
+    let mounting = |readonly| SandboxCreateArgs {
+        volumes: vec![SandboxVolume {
+            volume: "data".into(),
+            path: "/data".into(),
+            readonly,
+        }],
+        ..image.clone()
+    };
+    let reader = home.sandbox(&mounting(true), None).await;
+    let stood = run(&reader, &["pwd"], None).await.unwrap();
+    assert_eq!(stood, (vec!["/".into()], 0));
+    close(reader).await;
+    assert!(!volume.files().join("app").exists());
+
+    let writer = home.sandbox(&mounting(false), None).await;
+    let stood = run(&writer, &["pwd"], None).await.unwrap();
+    assert_eq!(stood, (vec!["/data/app".into()], 0));
+    close(writer).await;
+    assert!(volume.files().join("app").is_dir());
 }
 
 async fn a_sandbox_s_machine_has_the_cpus_and_memory_asked_for(home: Home) {
@@ -3253,6 +3306,8 @@ fn main() -> ExitCode {
         a_sandbox_s_port_on_local_is_reached_while_it_is_taken,
         a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config,
         a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it,
+        a_sandbox_whose_working_directory_cannot_be_made_stands_in_the_root,
+        an_image_s_working_directory_under_a_volume_is_made_in_the_volume,
         a_sandbox_s_machine_has_the_cpus_and_memory_asked_for,
         a_guest_whose_memory_reaches_past_4_gib_sets_aside_no_bounce_buffer,
         a_sandbox_s_sync_flushes_its_disk,

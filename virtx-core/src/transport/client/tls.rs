@@ -16,6 +16,14 @@ use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
 pub(super) async fn serve(
     router: axum::Router,
 ) -> (String, reqwest::Certificate, Arc<AtomicUsize>) {
+    serve_streams(router, 128).await
+}
+
+/// [`serve`], each HTTP/2 connection held to `streams` at once.
+pub(super) async fn serve_streams(
+    router: axum::Router,
+    streams: u32,
+) -> (String, reqwest::Certificate, Arc<AtomicUsize>) {
     let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
     let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -44,7 +52,9 @@ pub(super) async fn serve(
                 let Ok(stream) = acceptor.accept(stream).await else {
                     return;
                 };
-                let _ = auto::Builder::new(TokioExecutor::new())
+                let mut builder = auto::Builder::new(TokioExecutor::new());
+                builder.http2().max_concurrent_streams(streams);
+                let _ = builder
                     .serve_connection_with_upgrades(
                         TokioIo::new(stream),
                         TowerToHyperService::new(router),

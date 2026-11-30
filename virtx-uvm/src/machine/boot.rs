@@ -75,8 +75,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use krun::{
-    BalloonDevice, BlockDevice, ConsoleDevice, DiskFormat, FreePageReportingMode, FsDevice,
-    FsOverlay, MmioDeviceManager, Payload, RngDevice, VmmBuilder,
+    AttachContext, AttachDevice, BalloonDevice, BlockDevice, ConsoleDevice, DiskFormat,
+    FreePageReportingMode, FsDevice, FsOverlay, MmioDeviceManager, Payload, RngDevice, VmmBuilder,
+    VmmError,
 };
 use oci_spec::image::Config;
 use serde::{Deserialize, Serialize};
@@ -429,10 +430,11 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
         devices.add(gpu::device(machine.spec.gpu_memory_mib)?);
     }
 
-    // The whole of what having neither is: no device -- see `net`.
-    // Given something for an `Outward` this process has none of, its flows would go undecided.
-    if machine.spec.network && machine.spec.outward.is_some() && crate::outward::outward().is_none()
-    {
+    if crate::outward::undecided(
+        machine.spec.network,
+        machine.spec.outward.as_ref(),
+        crate::outward::outward().is_some(),
+    ) {
         return Err(Error::io(
             "deciding the machine's flows",
             io::Error::other(
@@ -440,6 +442,10 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
             ),
         ));
     }
+    if machine.spec.network {
+        devices.add(ToldOnStop);
+    }
+    // The whole of what having neither is: no device -- see `net`.
     if machine.spec.network || !published.is_empty() || machine.client_ports.is_some() {
         devices.add(net::device(
             machine.spec.network,
@@ -580,11 +586,18 @@ pub(super) unsafe fn hold(ctrlin: u64, ctrlout: u64) -> File {
 
 /// How many of what the embedder's code told may wait to be written to the host.
 const TOLD_WAITING: usize = 1024;
+/// How long a machine stopping waits for what it was told to be written to the host.
+const TOLD_ON_STOP: Duration = Duration::from_millis(500);
+
+/// How many of what the embedder's code told are queued and not yet written to the host.
+static TOLD_UNSENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Tell the host what the embedder's code in this process told it, from a thread of its own, so
 /// the network's thread that told it never waits on the host reading: dropped while
-/// [`TOLD_WAITING`] wait already, and lost where it is not a machine's process.
+/// [`TOLD_WAITING`] wait already, and lost where it is not a machine's process. What waits as
+/// the machine stops is written first, for up to [`TOLD_ON_STOP`] ([`ToldOnStop`]).
 pub(crate) fn tell_host(message: serde_json::Value) {
+    use std::sync::atomic::Ordering::SeqCst;
     static TOLD: OnceLock<Option<std::sync::mpsc::SyncSender<serde_json::Value>>> = OnceLock::new();
     let told = TOLD.get_or_init(|| {
         let (told, waiting) = std::sync::mpsc::sync_channel(TOLD_WAITING);
@@ -593,13 +606,36 @@ pub(crate) fn tell_host(message: serde_json::Value) {
             .spawn(move || {
                 for message in waiting {
                     let _ = send(&CtrlResp::Told(message));
+                    TOLD_UNSENT.fetch_sub(1, SeqCst);
                 }
             })
             .ok()
             .map(|_| told)
     });
     if let Some(told) = told {
-        let _ = told.try_send(message);
+        TOLD_UNSENT.fetch_add(1, SeqCst);
+        if told.try_send(message).is_err() {
+            TOLD_UNSENT.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
+/// What the embedder's code told, written to the host as the machine stops, for up to
+/// [`TOLD_ON_STOP`]: libkrun ends the process then, which would drop what the writer thread
+/// has not written yet.
+struct ToldOnStop;
+
+impl<'a> AttachDevice<'a> for ToldOnStop {
+    fn attach(self: Box<Self>, ctx: &mut AttachContext) -> std::result::Result<(), VmmError> {
+        ctx.push_exit_observer(Arc::new(Mutex::new(|| {
+            let deadline = Instant::now() + TOLD_ON_STOP;
+            while TOLD_UNSENT.load(std::sync::atomic::Ordering::SeqCst) > 0
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })));
+        Ok(())
     }
 }
 

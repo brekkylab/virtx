@@ -39,7 +39,9 @@ pub enum Protocol {
 }
 
 impl Flow {
-    pub(crate) fn new(to: SocketAddr, protocol: Protocol) -> Flow {
+    /// A flow to `to` over `protocol`, as an [`Outward`] is asked of one: for an embedder's own
+    /// tests of its [`Outward`], since fields may be added.
+    pub fn new(to: SocketAddr, protocol: Protocol) -> Flow {
         Flow { to, protocol }
     }
 }
@@ -98,6 +100,12 @@ pub fn set_told(told: impl Fn(&str, &Path, Value) + Send + Sync + 'static) {
     *TOLD.write().unwrap() = Some(Arc::new(told));
 }
 
+/// Whether a machine is refused its boot for flows nothing would decide: one with a `network`,
+/// given something for an [`Outward`], in a process where none is set.
+pub(crate) fn undecided(network: bool, given: Option<&Value>, outward_set: bool) -> bool {
+    network && given.is_some() && !outward_set
+}
+
 /// What a machine of a sandbox under `root` is given.
 pub(crate) fn given(root: &Path) -> Option<Value> {
     let given = GIVEN.read().unwrap().clone();
@@ -115,6 +123,17 @@ pub(crate) fn told(sandbox: &str, root: &Path, message: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine with a network given something, in a process with no `Outward`, is refused;
+    /// given nothing, without a network, or with an `Outward` set, it boots.
+    #[test]
+    fn a_machine_given_something_with_no_outward_set_is_refused() {
+        let given = serde_json::json!({ "refuse": [] });
+        assert!(undecided(true, Some(&given), false));
+        assert!(!undecided(true, Some(&given), true));
+        assert!(!undecided(true, None, false));
+        assert!(!undecided(false, Some(&given), false));
+    }
 
     /// One test, since what is set is the process's.
     #[test]

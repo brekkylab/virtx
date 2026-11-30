@@ -166,6 +166,9 @@ impl Drop for Upper {
         if !self.kept {
             let _ = delete(&self.path);
         }
+        // Let go of here, not only closed: a child forked as this drops holds the lock with its
+        // copy of the descriptor until it execs.
+        let _ = self._lock.unlock();
     }
 }
 
@@ -526,6 +529,40 @@ mod tests {
         taken[0].kept = false;
         drop(taken);
         assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    /// A kept disk dropped is taken again at once, though a child forked before it dropped
+    /// still has its lock's descriptor, as each process this one spawns has until it execs.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_disk_is_taken_again_while_a_child_forked_before_it_dropped_has_not_execd() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut upper = Upper::create(dir.path(), "kept", 2).unwrap().unwrap();
+        record(dir.path(), "kept");
+        upper.kept = true;
+        let (mut forked, said_forked) = io::pipe().unwrap();
+        let (told_exec, mut tell_exec) = io::pipe().unwrap();
+        let mut command = std::process::Command::new("true");
+        // SAFETY: what runs between `fork` and `exec` makes system calls alone.
+        unsafe {
+            command.pre_exec(move || {
+                let mut byte = 0u8;
+                libc::write(said_forked.as_raw_fd(), (&raw const byte).cast(), 1);
+                libc::read(told_exec.as_raw_fd(), (&raw mut byte).cast(), 1);
+                Ok(())
+            });
+        }
+        let child = std::thread::spawn(move || command.status());
+        forked.read_exact(&mut [0u8]).unwrap();
+        drop(upper);
+        let again = Upper::kept_one(dir.path(), "kept");
+        tell_exec.write_all(b"x").unwrap();
+        assert!(child.join().unwrap().unwrap().success());
+        assert!(again.is_some(), "a child that had not exec'd held it");
     }
 
     #[test]

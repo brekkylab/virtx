@@ -644,7 +644,13 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
     // Parked, what it took is let go of.
     let let_go = [format!("let go {disk}"), "let go Volume(\"rw\")".into()];
     until("parked", || sandbox.up_since().is_none()).await;
-    assert_eq!(told.read(), let_go);
+    let mut said = Vec::new();
+    until("let go", || {
+        said.extend(told.read());
+        said.len() >= let_go.len()
+    })
+    .await;
+    assert_eq!(said, let_go);
 
     // Refused its disk, it does not boot; let, it does.
     told.refusing.store(true, Ordering::SeqCst);
@@ -1548,6 +1554,30 @@ async fn a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file(home: Home
     close(Arc::clone(&sandbox)).await;
     let refused = sandbox.sync().await;
     assert!(matches!(refused, Err(SandboxError::Ended)), "{refused:?}");
+}
+
+/// A sandbox closed while its guest syncs hears the guest say it synced, and is closed once it
+/// has, not once the sync has waited out its 5 s.
+async fn a_sandbox_closed_while_it_syncs_hears_its_guest_sync(home: Home) {
+    let sandbox = home.sandbox(&small().memory_mib(2048), None).await;
+    // Written and left dirty, held back from writeback, so the guest's sync has it to write.
+    let dirty = "echo 90 > /proc/sys/vm/dirty_ratio \
+        && echo 80 > /proc/sys/vm/dirty_background_ratio \
+        && echo 360000 > /proc/sys/vm/dirty_expire_centisecs \
+        && dd if=/dev/urandom of=/root/dirty bs=1M count=512 2>/dev/null";
+    let (lines, code) = run(&sandbox, &["sh", "-c", dirty], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    let syncing = {
+        let sandbox = Arc::clone(&sandbox);
+        tokio::spawn(async move {
+            let began = Instant::now();
+            (sandbox.sync().await, began.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    close(Arc::clone(&sandbox)).await;
+    let (synced, took) = syncing.await.unwrap();
+    assert!(matches!(synced, Ok(true)), "{synced:?} after {took:?}");
 }
 
 /// Whether the file at `path` holds each of `whats` anywhere in it.
@@ -3216,6 +3246,7 @@ fn main() -> ExitCode {
         a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway,
         a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs,
         a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file,
+        a_sandbox_closed_while_it_syncs_hears_its_guest_sync,
         a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_written,
         a_machine_paused_past_the_silence_bound_runs_on,
         a_sandbox_s_writable_layer_is_as_large_as_asked,

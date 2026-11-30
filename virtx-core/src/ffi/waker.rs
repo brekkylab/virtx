@@ -2,7 +2,7 @@
 
 use std::{
     ffi::c_void,
-    sync::{Mutex, OnceLock, PoisonError, mpsc},
+    sync::{Mutex, PoisonError, mpsc},
     thread::{self, Thread},
 };
 
@@ -20,15 +20,18 @@ pub struct VirtxWaker {
     pub release: Option<unsafe extern "C" fn(data: *mut c_void)>,
 }
 
-/// A `VirtxWaker`, released when dropped.
-pub(super) struct Waker(VirtxWaker);
+/// A `VirtxWaker`, released when dropped, or the thread [`block_on`] parks.
+pub(super) enum Waker {
+    C(VirtxWaker),
+    Parked(Thread),
+}
 
 // `data` is C's to make usable from any thread, as `VirtxWaker` requires.
 unsafe impl Send for Waker {}
 
 impl Waker {
     pub(super) fn new(waker: VirtxWaker) -> Waker {
-        Waker(waker)
+        Waker::C(waker)
     }
 
     /// Wakes it, and then releases it, on the library's one waking thread: a binding's `wake`
@@ -36,56 +39,65 @@ impl Waker {
     /// Python's lock), which on a runtime's thread would hold up every request that thread
     /// drives. Without that thread, where it is woken.
     pub(super) fn wake(self) {
-        static WAKING: OnceLock<Option<Mutex<mpsc::Sender<Waker>>>> = OnceLock::new();
-        let waking = WAKING.get_or_init(|| {
+        if let Waker::Parked(thread) = &self {
+            // Where it is woken: an unpark never blocks, and the parked thread may be the one a
+            // wake on the waking thread waits for, as koffi's waits for Node's event loop.
+            return thread.unpark();
+        }
+        // The waking thread, by the process that started it: a process forked off has only the
+        // thread that forked, so it starts one of its own.
+        static WAKING: Mutex<Option<(u32, Option<mpsc::Sender<Waker>>)>> = Mutex::new(None);
+        let process = std::process::id();
+        let mut waking = WAKING.lock().unwrap_or_else(PoisonError::into_inner);
+        if waking
+            .as_ref()
+            .is_none_or(|(started_in, _)| *started_in != process)
+        {
             let (sender, woken) = mpsc::channel::<Waker>();
-            thread::Builder::new()
+            let started = thread::Builder::new()
                 .name("virtx-wake".into())
                 .spawn(move || woken.into_iter().for_each(Waker::wake_here))
                 .ok()
-                .map(|_| Mutex::new(sender))
-        });
-        let sent = match waking {
-            Some(sender) => sender
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .send(self),
-            None => Err(mpsc::SendError(self)),
+                .map(|_| sender);
+            // Not dropped: dropping the parent's sender signals a thread this process lacks.
+            std::mem::forget(waking.replace((process, started)));
+        }
+        let sent = match &*waking {
+            Some((_, Some(sender))) => sender.send(self),
+            _ => Err(mpsc::SendError(self)),
         };
+        drop(waking);
         if let Err(mpsc::SendError(waker)) = sent {
             waker.wake_here();
         }
     }
 
     fn wake_here(self) {
-        unsafe { (self.0.wake)(self.0.data) };
+        match &self {
+            Waker::C(waker) => unsafe { (waker.wake)(waker.data) },
+            Waker::Parked(thread) => thread.unpark(),
+        }
     }
 }
 
 impl Drop for Waker {
     fn drop(&mut self) {
-        if let Some(release) = self.0.release {
-            unsafe { release(self.0.data) };
+        if let Waker::C(VirtxWaker {
+            data,
+            release: Some(release),
+            ..
+        }) = self
+        {
+            unsafe { release(*data) };
         }
     }
 }
 
 /// Poll with a waker that unparks this thread, parking until woken, until `poll` answers other
 /// than `VIRTX_PENDING`.
-pub(super) fn block_on(mut poll: impl FnMut(VirtxWaker) -> i32) -> i32 {
-    unsafe extern "C" fn unpark(data: *mut c_void) {
-        unsafe { &*data.cast::<Thread>() }.unpark();
-    }
-    unsafe extern "C" fn release(data: *mut c_void) {
-        drop(unsafe { Box::from_raw(data.cast::<Thread>()) });
-    }
+pub(super) fn block_on(mut poll: impl FnMut(Waker) -> i32) -> i32 {
     loop {
-        let waker = VirtxWaker {
-            data: Box::into_raw(Box::new(thread::current())).cast(),
-            wake: unpark,
-            release: Some(release),
-        };
-        match poll(waker) {
+        match poll(Waker::Parked(thread::current())) {
             // A wake before the park leaves its token, so the park returns at once.
             VIRTX_PENDING => thread::park(),
             status => return status,

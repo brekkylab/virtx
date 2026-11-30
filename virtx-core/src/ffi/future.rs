@@ -173,7 +173,11 @@ pub unsafe extern "C" fn virtx_future_poll(
     waker: VirtxWaker,
     out: *mut VirtxBytes,
 ) -> c_int {
-    let waker = Waker::new(waker);
+    unsafe { poll_with(future, Waker::new(waker), out) }
+}
+
+/// As [`virtx_future_poll`], with a [`Waker`] of either kind.
+unsafe fn poll_with(future: *mut VirtxFuture, waker: Waker, out: *mut VirtxBytes) -> c_int {
     let mut state = lock(&unsafe { &*future }.state);
     let (status, output) = match mem::replace(&mut *state, State::Taken) {
         State::Pending(kept) => {
@@ -195,13 +199,14 @@ pub unsafe extern "C" fn virtx_future_poll(
 ///
 /// # Safety
 ///
-/// As `virtx_future_poll`. Not called from a `wake`, which would block the runtime it runs on.
+/// As `virtx_future_poll`. Not called from a `wake`, which would park the library's waking thread
+/// and every wake behind it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_future_wait(
     future: *mut VirtxFuture,
     out: *mut VirtxBytes,
 ) -> c_int {
-    block_on(|waker| unsafe { virtx_future_poll(future, waker, out) })
+    block_on(|waker| unsafe { poll_with(future, waker, out) })
 }
 
 /// Free `future`, cancelling it if it has not answered, and release its waker without waking
@@ -364,6 +369,93 @@ mod tests {
         gate.open();
         unsafe { virtx_future_free(first) };
         unsafe { virtx_future_free(second) };
+    }
+
+    #[test]
+    fn a_wait_is_woken_while_a_wake_waits_for_the_waiting_thread() {
+        let runtime = Runtime::new().unwrap();
+        let tasks = Mutex::new(JoinSet::new());
+        let (other, answer_other) = pending(&runtime, &tasks);
+        let (waited, answer_waited) = pending(&runtime, &tasks);
+        // `other`'s wake waits for this thread, as koffi's waits for Node's event loop while it
+        // is in `virtx_future_wait`; opened later, it lets a test that fails end.
+        let gate = Arc::new(Gate::default());
+        let mut out = empty();
+        let status = unsafe { virtx_future_poll(other, Gate::waker(&gate), &mut out) };
+        assert_eq!(status, VIRTX_PENDING);
+        answer_other.send(1).unwrap();
+        until("the other's wake is never called", || {
+            gate.entered.load(std::sync::atomic::Ordering::SeqCst)
+        });
+
+        let (returned, has_returned) = std::sync::mpsc::channel::<()>();
+        let opener = thread::spawn({
+            let gate = Arc::clone(&gate);
+            move || {
+                thread::sleep(Duration::from_millis(100));
+                answer_waited.send(2).unwrap();
+                let _ = has_returned.recv_timeout(Duration::from_secs(5));
+                gate.open();
+            }
+        });
+        let started = std::time::Instant::now();
+        let status = unsafe { virtx_future_wait(waited, &mut out) };
+        let waited_for = started.elapsed();
+        let _ = returned.send(());
+        assert_eq!(
+            (status, unsafe { taken(out) }),
+            (VIRTX_OK, Some(Value::from(2)))
+        );
+        assert!(
+            waited_for < Duration::from_secs(5),
+            "woken only once the other's wake returned, after {waited_for:?}"
+        );
+
+        opener.join().unwrap();
+        unsafe { virtx_future_free(other) };
+        unsafe { virtx_future_free(waited) };
+    }
+
+    /// A process forked off once this one has woken a waker -- its waking thread started, which
+    /// the child has not -- is woken all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_forked_off_after_a_wake_is_woken() {
+        let runtime = Runtime::new().unwrap();
+        let tasks = Mutex::new(JoinSet::new());
+        let (future, send) = pending(&runtime, &tasks);
+        let counts: Arc<Counts> = Default::default();
+        assert_eq!(poll(future, &counts).0, VIRTX_PENDING);
+        send.send(1).unwrap();
+        counts.await_counts((1, 1));
+        unsafe { virtx_future_free(future) };
+
+        // SAFETY: the child leaves with `_exit`, and `alarm` ends it should it hang.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork");
+        if child == 0 {
+            unsafe { libc::alarm(30) };
+            let woken = std::panic::catch_unwind(|| {
+                let runtime = Runtime::new().unwrap();
+                let tasks = Mutex::new(JoinSet::new());
+                let (future, send) = pending(&runtime, &tasks);
+                let counts: Arc<Counts> = Default::default();
+                let _ = poll(future, &counts);
+                send.send(2).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while counts.get().0 == 0 && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                counts.get().0 == 1
+            });
+            unsafe { libc::_exit(if matches!(woken, Ok(true)) { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the forked child's waker was not woken: status {status}"
+        );
     }
 
     #[test]

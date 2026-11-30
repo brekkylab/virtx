@@ -43,6 +43,9 @@ const MAX_DISK_GIB: u32 = 1024;
 /// The directory under a server's root its sandboxes keep what they make on the host in.
 const SANDBOX: &str = "sandbox";
 
+/// Under a home, where its machines keep the snapshots they are restored from.
+const SNAPSHOTS: &str = "snapshots";
+
 /// The directory beside the server's program its own programs for `/abin` are in, where each
 /// one's `SKILL.md` is in that, and where what each one installs beside itself is: under
 /// `install/<name>/`, at the paths it has in `/abin`.
@@ -355,15 +358,6 @@ impl Sandbox {
             }
         }
 
-        // Spike: each step's time, logged once it is up.
-        let spike_t0 = std::time::Instant::now();
-        let mut spike: Vec<(&str, f64)> = Vec::new();
-        let mut spike_at = spike_t0;
-        let mut spike_step = |name: &'static str| {
-            let now = std::time::Instant::now();
-            spike.push((name, (now - spike_at).as_secs_f64() * 1000.0));
-            spike_at = now;
-        };
         // Room for its machine before anything of it is made, held for its first boot.
         let room = crate::admit(&machine_spec(args))?;
         let backend = backing.get();
@@ -398,7 +392,6 @@ impl Sandbox {
                 backend.bring_up(Stored::Volume(&asked.volume)).await?;
             }
         }
-        spike_step("want");
         // What it boots as every time: the image by the digest it boots now.
         let mut args = args.clone();
         args.image = ImageName::Digest {
@@ -435,7 +428,6 @@ impl Sandbox {
             )
         };
         let sandbox = Arc::new(tokio::task::spawn_blocking(built).await??);
-        spike_step("build");
         // The backend holds its disk as its own, `made`, before the machine boots and takes it.
         if let Some(backend) = backend {
             let size = u64::from(args.disk_gib.unwrap_or(DEFAULT_DISK_GIB)) << 30;
@@ -445,7 +437,6 @@ impl Sandbox {
                 return Err(e.into());
             }
         }
-        spike_step("made");
         let made = async {
             sandbox.wake_in(Some(room)).await?;
             match kept {
@@ -457,9 +448,7 @@ impl Sandbox {
                 false => Ok(()),
             }
         };
-        let booted = made.await;
-        spike_step("boot");
-        if let Err(e) = booted {
+        if let Err(e) = made.await {
             let closed = Arc::clone(&sandbox);
             tokio::task::spawn_blocking(move || closed.close()).await?;
             if let Some(backend) = backend {
@@ -467,17 +456,6 @@ impl Sandbox {
             }
             return Err(e);
         }
-        spike_step("after");
-        eprintln!(
-            "spike create {}: {} total={:.1}",
-            sandbox.id,
-            spike
-                .iter()
-                .map(|(name, ms)| format!("{name}={ms:.1}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-            spike_t0.elapsed().as_secs_f64() * 1000.0
-        );
         Ok(sandbox)
     }
 
@@ -559,6 +537,7 @@ impl Sandbox {
             client_ports: client_ports.as_ref().map(|ports| ports.relay().clone()),
             // Set as each of its machines boots ([`Sandbox::wake`]).
             sandbox_disk: None,
+            snapshots: Some(root.join(SNAPSHOTS)),
         };
         let disk_gib = args.disk_gib.unwrap_or(DEFAULT_DISK_GIB);
         let exited = record.as_ref().is_some_and(|record| record.exited);
@@ -1051,7 +1030,6 @@ impl Sandbox {
         // Its disk and each volume it writes held here, brought up to what is kept, and each
         // volume it only reads brought up, where they are kept beyond this machine: what is
         // held, held until its machine is down.
-        let spike_t0 = Instant::now();
         let mut holding = Vec::new();
         if let Some(backend) = self.backing.get() {
             holding.push(backend.take(Stored::Disk(&self.id)).await?);
@@ -1068,9 +1046,7 @@ impl Sandbox {
         let mut config = config;
         let vm = self.vm.clone();
         let (booting, gib) = (Arc::clone(self), self.disk_gib.load(Ordering::Relaxed));
-        let spike_taken = spike_t0.elapsed();
         let machine = tokio::task::spawn_blocking(move || {
-            let spike_queued = spike_t0.elapsed();
             if let Some(upper) = &*booting.upper.lock().unwrap()
                 && let Err(e) = upper.grow(gib)
             {
@@ -1088,17 +1064,7 @@ impl Sandbox {
             *booting.served.lock().unwrap() = Some(source.is_some());
             config.sandbox_disk = Some(SandboxDisk { source });
             config.spec.outward = crate::outward::given(&booting.root);
-            let spike_served = spike_t0.elapsed();
-            let started = Machine::start(config, &vm)?;
-            eprintln!(
-                "spike wake {}: take={:.1} queued={:.1} grow+serve={:.1} start={:.1}",
-                booting.id,
-                spike_taken.as_secs_f64() * 1000.0,
-                (spike_queued - spike_taken).as_secs_f64() * 1000.0,
-                (spike_served - spike_queued).as_secs_f64() * 1000.0,
-                (spike_t0.elapsed() - spike_served).as_secs_f64() * 1000.0,
-            );
-            Ok::<_, Error>((started, held))
+            Ok::<_, Error>((Machine::start(config, &vm)?, held))
         });
         let (machine, held) = machine.await??;
         let machine = Arc::new(machine.holding(held));
@@ -1561,6 +1527,16 @@ impl Sandbox {
     pub fn sweep(root: &Path) {
         Upper::sweep(&root.join(SANDBOX));
         Abin::sweep(&Abin::dir(root));
+    }
+
+    /// Delete the snapshots under `root` its machines, each a process of `vm`, no longer need:
+    /// those none can be restored from, those none has been restored from for a day, and the
+    /// least lately used past what a home's may hold. A snapshot taken does the same.
+    pub fn sweep_snapshots(root: &Path, vm: &[OsString]) {
+        let host = vm
+            .first()
+            .and_then(|program| crate::machine::snapshot::host(Path::new(program)));
+        crate::machine::snapshot::sweep(&root.join(SNAPSHOTS), host.as_deref());
     }
 
     /// Each sandbox kept under `root` past the process that made it or last knew it, that no

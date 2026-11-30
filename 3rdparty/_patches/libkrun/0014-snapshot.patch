@@ -1,3 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khj809 <onsealeatang@gmail.com>
+Date: Thu, 26 Nov 2026 22:14:27 +0900
+Subject: snapshot: a machine is written to a directory and restored from it
+
+virtx boots every sandbox of one shape -- vCPUs, memory, devices, root image -- to the same point, its agent waiting for what this machine is. A machine paused there and written out, and each later one of the shape restored from it, skips the guest kernel's boot and the agent's start.
+
+`VmmBuilder::restore(dir)` builds a machine whose memory, vCPUs and devices are set from `dir` rather than booted, and `VmmHandle::snapshot(dir)` pauses a running one at a quiescent point and writes it there: the vCPUs, the interrupt controllers and clock, each virtio transport with its queues, and the guest's RAM, sparse where a page is zero. A device keeps no state beyond its queues unless it says so; the console and virtio-fs say theirs. A restore reads the memory into the guest's huge anonymous pages by default, or maps it privately with `VIRTX_SNAPSHOT_MAPPED`.
+
+KVM on x86_64 alone. A snapshot is a host's own: its vCPU state names the host's CPU features, and nothing checks them on another.
+
+It can go once libkrun saves and restores a machine itself, with the devices virtx attaches.
+---
+ src/arch/src/x86_64/linux/msr.rs              |   5 +
+ src/devices/src/virtio/console/device.rs      |  72 ++--
+ src/devices/src/virtio/console/port.rs        |   5 +
+ src/devices/src/virtio/device.rs              |  92 +++++
+ src/devices/src/virtio/fs/device.rs           |  24 ++
+ src/devices/src/virtio/fs/server.rs           |  13 +-
+ src/devices/src/virtio/fs/worker.rs           |  30 +-
+ src/devices/src/virtio/mmio.rs                |  15 +
+ src/devices/src/virtio/mod.rs                 |   1 +
+ src/devices/src/virtio/snapshot.rs            |  70 ++++
+ src/libkrun/src/api/vmm_builder.rs            |  33 ++
+ src/libkrun/src/vmm/builder.rs                | 111 +++++-
+ .../src/vmm/device_manager/kvm/mmio.rs        |   8 +-
+ src/libkrun/src/vmm/linux/vstate.rs           | 116 +++++-
+ src/libkrun/src/vmm/mod.rs                    |  49 ++-
+ src/libkrun/src/vmm/resources.rs              |   5 +
+ src/libkrun/src/vmm/snapshot.rs               | 373 ++++++++++++++++++
+ 17 files changed, 943 insertions(+), 79 deletions(-)
+ create mode 100644 src/devices/src/virtio/snapshot.rs
+ create mode 100644 src/libkrun/src/vmm/snapshot.rs
+
+diff --git a/src/arch/src/x86_64/linux/msr.rs b/src/arch/src/x86_64/linux/msr.rs
+index 8207e6b7..49b635d6 100644
+--- a/src/arch/src/x86_64/linux/msr.rs
++++ b/src/arch/src/x86_64/linux/msr.rs
+@@ -156,6 +156,11 @@ static WHITELISTED_MSR_RANGES: &[MsrRange] = &[
+     SINGLE_MSR!(MSR_GS_BASE),
+     SINGLE_MSR!(MSR_KERNEL_GS_BASE),
+     SINGLE_MSR!(MSR_TSC_AUX),
++    // The supervisor states a guest's XSAVES writes: without them a restored guest's XRSTORS
++    // faults on the state it saved.
++    SINGLE_MSR!(MSR_IA32_XSS),
++    // CET: U_CET, S_CET, PL0_SSP to PL3_SSP and INT_SSP_TAB, those KVM lists.
++    MSR_RANGE!(0x6a0, 9),
+ ];
+ 
+ /// Specifies whether a particular MSR should be included in vcpu serialization.
 diff --git a/src/devices/src/virtio/console/device.rs b/src/devices/src/virtio/console/device.rs
 index 10ab92a5..976baeb2 100644
 --- a/src/devices/src/virtio/console/device.rs
@@ -561,7 +611,7 @@ index 5534d224..b029b7b4 100644
          vm_resources.smbios_oem_strings = Some(builder_cfg.smbios_oem_strings);
      }
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index d13be75e..be9333ab 100644
+index d13be75e..f866ab2f 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
 @@ -120,6 +120,8 @@ use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
@@ -581,12 +631,10 @@ index d13be75e..be9333ab 100644
              NetDeviceNotConfigured => {
                  write!(f, "The net device configuration is missing the tap device.")
              }
-@@ -804,6 +807,24 @@ pub fn build_microvm(
-     device_manager: Box<dyn crate::api::device_builders::DeviceManager<'_> + '_>,
+@@ -805,6 +808,23 @@ pub fn build_microvm(
  ) -> std::result::Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
      let payload = choose_payload(vm_resources)?;
-+    log::warn!(target: "spike", "libkrun: payload chosen");
-+
+ 
 +    // A machine restored from a snapshot: its memory, vCPUs and devices are set from it, and
 +    // nothing of a boot is written into it.
 +    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
@@ -603,26 +651,25 @@ index d13be75e..be9333ab 100644
 +    let restoring: Option<((), ())> = None;
 +    #[allow(unused_mut)]
 +    let mut restoring = restoring;
- 
++
      #[cfg(all(
          target_arch = "x86_64",
-@@ -893,7 +914,15 @@ pub fn build_microvm(
+         any(target_os = "linux", target_os = "windows")
+@@ -893,7 +913,13 @@ pub fn build_microvm(
          vm_resources.transparent_huge_pages,
          #[cfg(feature = "tee")]
          fw_range_for_mem,
 +        restoring.is_some(),
      )?;
-+    log::warn!(target: "spike", "libkrun: memory made");
 +    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
 +    if let Some((dir, snapshot)) = &restoring {
 +        super::snapshot::map_memory(dir, &guest_memory, &snapshot.regions)
 +            .map_err(StartMicrovmError::Restore)?;
 +    }
-+    log::warn!(target: "spike", "libkrun: memory mapped");
  
      let vcpu_config = vm_resources.vcpu_config();
  
-@@ -1283,7 +1312,9 @@ pub fn build_microvm(
+@@ -1283,7 +1309,9 @@ pub fn build_microvm(
              Some(intc.clone()),
          )?;
  
@@ -633,7 +680,7 @@ index d13be75e..be9333ab 100644
  
          vcpus = create_vcpus_x86_64(
              &vm,
-@@ -1298,6 +1329,25 @@ pub fn build_microvm(
+@@ -1298,6 +1326,24 @@ pub fn build_microvm(
              _sender,
          )
          .map_err(StartMicrovmError::Internal)?;
@@ -655,11 +702,10 @@ index d13be75e..be9333ab 100644
 +            vm.restore_state(&snapshot.vm)
 +                .map_err(|e| StartMicrovmError::Restore(format!("the VM's state: {e}")))?;
 +        }
-+        log::warn!(target: "spike", "libkrun: vcpus made");
      }
  
      #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-@@ -1532,6 +1582,27 @@ pub fn build_microvm(
+@@ -1532,6 +1578,26 @@ pub fn build_microvm(
          )
          .map_err(|e| StartMicrovmError::AttachDevice(format!("{e:?}")))?;
  
@@ -683,11 +729,10 @@ index d13be75e..be9333ab 100644
 +        }
 +    }
 +
-+    log::warn!(target: "spike", "libkrun: devices attached");
      if let Some(s) = &vm_resources.kernel_cmdline.epilog {
          vmm.kernel_cmdline.insert_str(s).unwrap();
      }
-@@ -1562,7 +1633,9 @@ pub fn build_microvm(
+@@ -1562,7 +1628,9 @@ pub fn build_microvm(
      // populating boot_params for the Linux kernel (cmd_line_ptr already points here
      // via configure_system).
      #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
@@ -698,7 +743,7 @@ index d13be75e..be9333ab 100644
      #[cfg(all(target_arch = "x86_64", feature = "tdx"))]
      if vm_resources.tee_firmware_config.is_some() {
          load_cmdline(&vmm)?;
-@@ -1606,6 +1679,7 @@ pub fn build_microvm(
+@@ -1606,6 +1674,7 @@ pub fn build_microvm(
      #[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
      let _riscv_isa_info: Option<()> = None;
  
@@ -706,7 +751,7 @@ index d13be75e..be9333ab 100644
      vmm.configure_system(
          vcpus.as_slice(),
          &intc,
-@@ -1618,6 +1692,7 @@ pub fn build_microvm(
+@@ -1618,6 +1687,7 @@ pub fn build_microvm(
          &riscv_isa_info,
      )
      .map_err(StartMicrovmError::Internal)?;
@@ -714,18 +759,7 @@ index d13be75e..be9333ab 100644
  
      #[cfg(feature = "tee")]
      {
-@@ -1653,8 +1728,10 @@ pub fn build_microvm(
-         println!("Starting TEE/microVM.");
-     }
- 
-+    log::warn!(target: "spike", "libkrun: configured");
-     vmm.start_vcpus(vcpus)
-         .map_err(StartMicrovmError::Internal)?;
-+    log::warn!(target: "spike", "libkrun: vcpus started");
- 
-     // Clippy thinks we don't need Arc<Mutex<...
-     // but we don't want to change the event_manager interface
-@@ -2137,6 +2214,7 @@ pub fn create_guest_memory(
+@@ -2137,6 +2207,7 @@ pub fn create_guest_memory(
      #[cfg(target_os = "macos")] ram_in_blocks: bool,
      #[cfg(target_os = "linux")] transparent_huge_pages: bool,
      #[cfg(feature = "tee")] firmware_range: Option<(u64, usize)>,
@@ -733,7 +767,7 @@ index d13be75e..be9333ab 100644
  ) -> std::result::Result<
      (GuestMemoryMmap, ArchMemoryInfo, ShmManager, PayloadConfig),
      StartMicrovmError,
-@@ -2319,25 +2397,37 @@ pub fn create_guest_memory(
+@@ -2319,25 +2390,37 @@ pub fn create_guest_memory(
      let ram_in_blocks =
          ram_in_blocks && map_ram_in_blocks(&guest_mem, &arch_mem_info, map_guest_ram_in_blocks);
  
@@ -818,7 +852,7 @@ index 732ad768..4ad3d014 100644
          let ret = (self.mmio_base, irq);
          self.id_to_dev_info.insert(
 diff --git a/src/libkrun/src/vmm/linux/vstate.rs b/src/libkrun/src/vmm/linux/vstate.rs
-index c0064595..c19b46c4 100644
+index c0064595..c7a82ea6 100644
 --- a/src/libkrun/src/vmm/linux/vstate.rs
 +++ b/src/libkrun/src/vmm/linux/vstate.rs
 @@ -858,7 +858,6 @@ impl Vm {
@@ -887,19 +921,51 @@ index c0064595..c19b46c4 100644
      #[cfg(target_arch = "x86_64")]
      fn save_state(&self) -> Result<VcpuState> {
          /*
-@@ -1410,7 +1429,10 @@ impl Vcpu {
+@@ -1391,17 +1410,6 @@ impl Vcpu {
+          * meaningful. For SET_MSRS it will then contain good data.
+          */
+ 
+-        // Build the list of MSRs we want to save.
+-        let num_msrs = self.msr_list.as_fam_struct_ref().nmsrs as usize;
+-        let mut msrs = Msrs::new(num_msrs).unwrap();
+-        {
+-            let indices = self.msr_list.as_slice();
+-            let msr_entries = msrs.as_mut_slice();
+-            assert_eq!(indices.len(), msr_entries.len());
+-            for (pos, index) in indices.iter().enumerate() {
+-                msr_entries[pos].index = *index;
+-            }
+-        }
+         let mp_state = self.fd.get_mp_state().map_err(Error::VcpuGetMpState)?;
+         let regs = self.fd.get_regs().map_err(Error::VcpuGetRegs)?;
+         let sregs = self.fd.get_sregs().map_err(Error::VcpuGetSregs)?;
+@@ -1409,8 +1417,23 @@ impl Vcpu {
+         let xcrs = self.fd.get_xcrs().map_err(Error::VcpuGetXcrs)?;
          let debug_regs = self.fd.get_debug_regs().map_err(Error::VcpuGetDebugRegs)?;
          let lapic = self.fd.get_lapic().map_err(Error::VcpuGetLapic)?;
-         let nmsrs = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
+-        let nmsrs = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
 -        assert_eq!(nmsrs, num_msrs);
-+        if nmsrs != num_msrs {
-+            // KVM stops at the first MSR it cannot read: keep those it read.
-+            msrs = Msrs::from_entries(&msrs.as_slice()[..nmsrs]).unwrap();
++        // KVM stops at the first MSR it cannot read: that one is left out and the rest read on.
++        let mut read = Vec::new();
++        let mut rest = self.msr_list.as_slice();
++        while !rest.is_empty() {
++            let entries: Vec<kvm_bindings::kvm_msr_entry> = rest
++                .iter()
++                .map(|&index| kvm_bindings::kvm_msr_entry {
++                    index,
++                    ..Default::default()
++                })
++                .collect();
++            let mut msrs = Msrs::from_entries(&entries).unwrap();
++            let n = self.fd.get_msrs(&mut msrs).map_err(Error::VcpuGetMsrs)?;
++            read.extend_from_slice(&msrs.as_slice()[..n]);
++            rest = &rest[(n + 1).min(rest.len())..];
 +        }
++        let msrs = Msrs::from_entries(&read).unwrap();
          let vcpu_events = self
              .fd
              .get_vcpu_events()
-@@ -1429,9 +1451,8 @@ impl Vcpu {
+@@ -1429,9 +1452,8 @@ impl Vcpu {
          })
      }
  
@@ -910,7 +976,7 @@ index c0064595..c19b46c4 100644
          /*
           * Ordering requirements:
           *
-@@ -1675,6 +1696,14 @@ impl Vcpu {
+@@ -1675,6 +1697,14 @@ impl Vcpu {
                      )));
                      continue;
                  }
@@ -925,7 +991,7 @@ index c0064595..c19b46c4 100644
                  Err(TryRecvError::Disconnected) => {
                      return self.exit(VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR));
                  }
-@@ -1738,6 +1767,14 @@ impl Vcpu {
+@@ -1738,6 +1768,14 @@ impl Vcpu {
                  let _ = reply.send(());
                  StateMachine::next(Self::running)
              }
@@ -940,7 +1006,7 @@ index c0064595..c19b46c4 100644
              #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
              Ok(VcpuEvent::RestoreCounter { counter, reply }) => {
                  let result = write_counter(&self.fd, counter).map_err(|e| {
-@@ -1820,6 +1857,41 @@ pub struct VcpuState {
+@@ -1820,6 +1858,41 @@ pub struct VcpuState {
      xsave: kvm_xsave,
  }
  
@@ -982,7 +1048,7 @@ index c0064595..c19b46c4 100644
  #[derive(Debug)]
  /// List of events that the Vcpu can receive.
  pub enum VcpuEvent {
-@@ -1827,6 +1899,9 @@ pub enum VcpuEvent {
+@@ -1827,6 +1900,9 @@ pub enum VcpuEvent {
      Pause(Sender<result::Result<Option<u64>, String>>),
      /// Event that should resume the Vcpu.
      Resume(Sender<()>),
@@ -1100,7 +1166,7 @@ index 95117a2a..89c1652b 100644
  
 diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
 new file mode 100644
-index 00000000..8ace270e
+index 00000000..4e0f1dca
 --- /dev/null
 +++ b/src/libkrun/src/vmm/snapshot.rs
 @@ -0,0 +1,373 @@
@@ -1252,7 +1318,7 @@ index 00000000..8ace270e
 +    let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 +    // Read rather than mapped: under nested virtualization each 4 KiB page of a file mapping
 +    // the guest touches is a fault through both hypervisors, where huge anonymous pages are few.
-+    if std::env::var_os("VIRTX_SPIKE_MAPPED").is_none() {
++    if std::env::var_os("VIRTX_SNAPSHOT_MAPPED").is_none() {
 +        return read_memory(&file, mem).map_err(|e| format!("reading {}: {e}", path.display()));
 +    }
 +    let mut offset = 0u64;
@@ -1281,7 +1347,7 @@ index 00000000..8ace270e
 +    Ok(())
 +}
 +
-+/// Spike: the file's data read into the guest's own anonymous RAM, asked to be backed by huge
++/// The file's data read into the guest's own anonymous RAM, asked to be backed by huge
 +/// pages, rather than mapped: what is not data stays the zero it already is.
 +fn read_memory(file: &File, mem: &GuestMemoryMmap) -> io::Result<()> {
 +    // The file's data extents, each with where it goes in the guest's RAM.
@@ -1312,7 +1378,7 @@ index 00000000..8ace270e
 +        }
 +        offset = end;
 +    }
-+    let threads: usize = std::env::var("VIRTX_SPIKE_READERS")
++    let threads: usize = std::env::var("VIRTX_SNAPSHOT_READERS")
 +        .ok()
 +        .and_then(|v| v.parse().ok())
 +        .unwrap_or(4);

@@ -85,7 +85,7 @@ use serde::{Deserialize, Serialize};
 use super::gpu;
 use super::wire::GuestNetwork;
 use super::wire::{self, CtrlReq, CtrlResp, IO_PORT_NAME, PORT_NAME};
-use super::{Error, MachineConfig, Result, STOP_TIMEOUT, net};
+use super::{Error, MachineConfig, Result, STOP_TIMEOUT, net, snapshot};
 use crate::volume::{Remote, Served};
 
 /// The tag the guest kernel mounts as `/`, which libkrun's default kernel cmdline names
@@ -137,6 +137,9 @@ pub(super) const CONSOLE_TARGET: &str = "init_or_kernel";
 #[derive(Serialize, Deserialize)]
 pub(super) struct BootArgs {
     pub config: MachineConfig,
+    /// What names this host and the program it runs in its snapshots ([`snapshot::host`]).
+    #[serde(default)]
+    pub snapshot_host: Option<String>,
     pub ctrlin: u64,
     pub ctrlout: u64,
     pub ioin: u64,
@@ -193,8 +196,12 @@ static CTRLOUT: OnceLock<Mutex<File>> = OnceLock::new();
 /// comes back is a machine that could not be built, or a failure of the event loop.
 ///
 /// On macOS the calling binary needs the `com.apple.security.hypervisor` entitlement.
-pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Result<Infallible> {
-    spike_mark("boot entered");
+pub(super) fn boot(
+    machine: MachineConfig,
+    snapshot_host: Option<String>,
+    ctrlin: File,
+    io: (File, File),
+) -> Result<Infallible> {
     let abin = machine.abin.clone();
     #[cfg(windows)]
     if let Some(dir) = &abin {
@@ -214,10 +221,8 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
         .then(|| GuestNetwork::new(machine.spec.network)),
         workdir: workdir(&machine.config),
         seed: host_seed(),
-        now: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|since| (since.as_secs() as i64, since.subsec_nanos())),
+        // Read as the info is sent.
+        now: None,
     };
 
     // The virtio-fs devices the guest is shown, which the agent mounts by their tags in this
@@ -439,7 +444,7 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
     }
 
     // The whole of what having neither is: no device -- see `net`.
-    if machine.spec.network || !published.is_empty() || machine.client_ports.is_some() {
+    if info.network.is_some() {
         devices.add(net::device(
             machine.spec.network,
             machine.spec.outward.clone().unwrap_or_default(),
@@ -469,46 +474,50 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
     let vmm = vmm
         .acpi(true)
         .map_err(|e| Error::vmm("describing the machine in ACPI", e))?;
-    // Spike: a machine snapshotted as its agent waits, or restored from such a snapshot. Beside
-    // the sandboxes' disks, one snapshot per shape: the first machine of it takes it and boots on,
-    // every later one is restored from it.
-    let shape = spike_shape(&machine, &info);
+    // A machine snapshotted as its agent waits, or restored from such a snapshot: one snapshot
+    // per shape beside the sandboxes' disks, which the first machine of it takes as it boots on
+    // and every later one is restored from, but for a shape whose restores do not come up.
+    // `VIRTX_SNAPSHOT_SAVE` and `VIRTX_SNAPSHOT_RESTORE` name one directory to take or to
+    // restore from instead.
     let (mut save, mut restore) = (
         std::env::var_os("VIRTX_SNAPSHOT_SAVE").map(std::path::PathBuf::from),
         std::env::var_os("VIRTX_SNAPSHOT_RESTORE").map(std::path::PathBuf::from),
     );
-    let mut save_and_boot = false;
+    // The shape's own snapshot, where this machine takes it or is restored from it.
+    let mut shared = None;
     if save.is_none()
         && restore.is_none()
-        && std::env::var_os("VIRTX_SPIKE_NO_AUTO").is_none()
-        && let Some(dir) = shape
+        && let Some(dir) = snapshot::shape(&machine, &info, &env, snapshot_host.as_deref())
     {
-        if dir.join("state").exists() {
-            restore = Some(dir);
-        } else {
-            save = Some(dir);
-            save_and_boot = true;
+        (save, restore) = snapshot::use_of(&dir);
+        if save.is_some() || restore.is_some() {
+            shared = Some(dir);
         }
     }
+    let save_and_boot = shared.is_some() && save.is_some();
+    let restored = shared.clone().filter(|_| restore.is_some());
     // Read only where a snapshot is taken, on x86_64 Linux.
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let _ = save_and_boot;
     let vmm = vmm.payload(payload).devices(devices);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let vmm = match &restore {
-        Some(dir) => vmm.restore(dir),
+        Some(dir) => {
+            if restored.is_some() {
+                snapshot::restoring(dir);
+                log::warn!(target: super::machine::RESTORING_TARGET, "{}", dir.display());
+            }
+            vmm.restore(dir)
+        }
         None => vmm,
     };
-    spike_mark("build start");
     let vmm = vmm
         .prefault_memory(prefault_memory())
         .build()
         .map_err(|e| Error::vmm("building the machine", e))?;
-    spike_mark("build done");
     let handle = vmm
         .handle()
         .map_err(|e| Error::vmm("a handle on the machine", e))?;
-    let _ = &restore;
 
     // The root for the agent to build, then the host's messages on to it, and the agent's back -- `Ready` with where the ports
     // are published, which only this side knows. A host that has closed `ctrlin`, or written
@@ -523,13 +532,15 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
     let mut ctrlin = ctrlin;
     let for_guest = Arc::new(Mutex::new(for_guest));
     let heard = Arc::new(Mutex::new(None::<Instant>));
+    // The info goes to a restored agent at once, which waits already, and to any other once it
+    // says it waits: the clock in it is the host's as the agent takes it.
     std::thread::spawn({
         let for_guest = Arc::clone(&for_guest);
-        let saving = save.is_some();
+        let restoring = restore.is_some();
         let info = info.clone();
         move || {
-            if !saving {
-                let _ = wire::send(&mut *for_guest.lock().unwrap(), &info);
+            if restoring {
+                let _ = wire::send(&mut *for_guest.lock().unwrap(), &now(info));
             }
             while let Ok(Some(message)) = wire::recv::<CtrlReq>(&mut ctrlin) {
                 let _ = wire::send(&mut *for_guest.lock().unwrap(), &message);
@@ -543,17 +554,16 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
         let heard = Arc::clone(&heard);
         let for_info = Arc::clone(&for_guest);
         let info_after = info.clone();
+        let rootfs = machine.rootfs.clone();
+        let snapshots = machine.snapshots.clone();
         move || {
-            // Sent only after a snapshot, on x86_64 Linux.
+            // Read only where a snapshot is taken, on x86_64 Linux.
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-            let _ = (&for_info, &info_after);
+            let _ = (&rootfs, &restored, &snapshots, &snapshot_host);
             while let Ok(Some(message)) = wire::recv::<CtrlResp>(&mut from_guest) {
-                spike_mark(match &message {
-                    CtrlResp::Waiting => "guest waiting",
-                    CtrlResp::Ready(_) => "guest ready",
-                    _ => "guest said",
-                });
                 if let CtrlResp::Waiting = message {
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    let mut taken = false;
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     if let Some(dir) = &save {
                         let started = Instant::now();
@@ -564,15 +574,19 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
                             }
                             std::process::exit(0);
                         }
-                        // Written aside and moved into place whole, so a machine restored from
-                        // it never reads one half written; the first of two to finish wins.
-                        let aside = dir.with_extension(format!("taking-{}", std::process::id()));
+                        let aside = snapshot::taking(dir);
                         match handle.snapshot(&aside) {
                             Ok(()) => {
-                                spike_mark("snapshot taken");
-                                if std::fs::rename(&aside, dir).is_err() {
+                                use std::os::unix::ffi::OsStrExt;
+                                let named = std::fs::write(
+                                    aside.join("rootfs"),
+                                    rootfs.as_os_str().as_bytes(),
+                                );
+                                if named.is_err() || std::fs::rename(&aside, dir).is_err() {
                                     let _ = std::fs::remove_dir_all(&aside);
                                 }
+                                let _ = std::fs::remove_file(dir.join(snapshot::TAKEN_BY));
+                                taken = true;
                             }
                             Err(e) => {
                                 log::error!("snapshot: {e}");
@@ -580,9 +594,16 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
                             }
                         }
                         let _ = handle.resume();
-                        let _ = wire::send(&mut *for_info.lock().unwrap(), &info_after);
                     }
                     let _ = &handle;
+                    let _ = wire::send(&mut *for_info.lock().unwrap(), &now(info_after.clone()));
+                    // Out of the way of what the agent says next: a snapshot taken is what the
+                    // home's snapshots grow by.
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    if taken && let Some(snapshots) = snapshots.clone() {
+                        let host = snapshot_host.clone();
+                        std::thread::spawn(move || snapshot::sweep(&snapshots, host.as_deref()));
+                    }
                     continue;
                 }
                 *heard.lock().unwrap() = Some(Instant::now());
@@ -590,6 +611,10 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
                     CtrlResp::Ready(_) => {
                         if let Some(disk) = &booting {
                             disk.booted();
+                        }
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                        if let Some(dir) = &restored {
+                            snapshot::restore_ready(dir);
                         }
                         send(&CtrlResp::Ready(addresses.clone()))
                     }
@@ -640,65 +665,13 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
     Err(Error::EventLoop)
 }
 
-/// Spike: where a snapshot of a machine of this one's shape is kept -- beside the sandboxes'
-/// disks, named for everything a restored guest has to find as it was: its vCPUs, memory,
-/// devices, root image and upper disk's size. None off Linux x86_64 and for a GPU's machine.
-fn spike_shape(machine: &MachineConfig, info: &wire::MachineInfo) -> Option<std::path::PathBuf> {
-    use std::hash::{Hash, Hasher};
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || machine.spec.gpu {
-        return None;
-    }
-    let home = machine.upper.parent()?.parent()?;
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    machine.spec.vcpus.hash(&mut hash);
-    machine.spec.ram_mib.hash(&mut hash);
-    (machine.spec.network || !machine.ports.is_empty()).hash(&mut hash);
-    info.shares.hash(&mut hash);
-    machine.rootfs.hash(&mut hash);
-    std::fs::metadata(&machine.upper)
-        .ok()?
-        .len()
-        .hash(&mut hash);
-    // Whether its disk offers the guest a write cache to flush, which the guest negotiated.
-    crate::disks::disks()
-        .flushed(&machine.upper)
-        .hash(&mut hash);
-    // This binary, whose libkrun and agent wrote the snapshot.
-    let exe = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
-    (exe.len(), exe.modified().ok()).hash(&mut hash);
-    let dir = home.join("snapshots");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join(format!("{:016x}", hash.finish())))
-}
-
-/// Spike: `what`, with this process's id and the wall clock in microseconds, appended to
-/// `VIRTX_SPIKE_TRACE`.
-pub(crate) fn spike_mark(what: &str) {
-    use std::io::Write;
-    if let Some(path) = std::env::var_os("VIRTX_SPIKE_TRACE") {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_micros();
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)
-        {
-            let _ = writeln!(file, "{} {now} {what}", std::process::id());
-        }
-    } else if CTRLOUT.get().is_some() {
-        // To the host, which times its start by them.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_micros();
-        let _ = send(&CtrlResp::Log {
-            level: "WARN".into(),
-            target: "spike-mark".into(),
-            message: format!("{now} {what}"),
-        });
-    }
+/// `info` with the host's wall clock now.
+fn now(mut info: wire::MachineInfo) -> wire::MachineInfo {
+    info.now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since| (since.as_secs() as i64, since.subsec_nanos()));
+    info
 }
 
 /// 64 bytes of the host's randomness, or none where it has none to read.
@@ -780,10 +753,6 @@ impl log::Log for Logger {
     }
 
     fn log(&self, record: &log::Record) {
-        if record.target() == "spike" {
-            spike_mark(&record.args().to_string());
-            return;
-        }
         let message = record.args().to_string();
         // A terminal ends its lines with `\r\n`, and libkrun takes off only the `\n`.
         let message = match record.target() {

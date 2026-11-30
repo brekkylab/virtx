@@ -2498,25 +2498,31 @@ async fn a_build_s_machine_takes_no_snapshot(home: Home) {
     assert_eq!(taken, Vec::<PathBuf>::new());
 }
 
-/// A machine has the host's clock, the first of its shape -- which takes the snapshot as its
-/// agent waits -- among them.
+/// A machine has the host's clock: the first of its shape, which takes the snapshot as its agent
+/// waits, and one restored from that snapshot a second later.
 async fn a_machine_has_the_host_s_clock(home: Home) {
     let mut args = SandboxCreateArgs::new(DEBIAN);
     args.memory_mib = Some(1024);
-    let sandbox = home.sandbox(&args, None).await;
-    let before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64();
-    let (lines, code) = run(&sandbox, &["date", "+%s.%N"], None).await.unwrap();
-    assert_eq!(code, 0, "{lines:?}");
-    let guest: f64 = lines[0].parse().unwrap();
-    assert!(
-        guest >= before - 0.25,
-        "the guest's clock {guest:.3} is {:.3} s behind the host's",
-        before - guest
-    );
-    close(sandbox).await;
+    let first = home.sandbox(&args, None).await;
+    // The snapshot older than the bound below by the time the second is restored from it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let second = home.sandbox(&args, None).await;
+    for sandbox in [&first, &second] {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let (lines, code) = run(sandbox, &["date", "+%s.%N"], None).await.unwrap();
+        assert_eq!(code, 0, "{lines:?}");
+        let guest: f64 = lines[0].parse().unwrap();
+        assert!(
+            guest >= before - 0.25,
+            "the guest's clock {guest:.3} is {:.3} s behind the host's",
+            before - guest
+        );
+    }
+    close(first).await;
+    close(second).await;
 }
 
 /// A restore that fails to build boots its machine in full instead, and leaves its shape's

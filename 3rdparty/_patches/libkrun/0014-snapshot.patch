@@ -24,11 +24,11 @@ It can go once libkrun saves and restores a machine itself, with the devices vir
  src/libkrun/src/api/vmm_builder.rs            |  33 ++
  src/libkrun/src/vmm/builder.rs                | 111 +++++-
  .../src/vmm/device_manager/kvm/mmio.rs        |   8 +-
- src/libkrun/src/vmm/linux/vstate.rs           | 116 +++++-
+ src/libkrun/src/vmm/linux/vstate.rs           | 127 +++++-
  src/libkrun/src/vmm/mod.rs                    |  49 ++-
  src/libkrun/src/vmm/resources.rs              |   5 +
  src/libkrun/src/vmm/snapshot.rs               | 373 ++++++++++++++++++
- 17 files changed, 943 insertions(+), 79 deletions(-)
+ 17 files changed, 953 insertions(+), 80 deletions(-)
  create mode 100644 src/devices/src/virtio/snapshot.rs
  create mode 100644 src/libkrun/src/vmm/snapshot.rs
 
@@ -546,7 +546,7 @@ index 00000000..53fde319
 +    pub device: Vec<u8>,
 +}
 diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
-index 5534d224..b029b7b4 100644
+index 56637315..7218fb4f 100644
 --- a/src/libkrun/src/api/vmm_builder.rs
 +++ b/src/libkrun/src/api/vmm_builder.rs
 @@ -41,6 +41,8 @@ pub struct VmmBuilder<'a> {
@@ -611,7 +611,7 @@ index 5534d224..b029b7b4 100644
          vm_resources.smbios_oem_strings = Some(builder_cfg.smbios_oem_strings);
      }
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index d13be75e..f866ab2f 100644
+index d13be75e..729964b4 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
 @@ -120,6 +120,8 @@ use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
@@ -638,7 +638,7 @@ index d13be75e..f866ab2f 100644
 +    // A machine restored from a snapshot: its memory, vCPUs and devices are set from it, and
 +    // nothing of a boot is written into it.
 +    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
-+    let mut restoring = vm_resources
++    let restoring = vm_resources
 +        .restore
 +        .as_ref()
 +        .map(|dir| {
@@ -852,10 +852,29 @@ index 732ad768..4ad3d014 100644
          let ret = (self.mmio_base, irq);
          self.id_to_dev_info.insert(
 diff --git a/src/libkrun/src/vmm/linux/vstate.rs b/src/libkrun/src/vmm/linux/vstate.rs
-index c0064595..c7a82ea6 100644
+index c0064595..ada5b39f 100644
 --- a/src/libkrun/src/vmm/linux/vstate.rs
 +++ b/src/libkrun/src/vmm/linux/vstate.rs
-@@ -858,7 +858,6 @@ impl Vm {
+@@ -207,6 +207,9 @@ pub enum Error {
+     /// Failed to set KVM vcpu msrs.
+     VcpuSetMsrs(kvm_ioctls::Error),
+     #[cfg(target_arch = "x86_64")]
++    /// KVM set fewer vcpu msrs than it was given.
++    VcpuSetMsrsIncomplete,
++    #[cfg(target_arch = "x86_64")]
+     /// Failed to set KVM vcpu regs.
+     VcpuSetRegs(kvm_ioctls::Error),
+     #[cfg(target_arch = "x86_64")]
+@@ -372,6 +375,8 @@ impl Display for Error {
+             #[cfg(target_arch = "x86_64")]
+             VcpuSetMsrs(e) => write!(f, "Failed to set KVM vcpu msrs: {e}"),
+             #[cfg(target_arch = "x86_64")]
++            VcpuSetMsrsIncomplete => write!(f, "KVM set fewer vcpu msrs than it was given"),
++            #[cfg(target_arch = "x86_64")]
+             VcpuSetRegs(e) => write!(f, "Failed to set KVM vcpu regs: {e}"),
+             #[cfg(target_arch = "x86_64")]
+             VcpuSetSregs(e) => write!(f, "Failed to set KVM vcpu sregs: {e}"),
+@@ -858,7 +863,6 @@ impl Vm {
          self.fd.clone()
      }
  
@@ -863,7 +882,7 @@ index c0064595..c7a82ea6 100644
      #[cfg(target_arch = "x86_64")]
      /// Saves and returns the Kvm Vm state.
      pub fn save_state(&self) -> Result<VmState> {
-@@ -901,7 +900,6 @@ impl Vm {
+@@ -901,7 +905,6 @@ impl Vm {
          })
      }
  
@@ -871,7 +890,7 @@ index c0064595..c7a82ea6 100644
      #[cfg(target_arch = "x86_64")]
      /// Restores the Kvm Vm state.
      pub fn restore_state(&self, state: &VmState) -> Result<()> {
-@@ -922,17 +920,39 @@ impl Vm {
+@@ -922,17 +925,39 @@ impl Vm {
      }
  }
  
@@ -913,7 +932,7 @@ index c0064595..c7a82ea6 100644
  /// Encapsulates configuration parameters for the guest vCPUS.
  #[derive(Debug, Eq, PartialEq)]
  pub struct VcpuConfig {
-@@ -1365,7 +1385,6 @@ impl Vcpu {
+@@ -1365,7 +1390,6 @@ impl Vcpu {
          ))
      }
  
@@ -921,7 +940,7 @@ index c0064595..c7a82ea6 100644
      #[cfg(target_arch = "x86_64")]
      fn save_state(&self) -> Result<VcpuState> {
          /*
-@@ -1391,17 +1410,6 @@ impl Vcpu {
+@@ -1391,17 +1415,6 @@ impl Vcpu {
           * meaningful. For SET_MSRS it will then contain good data.
           */
  
@@ -939,7 +958,7 @@ index c0064595..c7a82ea6 100644
          let mp_state = self.fd.get_mp_state().map_err(Error::VcpuGetMpState)?;
          let regs = self.fd.get_regs().map_err(Error::VcpuGetRegs)?;
          let sregs = self.fd.get_sregs().map_err(Error::VcpuGetSregs)?;
-@@ -1409,8 +1417,23 @@ impl Vcpu {
+@@ -1409,8 +1422,23 @@ impl Vcpu {
          let xcrs = self.fd.get_xcrs().map_err(Error::VcpuGetXcrs)?;
          let debug_regs = self.fd.get_debug_regs().map_err(Error::VcpuGetDebugRegs)?;
          let lapic = self.fd.get_lapic().map_err(Error::VcpuGetLapic)?;
@@ -965,7 +984,7 @@ index c0064595..c7a82ea6 100644
          let vcpu_events = self
              .fd
              .get_vcpu_events()
-@@ -1429,9 +1452,8 @@ impl Vcpu {
+@@ -1429,9 +1457,8 @@ impl Vcpu {
          })
      }
  
@@ -976,7 +995,20 @@ index c0064595..c7a82ea6 100644
          /*
           * Ordering requirements:
           *
-@@ -1675,6 +1697,14 @@ impl Vcpu {
+@@ -1476,7 +1503,11 @@ impl Vcpu {
+         self.fd
+             .set_lapic(&state.lapic)
+             .map_err(Error::VcpuSetLapic)?;
+-        self.fd.set_msrs(&state.msrs).map_err(Error::VcpuSetMsrs)?;
++        // KVM stops at the first MSR it cannot set and answers how many it set before it.
++        let set = self.fd.set_msrs(&state.msrs).map_err(Error::VcpuSetMsrs)?;
++        if set < state.msrs.as_fam_struct_ref().nmsrs as usize {
++            return Err(Error::VcpuSetMsrsIncomplete);
++        }
+         self.fd
+             .set_vcpu_events(&state.vcpu_events)
+             .map_err(Error::VcpuSetVcpuEvents)?;
+@@ -1675,6 +1706,14 @@ impl Vcpu {
                      )));
                      continue;
                  }
@@ -991,7 +1023,7 @@ index c0064595..c7a82ea6 100644
                  Err(TryRecvError::Disconnected) => {
                      return self.exit(VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR));
                  }
-@@ -1738,6 +1768,14 @@ impl Vcpu {
+@@ -1738,6 +1777,14 @@ impl Vcpu {
                  let _ = reply.send(());
                  StateMachine::next(Self::running)
              }
@@ -1006,7 +1038,7 @@ index c0064595..c7a82ea6 100644
              #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
              Ok(VcpuEvent::RestoreCounter { counter, reply }) => {
                  let result = write_counter(&self.fd, counter).map_err(|e| {
-@@ -1820,6 +1858,41 @@ pub struct VcpuState {
+@@ -1820,6 +1867,41 @@ pub struct VcpuState {
      xsave: kvm_xsave,
  }
  
@@ -1048,7 +1080,7 @@ index c0064595..c7a82ea6 100644
  #[derive(Debug)]
  /// List of events that the Vcpu can receive.
  pub enum VcpuEvent {
-@@ -1827,6 +1900,9 @@ pub enum VcpuEvent {
+@@ -1827,6 +1909,9 @@ pub enum VcpuEvent {
      Pause(Sender<result::Result<Option<u64>, String>>),
      /// Event that should resume the Vcpu.
      Resume(Sender<()>),
@@ -1142,7 +1174,7 @@ index c1af50bd..69d8c9a3 100644
                  if let Err(e) = res {
                      error!("vm {req:?} failed: {e}");
 diff --git a/src/libkrun/src/vmm/resources.rs b/src/libkrun/src/vmm/resources.rs
-index 95117a2a..89c1652b 100644
+index bf1b5f75..605a4961 100644
 --- a/src/libkrun/src/vmm/resources.rs
 +++ b/src/libkrun/src/vmm/resources.rs
 @@ -135,6 +135,9 @@ pub struct VmResources {
@@ -1166,7 +1198,7 @@ index 95117a2a..89c1652b 100644
  
 diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
 new file mode 100644
-index 00000000..4e0f1dca
+index 00000000..89cc7e88
 --- /dev/null
 +++ b/src/libkrun/src/vmm/snapshot.rs
 @@ -0,0 +1,373 @@
@@ -1179,8 +1211,8 @@ index 00000000..4e0f1dca
 +//! <dir>/memory   the guest's RAM, region after region, sparse where a page is zero
 +//! ```
 +//!
-+//! A restore maps `memory` privately over the guest's RAM, so pages are read from the file as
-+//! the guest touches them and copied only when it writes them. A snapshot is a host's own: its
++//! A restore reads `memory` into the guest's RAM before the guest runs; `VIRTX_SNAPSHOT_MAPPED`
++//! maps it privately instead, a page read as the guest touches it. A snapshot is a host's own: its
 +//! vCPU state names the host's CPU features, and nothing here checks them on another.
 +
 +use std::fs::{self, File};
@@ -1301,8 +1333,8 @@ index 00000000..4e0f1dca
 +    Ok(())
 +}
 +
-+/// Maps `dir/memory` privately over the guest's RAM, which must be laid out as `regions` says.
-+/// Nothing may have been written to RAM before, since this replaces it.
++/// Puts `dir/memory` in the guest's RAM, which must be laid out as `regions` says: read into it, or
++/// with `VIRTX_SNAPSHOT_MAPPED` mapped privately over it. Nothing written to RAM before is kept.
 +pub(crate) fn map_memory(
 +    dir: &Path,
 +    mem: &GuestMemoryMmap,

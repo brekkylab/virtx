@@ -2142,6 +2142,7 @@ async fn the_embedder_decides_and_hears_of_each_flow_to_the_internet(home: Home)
         .inspect(|(sandbox, _, _)| assert_eq!(*sandbox, id))
         .map(|(_, _, message)| message.clone())
         .collect();
+    assert!(told.len() >= 2, "told too little: {told:?}");
     assert_eq!(
         told[..2],
         [
@@ -3199,13 +3200,13 @@ fn at_once() -> usize {
 struct Refusing;
 
 impl Outward for Refusing {
-    fn outward(&self, given: &serde_json::Value, to: std::net::SocketAddr) -> bool {
+    fn outward(&self, given: &serde_json::Value, flow: &outward::Flow) -> bool {
         if given.is_null() {
             return true;
         }
-        let ip = to.ip().to_string();
+        let ip = flow.to.ip().to_string();
         let refused = (given["refuse"].as_array().into_iter().flatten()).any(|r| r == ip.as_str());
-        outward::tell(serde_json::json!({ "to": to.to_string(), "refused": refused }));
+        outward::tell(serde_json::json!({ "to": flow.to.to_string(), "refused": refused }));
         !refused
     }
 }

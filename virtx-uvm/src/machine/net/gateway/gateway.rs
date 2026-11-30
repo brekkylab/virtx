@@ -17,6 +17,7 @@ use super::egress::{Egress, is_dns};
 use super::flow::{EndpointPair, Flows};
 use super::link::Link;
 use crate::machine::ClientRelay;
+use crate::outward::Protocol;
 
 /// The link's key in the poller, below the one the poller keeps for itself. The nameserver's
 /// socket is under it, and a published port's listener under that, by its place; a flow's is
@@ -172,7 +173,7 @@ impl Gateway {
                 }
                 Frame::Udp { ends, payload } => {
                     self.flows.udp(&self.poller, ends, &frame[payload], || {
-                        self.egress.route(ends.1)
+                        self.egress.route(ends.1, Protocol::Udp)
                     });
                     self.link.skip();
                 }

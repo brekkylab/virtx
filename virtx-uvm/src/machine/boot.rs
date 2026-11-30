@@ -430,6 +430,16 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
     }
 
     // The whole of what having neither is: no device -- see `net`.
+    // Given something for an `Outward` this process has none of, its flows would go undecided.
+    if machine.spec.network && machine.spec.outward.is_some() && crate::outward::outward().is_none()
+    {
+        return Err(Error::io(
+            "deciding the machine's flows",
+            io::Error::other(
+                "it was given something for an Outward, and none is set in its process",
+            ),
+        ));
+    }
     if machine.spec.network || !published.is_empty() || machine.client_ports.is_some() {
         devices.add(net::device(
             machine.spec.network,
@@ -568,10 +578,29 @@ pub(super) unsafe fn hold(ctrlin: u64, ctrlout: u64) -> File {
     ctrlin
 }
 
-/// Tell the host what the embedder's code in this process told it: lost where it is not a
-/// machine's process.
+/// How many of what the embedder's code told may wait to be written to the host.
+const TOLD_WAITING: usize = 1024;
+
+/// Tell the host what the embedder's code in this process told it, from a thread of its own, so
+/// the network's thread that told it never waits on the host reading: dropped while
+/// [`TOLD_WAITING`] wait already, and lost where it is not a machine's process.
 pub(crate) fn tell_host(message: serde_json::Value) {
-    let _ = send(&CtrlResp::Told(message));
+    static TOLD: OnceLock<Option<std::sync::mpsc::SyncSender<serde_json::Value>>> = OnceLock::new();
+    let told = TOLD.get_or_init(|| {
+        let (told, waiting) = std::sync::mpsc::sync_channel(TOLD_WAITING);
+        std::thread::Builder::new()
+            .name("told".into())
+            .spawn(move || {
+                for message in waiting {
+                    let _ = send(&CtrlResp::Told(message));
+                }
+            })
+            .ok()
+            .map(|_| told)
+    });
+    if let Some(told) = told {
+        let _ = told.try_send(message);
+    }
 }
 
 /// Tell the host `message`.

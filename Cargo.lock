@@ -1447,7 +1447,7 @@ dependencies = [
 [[package]]
 name = "http-over-x"
 version = "0.1.0"
-source = "git+https://github.com/ailoy-co/http-over-x?rev=266037f82382f1d90a1ae694e73df5ddf50880d8#266037f82382f1d90a1ae694e73df5ddf50880d8"
+source = "git+https://github.com/ailoy-co/http-over-x?rev=eeb526d1a11800aeb9f15d2e8407818742224afc#eeb526d1a11800aeb9f15d2e8407818742224afc"
 dependencies = [
  "async-stream",
  "base64 0.22.1",

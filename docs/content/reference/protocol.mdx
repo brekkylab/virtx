@@ -45,9 +45,9 @@ Both [transports](#transport) carry HTTP, and every endpoint is reached the same
 
 The server listens on TCP and is reached over HTTP at a base URL, such as `https://host/`.
 Endpoints are paths under it.
-The server MUST offer HTTP/2 (RFC 9113), which a client speaks alone: agreed on with ALPN as TLS opens over `https`, and with prior knowledge over `http`.
-It MAY also offer HTTP/1.1 and HTTP/3.
-A [port's](#ports) WebSocket is a stream of the HTTP/2 connection, opened with an extended `CONNECT` (RFC 8441), so the server MUST send `SETTINGS_ENABLE_CONNECT_PROTOCOL`.
+The server MUST offer HTTP/2 (RFC 9113), which a client sends every request over: agreed on with ALPN as TLS opens over `https`, and with prior knowledge over `http`.
+A [port's](#ports) WebSocket is a connection of its own, opened with a `GET` that upgrades it from HTTP/1.1 (RFC 6455), as load balancers and proxies between take one, so the server MUST also offer HTTP/1.1.
+It MAY also offer HTTP/3.
 
 The server keeps nothing between requests for the transport's sake.
 
@@ -64,7 +64,7 @@ A request with no `Origin`, from any non-browser client, is not refused for that
 The client starts the server as a child process, and the server's stdin and stdout together carry one HTTP/2 connection (RFC 9113), with the client as its client.
 
 - The connection starts with prior knowledge (RFC 9113, section 3.3): the client sends the connection preface first, with no TLS and no upgrade. Requests use the `http` scheme. The authority is not checked.
-- The server sends `SETTINGS_ENABLE_CONNECT_PROTOCOL`, and a [port's](#ports) WebSocket is opened as over TCP, with an extended `CONNECT` (RFC 8441).
+- The server sends `SETTINGS_ENABLE_CONNECT_PROTOCOL`, and a [port's](#ports) WebSocket is a stream of the connection, opened with an extended `CONNECT` (RFC 8441).
 - Neither side writes anything else there: the client MUST NOT to stdin, and the server MUST NOT to stdout.
 - The server MAY write UTF-8 text to stderr for a person to read. The client MAY capture, forward or ignore it.
 - The connection has one client. The server takes no [credentials](#authentication) and checks no [`Origin`](#origin), and the client reaches every [project](#projects) it has.

@@ -5,8 +5,8 @@
 //! address is asked for. Otherwise the forwarder listens at that address, and each connection to
 //! it is carried to the `url` where there is one, and in a WebSocket of the subprotocol
 //! `virtx.tcp` to `/sandboxes/{id}/ports/{port}` where there is none, its bytes as binary
-//! messages: a stream of the same HTTP/2 connection the requests go by, over either transport,
-//! with their credentials and project.
+//! messages, with the requests' credentials and project: over TCP, a connection of its own,
+//! upgraded from HTTP/1.1; over stdio, a stream of the HTTP/2 connection the requests go by.
 //!
 //! A port on local is reached by the sandbox's processes at `10.0.2.2`, each of their
 //! connections carried to the forwarder's target on this machine. The server is held a WebSocket

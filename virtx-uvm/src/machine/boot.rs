@@ -75,8 +75,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use krun::{
-    BalloonDevice, BlockDevice, ConsoleDevice, DiskFormat, FreePageReportingMode, FsDevice,
-    FsOverlay, MmioDeviceManager, Payload, RngDevice, SyncMode, VmmBuilder,
+    AttachContext, AttachDevice, BalloonDevice, BlockDevice, ConsoleDevice, DiskFormat, DynStorage,
+    FreePageReportingMode, FsDevice, FsOverlay, MmioDeviceManager, Payload, RngDevice, SyncMode,
+    VmmBuilder, VmmError,
 };
 use oci_spec::image::Config;
 use serde::{Deserialize, Serialize};
@@ -405,9 +406,10 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
         None => BlockDevice::new("vdb", upper_path, DiskFormat::Raw),
     }
     .map_err(|e| Error::vmm("attaching the upper disk", e))?;
-    if !crate::disks::disks().flushed(&machine.upper) {
+    if machine.sandbox_disk.is_some() && !crate::disks::disks().flushed(&machine.upper) {
         upper_device.set_sync_mode(SyncMode::None);
     }
+    let synced_on_stop = opened.as_ref().map(|disk| SyncedOnStop(disk.storage()));
     // Told its machine has booted, as its agent says it is ready.
     let booting = opened.clone();
     if let Some(disk) = opened {
@@ -445,6 +447,9 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
     // doc.
     devices.add(lower);
     devices.add(upper_device);
+    if let Some(synced) = synced_on_stop {
+        devices.add(synced);
+    }
 
     for share in shares {
         devices.add(share);
@@ -701,6 +706,23 @@ fn executable(dir: &Path, deep: bool) {
                 path.display()
             );
         }
+    }
+}
+
+/// The storage an embedder's disk was opened with, flushed and synced as the machine stops,
+/// once its guest has synced: libkrun asks it for neither then, since it ends the process
+/// without dropping the disk, and a guest told its disk has no write cache never asks.
+struct SyncedOnStop(Box<dyn DynStorage>);
+
+impl<'a> AttachDevice<'a> for SyncedOnStop {
+    fn attach(self: Box<Self>, ctx: &mut AttachContext) -> std::result::Result<(), VmmError> {
+        let storage = self.0;
+        ctx.push_exit_observer(Arc::new(Mutex::new(move || {
+            if let Err(e) = storage.dyn_flush().and_then(|()| storage.dyn_sync()) {
+                log::error!("syncing the upper disk as the machine stops: {e}");
+            }
+        })));
+        Ok(())
     }
 }
 

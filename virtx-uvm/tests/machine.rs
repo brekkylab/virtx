@@ -230,10 +230,11 @@ impl Limit {
 
 /// Sandboxes' disks as an embedder's: each read and written through storage of its own -- the
 /// file, opened as libkrun would -- and served only under a test's home with a `serve` file in
-/// it, as an embedder serves some disks and not others. What each is served from and when its
-/// machine booted noted in `marks/` beside the test's `sandbox/`, how many are served counted,
-/// and those served, made whole and forgotten noted; made whole or forgotten refused under a
-/// test's home with a `whole-fails` or `forget-fails` file in it.
+/// it, as an embedder serves some disks and not others. What each is served from, when its
+/// machine booted and each sync its storage was asked for noted in `marks/` beside the test's
+/// `sandbox/`, how many are served counted, and those served, made whole and forgotten noted;
+/// made whole or forgotten refused under a test's home with a `whole-fails` or `forget-fails`
+/// file in it, and not flushed under one with an `unflushed` file in it.
 struct Embedded;
 
 /// How many sandbox disks are served now, each while its machine is up.
@@ -270,11 +271,75 @@ impl MachineDisk for Opened {
         let options = imago::StorageOpenOptions::new()
             .write(true)
             .filename(&self.0);
-        Box::new(imago::file::File::open(options).unwrap())
+        let file = imago::file::File::open(options).unwrap();
+        Box::new(Noted(file, mark(&self.0, "synced")))
     }
 
     fn booted(&self) {
         std::fs::write(mark(&self.0, "booted"), "").unwrap();
+    }
+}
+
+/// A disk's file, each sync asked of it noted as a line of the file at `.1`.
+#[derive(Debug)]
+struct Noted(virtx_uvm::disks::imago::file::File, PathBuf);
+
+impl std::fmt::Display for Noted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl virtx_uvm::disks::imago::Storage for Noted {
+    fn size(&self) -> std::io::Result<u64> {
+        self.0.size()
+    }
+
+    fn get_filename(&self) -> Option<PathBuf> {
+        self.0.get_filename()
+    }
+
+    unsafe fn pure_readv(
+        &self,
+        bufv: virtx_uvm::disks::imago::io_buffers::IoVectorMut<'_>,
+        offset: u64,
+    ) -> std::io::Result<()> {
+        // SAFETY: as the caller promised of this call.
+        unsafe { self.0.pure_readv(bufv, offset) }
+    }
+
+    unsafe fn pure_writev(
+        &self,
+        bufv: virtx_uvm::disks::imago::io_buffers::IoVector<'_>,
+        offset: u64,
+    ) -> std::io::Result<()> {
+        // SAFETY: as the caller promised of this call.
+        unsafe { self.0.pure_writev(bufv, offset) }
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        use std::io::Write as _;
+        self.0.sync()?;
+        let mut noted = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.1)?;
+        noted.write_all(b"synced\n")
+    }
+
+    unsafe fn invalidate_cache(&self) -> std::io::Result<()> {
+        // SAFETY: as the caller promised of this call.
+        unsafe { self.0.invalidate_cache() }
+    }
+
+    fn get_storage_helper(
+        &self,
+    ) -> &virtx_uvm::disks::imago::storage::drivers::CommonStorageHelper {
+        self.0.get_storage_helper()
     }
 }
 
@@ -1952,6 +2017,28 @@ async fn a_disk_its_embedder_keeps_elsewhere_has_no_write_cache_to_flush(home: H
     assert_eq!(write_cache().await, "write through");
 }
 
+/// The storage of a disk its guest flushes nothing to is synced as its machine is parked, and
+/// what was written comes back at the next boot.
+async fn a_disk_not_flushed_is_synced_as_its_machine_is_parked(home: Home) {
+    std::fs::write(home.root.join("unflushed"), "").unwrap();
+    let sandbox = home.sandbox(&small(), None).await;
+    let disk = home
+        .root
+        .join("sandbox")
+        .join(format!("{}.ext4", sandbox.id()));
+    let wrote = ["sh", "-c", "echo kept > /root/kept && sync"];
+    run(&sandbox, &wrote, None).await.unwrap();
+    assert!(!mark(&disk, "synced").exists());
+
+    sandbox.park().await.unwrap();
+    let synced = std::fs::read_to_string(mark(&disk, "synced")).unwrap();
+    assert_eq!(synced.lines().count(), 1, "{synced:?}");
+
+    let (lines, _) = run(&sandbox, &["cat", "/root/kept"], None).await.unwrap();
+    assert_eq!(lines, ["kept"]);
+    close(sandbox).await;
+}
+
 async fn a_sandbox_whose_disk_fails_to_grow_boots_on_it_as_it_was(home: Home) {
     let mut args = small();
     args.disk_gib = Some(1);
@@ -3244,6 +3331,7 @@ fn main() -> ExitCode {
         a_resized_sandbox_boots_so_with_its_disk_grown_and_is_kept_so,
         a_sandbox_whose_disk_fails_to_grow_boots_on_it_as_it_was,
         a_disk_its_embedder_keeps_elsewhere_has_no_write_cache_to_flush,
+        a_disk_not_flushed_is_synced_as_its_machine_is_parked,
         a_sandbox_s_disk_is_made_whole_by_the_embedder_before_it_is_grown,
         a_sandbox_s_args_are_what_it_was_made_with_as_last_resized,
         a_sandbox_without_a_network_reaches_nothing_off_its_machine,

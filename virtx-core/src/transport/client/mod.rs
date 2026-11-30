@@ -143,6 +143,13 @@ impl TransportClient {
         Tcp::connect(url, auth, headers).map(|tcp| Self::new(Connection::Tcp(tcp)))
     }
 
+    /// [`connect`](Self::connect) to a test's own server over HTTPS, trusting `certificate`
+    /// alone.
+    #[cfg(test)]
+    pub(crate) fn trusting(url: &str, certificate: reqwest::Certificate) -> Self {
+        Self::new(Connection::Tcp(Tcp::trusting(url, certificate).unwrap()))
+    }
+
     /// Send `auth` with every request from now on, in place of what was given at
     /// [`connect`](Self::connect): a new token, when the server's are short-lived. A forwarder
     /// already open sends it with its next connection. Over stdio, where none is sent, nothing

@@ -394,7 +394,7 @@ fn reach(
             let path = format!("sandboxes/{}/ports/{port}", segment(sandbox));
             let url = (tcp.base.join(&path)).map_err(|e| Error::Client(format!("{path}: {e}")))?;
             Ok(Reached::Tunnel {
-                http: tcp.http.clone(),
+                http: tcp.held.clone(),
                 credentials: Arc::clone(&tcp.credentials),
                 headers: Arc::clone(&tcp.headers),
                 project: (client.project.read())
@@ -763,7 +763,7 @@ async fn take_local(
             sent.insert(PROJECT_HEADER, project);
         }
         let waiting = match tcp.credentials.token().await {
-            Ok(token) => open(&tcp.http, token.as_deref(), sent, url.clone()).await,
+            Ok(token) => open(&tcp.held, token.as_deref(), sent, url.clone()).await,
             Err(e) => Err(ForwardError::new(format!(
                 "no token to reach the server: {e}"
             ))),
@@ -909,8 +909,17 @@ mod tests {
     /// first connection at once and echoes every later one, and whose every other port is
     /// refused. Given `token`, it wants it as a bearer token.
     async fn serve(token: Option<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/virtx/", listener.local_addr().unwrap());
+        let app = ports(token);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        base
+    }
+
+    /// The ports [`serve`] serves, under `/virtx/`.
+    fn ports(token: Option<&'static str>) -> axum::Router {
         let late = Arc::new(AtomicUsize::new(0));
-        let app = axum::Router::new().route(
+        axum::Router::new().route(
             "/virtx/sandboxes/{sandbox}/ports/{port}",
             axum::routing::get(
                 move |Path((sandbox, _port)): Path<(String, u16)>,
@@ -967,11 +976,27 @@ mod tests {
                         })
                 },
             ),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/virtx/", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        base
+        )
+    }
+
+    /// Over HTTPS to a server that offers HTTP/2, a port's connection is still carried: its
+    /// WebSocket is upgraded from HTTP/1.1. The client trusts the test's own certificate and is
+    /// otherwise the one `connect` makes.
+    #[tokio::test]
+    async fn over_https_a_port_is_carried_where_the_server_offers_http2() {
+        let (base, certificate, _) = super::super::tls::serve(ports(None)).await;
+        let client = TransportClient::trusting(&format!("{base}virtx/"), certificate);
+        let (forward, forwarding) =
+            PortForwarder::open(Arc::new(client), PortForwarderArgs::new("open", 7000));
+        let _forwarding = tokio::spawn(forwarding);
+        let address: SocketAddr = forward.opened().await.unwrap().parse().unwrap();
+
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(b"one").await.unwrap();
+        let mut echoed = [0u8; 3];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"one");
+        assert_eq!(forward.last_error(), None);
     }
 
     #[tokio::test]
@@ -1291,7 +1316,16 @@ mod tests {
             opened: Arc<AtomicUsize>,
             answered: mpsc::UnboundedSender<Vec<u8>>,
         ) -> String {
-            let app = Router::new().route(
+            let app = app(opened, answered);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            base
+        }
+
+        /// What [`serve`] serves.
+        fn app(opened: Arc<AtomicUsize>, answered: mpsc::UnboundedSender<Vec<u8>>) -> Router {
+            Router::new().route(
                 "/sandboxes/{id}/client-ports/{port}",
                 get(
                     move |Path((id, port)): Path<(String, u16)>, upgrade: WebSocketUpgrade| {
@@ -1323,11 +1357,38 @@ mod tests {
                         }
                     },
                 ),
-            );
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}/", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, app).await });
-            base
+            )
+        }
+
+        /// Over HTTPS to a server that offers HTTP/2, a connection said on a port on local is
+        /// still carried to the target: its WebSocket is upgraded from HTTP/1.1. The client
+        /// trusts the test's own certificate and is otherwise the one `connect` makes.
+        #[tokio::test]
+        async fn over_https_a_connection_said_is_carried_where_the_server_offers_http2() {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = target.local_addr().unwrap().to_string();
+            let (answered, mut answers) = mpsc::unbounded_channel();
+            let app = app(Arc::new(AtomicUsize::new(0)), answered);
+            let (base, certificate, _) = super::super::super::tls::serve(app).await;
+            let client = TransportClient::trusting(&base, certificate);
+            let args = PortForwarderArgs::new("s", 9222)
+                .on(PortSide::Local)
+                .local(&at);
+            let (forward, forwarding) = PortForwarder::open(&client, args);
+            let carried = async {
+                assert_eq!(forward.opened().await.unwrap(), at);
+                let (mut reached, _) = target.accept().await.unwrap();
+                let mut said = [0u8; 2];
+                reached.read_exact(&mut said).await.unwrap();
+                assert_eq!(&said, b"hi");
+                reached.write_all(b"back").await.unwrap();
+                answers.recv().await.unwrap()
+            };
+            tokio::select! {
+                answer = carried => assert_eq!(answer, b"back"),
+                () = forwarding => panic!("ended"),
+            }
+            assert_eq!(forward.last_error(), None);
         }
 
         /// Each connection said is carried between its WebSocket and the target, and another

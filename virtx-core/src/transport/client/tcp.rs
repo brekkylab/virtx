@@ -24,22 +24,36 @@ pub(super) fn current<T: Clone>(shared: &Shared<T>) -> T {
 
 /// What requests go out through. Over HTTPS it speaks HTTP/2 where the server offers it, so
 /// requests at once are streams of one connection rather than a connection, and a TLS
-/// handshake, each.
+/// handshake, each. A server holds a connection to so many streams at once (virtx cloud's to
+/// 128), and past them a request waits for one to end, on the one connection: so what is held
+/// open for as long as a job runs goes through [`held`] instead.
 pub(super) fn requests() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
-/// What a port's WebSocket is opened with: HTTP/1.1 alone, the version a WebSocket upgrades
-/// from.
-pub(super) fn upgrades() -> reqwest::ClientBuilder {
+/// What a request held open for as long as a job runs is sent through -- a log, which accepts
+/// `text/event-stream` -- and a port's WebSocket opened with: HTTP/1.1 alone, a connection
+/// each, which no number of them holds another back; and the version a WebSocket upgrades from.
+pub(super) fn held() -> reqwest::ClientBuilder {
     reqwest::Client::builder().http1_only()
+}
+
+/// Whether `headers` accept `text/event-stream`: a log, which the server holds open for as long
+/// as its job runs.
+fn held_open(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT).iter().any(|accept| {
+        accept
+            .to_str()
+            .is_ok_and(|accept| accept.contains("text/event-stream"))
+    })
 }
 
 /// The server at a base URL. Nothing to close: the server keeps nothing between requests.
 pub(super) struct Tcp {
+    /// What requests go out through ([`requests`]).
     pub(super) http: reqwest::Client,
-    /// What a port's WebSocket is opened with ([`upgrades`]).
-    pub(super) upgrades: reqwest::Client,
+    /// What a log is sent through, and a port's WebSocket opened with ([`held`]).
+    pub(super) held: reqwest::Client,
     /// Ends in `/`, so a path joins under it.
     pub(super) base: Url,
     pub(super) credentials: Arc<Credentials>,
@@ -50,6 +64,24 @@ impl Tcp {
     /// The server whose base URL is `url`, an `http` or `https` URL, with `auth` and `headers`
     /// sent on every request to it. Nothing is sent until the first request.
     pub(super) fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Tcp, Error> {
+        Tcp::connect_with(url, auth, headers, |client| client)
+    }
+
+    /// [`connect`](Tcp::connect), each of its clients trusting `certificate` alone: a test's
+    /// own server.
+    #[cfg(test)]
+    pub(super) fn trusting(url: &str, certificate: reqwest::Certificate) -> Result<Tcp, Error> {
+        let trust =
+            move |client: reqwest::ClientBuilder| client.tls_certs_only([certificate.clone()]);
+        Tcp::connect_with(url, Auth::None, HeaderMap::new(), trust)
+    }
+
+    fn connect_with(
+        url: &str,
+        auth: Auth,
+        headers: HeaderMap,
+        tls: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<Tcp, Error> {
         let mut base = Url::parse(url).map_err(|e| Error::Client(format!("{url}: {e}")))?;
         if !matches!(base.scheme(), "http" | "https") {
             return Err(Error::Client(format!("not an http or https URL: {base}")));
@@ -59,13 +91,13 @@ impl Tcp {
             base.set_path(&format!("{}/", base.path()));
         }
         let built = |client: reqwest::ClientBuilder| {
-            client
+            tls(client)
                 .build()
                 .map_err(|e| Error::Client(format!("an HTTP client: {e}")))
         };
         Ok(Tcp {
             http: built(requests())?,
-            upgrades: built(upgrades())?,
+            held: built(held())?,
             base,
             credentials: Arc::new(Credentials::new(auth)),
             headers: Arc::new(RwLock::new(headers)),
@@ -95,10 +127,13 @@ impl Tcp {
             .join(parts.uri.to_string().trim_start_matches('/'))
             .map_err(|e| Error::Client(format!("{}: {e}", parts.uri)))?;
         // The request's own headers win over the ones sent with every request.
+        let client = match held_open(&parts.headers) {
+            true => &self.held,
+            false => &self.http,
+        };
         let mut headers = current(&self.headers);
         headers.extend(parts.headers);
-        let request = self
-            .http
+        let request = client
             .request(parts.method, url)
             .body(reqwest::Body::wrap(body));
         let token = self.credentials.token().await.map_err(Error::Client)?;
@@ -185,7 +220,7 @@ mod tests {
 
     /// Over HTTPS to a server that offers HTTP/2, requests sent at once once a connection is
     /// open go as HTTP/2 streams of that one connection. The client trusts the test's own
-    /// certificate and is otherwise the one requests go out through.
+    /// certificate and is otherwise the one `connect` makes.
     #[tokio::test]
     async fn over_https_requests_are_http2_streams_of_one_connection() {
         let router = axum::Router::new().route(
@@ -193,8 +228,7 @@ mod tests {
             axum::routing::get(|version: http::Version| async move { format!("{version:?}") }),
         );
         let (url, certificate, accepted) = super::super::tls::serve(router).await;
-        let mut tcp = Tcp::connect(&url, Auth::None, HeaderMap::new()).unwrap();
-        tcp.http = requests().tls_certs_only([certificate]).build().unwrap();
+        let tcp = Tcp::trusting(&url, certificate).unwrap();
         let version = async || {
             let request = http::Request::get("/version")
                 .body(super::super::full(""))
@@ -207,5 +241,46 @@ mod tests {
         let versions = futures_util::future::join_all((0..8).map(|_| version())).await;
         assert!(versions.iter().all(|v| v == "HTTP/2.0"), "{versions:?}");
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Over HTTPS to a server that holds a connection to two streams at once, two logs held open
+    /// hold no other request back: a log goes on a connection of its own.
+    #[tokio::test]
+    async fn over_https_logs_held_open_hold_no_request_back_past_the_servers_streams() {
+        let router = axum::Router::new()
+            .route(
+                "/log",
+                axum::routing::get(|| async {
+                    // Held open, as a running job's log is.
+                    let never = futures_util::stream::pending::<Result<String, std::io::Error>>();
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(never),
+                    )
+                }),
+            )
+            .route("/version", axum::routing::get(|| async { "answered" }));
+        let (url, certificate, _) = super::super::tls::serve_streams(router, 2).await;
+        let tcp = Tcp::trusting(&url, certificate).unwrap();
+        let mut logs = Vec::new();
+        for _ in 0..2 {
+            let request = http::Request::get("/log")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(super::super::full(""))
+                .unwrap();
+            logs.push(tcp.send(request).await.unwrap());
+        }
+
+        let request = http::Request::get("/version")
+            .body(super::super::full(""))
+            .unwrap();
+        // A minute: what is tried is that it is answered, not how soon.
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(60), tcp.send(request))
+            .await
+            .expect("held back behind the logs")
+            .unwrap();
+        let body = answered.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "answered");
+        drop(logs);
     }
 }

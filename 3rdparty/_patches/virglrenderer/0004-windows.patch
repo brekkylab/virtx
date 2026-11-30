@@ -179,6 +179,19 @@ such context left its device and its memory until the VM ended, some 17 MiB of d
 memory a device plus all the host-visible memory it had in use, and some 73 MiB a llama.cpp run.
 Without a render server, `on_worker_thread` is set, as it is on a worker thread.
 
+**It does so on a thread of its own.** Destroying a vkr context waits for the GPU to finish
+what the guest left queued, then destroys each object (`vkDeviceWaitIdle`, `vkDestroy*`). Done on
+the virtio-gpu worker, which serves every context, it held up every other process's commands as
+long: 22 ms after a process that left 1 GiB of device memory behind, 33 to 38 ms after one that
+left 256 MiB mapped, and 0.66 to 0.71 s after one killed with two 370 ms submissions in flight. A
+context is now taken out of vkr on the worker, so the guest can create its ctx_id again at once,
+and destroyed on a teardown thread, which renderer cleanup joins. Its queue threads go on retiring
+until then, and what they retire is completed for the guest as before, since libkrun answers a
+fenced command only when its fence retires: vkr knows a context by an id venus never gives
+twice, not by its ctx_id, so they find the old context and never a new one with the same ctx_id.
+Afterwards a killed process and one that left 1 GiB behind held nothing up, and one that left
+256 MiB mapped about 20 ms.
+
 The guest kernel needs nothing: `config-libkrunfw-windows_x86_64` already sets
 `CONFIG_DRM_VIRTIO_GPU=y` and `CONFIG_DRM_VIRTIO_GPU_KMS=y`.
 
@@ -187,7 +200,7 @@ The guest kernel needs nothing: `config-libkrunfw-windows_x86_64` already sets
 Not before upstream builds on Windows and serves venus without passing descriptors.
 Parts of it stand alone and go when upstream has them: the null resource_map call in virgl_renderer_resource_map, VIRGL_EXPORT as __declspec(dllexport), and /FI in place of -imacros.
 ---
- meson.build                         |  40 ++-
+ meson.build                         |  40 +-
  meson_options.txt                   |   4 +-
  server/render_state.c               |   2 +-
  src/drm/drm-uapi/drm.h              |  24 ++
@@ -196,17 +209,17 @@ Parts of it stand alone and go when upstream has them: the null resource_map cal
  src/mman_win32.c                    |   9 +
  src/mman_win32.h                    |   4 +
  src/venus/vkr_allocator.c           |   4 +
- src/venus/vkr_context.c             |  59 +++-
+ src/venus/vkr_context.c             |  59 ++-
  src/venus/vkr_context.h             |   4 +-
  src/venus/vkr_device_memory.c       |  56 +++
  src/venus/vkr_library.c             |   5 +
  src/venus/vkr_physical_device.c     |   5 +
  src/venus/vkr_queue.c               |   4 +
- src/venus/vkr_renderer.c            |   8 +
- src/venus/vkr_renderer.h            |   1 +
+ src/venus/vkr_renderer.c            |  30 ++
+ src/venus/vkr_renderer.h            |  15 +
  src/venus/vkr_ring.c                |  16 +-
- src/venus_context.c                 | 511 ++++++++++++++++++++++++++++
- src/venus_context.h                 | 102 ++++++
+ src/venus_context.c                 | 628 ++++++++++++++++++++++++++++
+ src/venus_context.h                 | 119 ++++++
  src/virgl_context.c                 |   5 +
  src/virgl_context.h                 |   5 +
  src/virgl_fence.c                   |   5 +
@@ -214,11 +227,11 @@ Parts of it stand alone and go when upstream has them: the null resource_map cal
  src/virgl_resource.c                |   8 +
  src/virgl_resource.h                |   1 +
  src/virgl_util.c                    |   4 +
- src/virglrenderer.c                 |  58 +++-
+ src/virglrenderer.c                 |  61 ++-
  src/virglrenderer.h                 |  16 +-
- src/win32_compat.c                  |  78 +++++
- src/win32_compat.h                  |  61 ++++
- 31 files changed, 1090 insertions(+), 18 deletions(-)
+ src/win32_compat.c                  |  78 ++++
+ src/win32_compat.h                  |  61 +++
+ 31 files changed, 1263 insertions(+), 18 deletions(-)
  create mode 100644 src/venus_context.c
  create mode 100644 src/venus_context.h
  create mode 100644 src/win32_compat.c
@@ -714,10 +727,39 @@ index d75a2294..fdf0cabe 100644
  
  #include "vkr_context.h"
 diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
-index 5dfb8917..94c9bda1 100644
+index 5dfb8917..583ea79c 100644
 --- a/src/venus/vkr_renderer.c
 +++ b/src/venus/vkr_renderer.c
-@@ -180,6 +180,7 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+@@ -143,6 +143,28 @@ vkr_renderer_destroy_context(uint32_t ctx_id)
+    vkr_context_destroy(ctx);
+ }
+ 
++#ifndef ENABLE_RENDER_SERVER
++struct vkr_context *
++vkr_renderer_detach_context(uint32_t ctx_id)
++{
++   TRACE_FUNC();
++
++   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);
++   if (ctx)
++      list_del(&ctx->head);
++
++   return ctx;
++}
++
++void
++vkr_renderer_destroy_detached_context(struct vkr_context *ctx)
++{
++   TRACE_FUNC();
++
++   vkr_context_destroy(ctx);
++}
++#endif
++
+ bool
+ vkr_renderer_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size)
+ {
+@@ -180,6 +202,7 @@ vkr_renderer_create_resource(uint32_t ctx_id,
                               enum virgl_resource_fd_type *out_fd_type,
                               int *out_res_fd,
                               uint32_t *out_map_info,
@@ -725,7 +767,7 @@ index 5dfb8917..94c9bda1 100644
                               struct virgl_resource_vulkan_info *out_vulkan_info)
  {
     TRACE_FUNC();
-@@ -195,8 +196,15 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+@@ -195,8 +218,15 @@ vkr_renderer_create_resource(uint32_t ctx_id,
     if (!vkr_context_create_resource(ctx, res_id, blob_id, blob_size, blob_flags, &blob))
        return false;
  
@@ -742,10 +784,31 @@ index 5dfb8917..94c9bda1 100644
     *out_fd_type = blob.type;
     *out_res_fd = blob.u.fd;
 diff --git a/src/venus/vkr_renderer.h b/src/venus/vkr_renderer.h
-index be3ae046..87735776 100644
+index be3ae046..fd086395 100644
 --- a/src/venus/vkr_renderer.h
 +++ b/src/venus/vkr_renderer.h
-@@ -62,6 +62,7 @@ vkr_renderer_create_resource(uint32_t ctx_id,
+@@ -44,6 +44,20 @@ vkr_renderer_create_context(uint32_t ctx_id,
+ void
+ vkr_renderer_destroy_context(uint32_t ctx_id);
+ 
++#ifndef ENABLE_RENDER_SERVER
++struct vkr_context;
++
++/* vkr_renderer_destroy_context in two halves, for a caller that destroys contexts on a thread
++ * of its own: the first takes the context out, so that ctx_id can be created again at once, and
++ * the second, called once, from any thread, destroys what the first returned.
++ */
++struct vkr_context *
++vkr_renderer_detach_context(uint32_t ctx_id);
++
++void
++vkr_renderer_destroy_detached_context(struct vkr_context *ctx);
++#endif
++
+ bool
+ vkr_renderer_submit_cmd(uint32_t ctx_id, void *cmd, uint32_t size);
+ 
+@@ -62,6 +76,7 @@ vkr_renderer_create_resource(uint32_t ctx_id,
                               enum virgl_resource_fd_type *out_fd_type,
                               int *out_res_fd,
                               uint32_t *out_map_info,
@@ -814,10 +877,10 @@ index a3fce795..9bd8ec84 100644
     }
 diff --git a/src/venus_context.c b/src/venus_context.c
 new file mode 100644
-index 00000000..d0101489
+index 00000000..d5225693
 --- /dev/null
 +++ b/src/venus_context.c
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,628 @@
 +#include "venus_context.h"
 +
 +#include "util/hash_table.h"
@@ -839,6 +902,19 @@ index 00000000..d0101489
 +struct list_head contexts;
 +static mtx_t contexts_mutex;
 +static uint32_t venus_renderer_flags;
++static uint32_t next_vkr_id = 1;
++
++/* Contexts whose vkr context is still to be destroyed, and the thread that destroys them (see
++ * venus_context_destroy).
++ */
++static struct {
++   mtx_t mutex;
++   cnd_t cond;
++   struct list_head contexts;
++   thrd_t thread;
++   bool running;
++   bool stop;
++} teardown;
 +
 +static inline void
 +venus_context_resource_add(struct venus_context *ctx, uint32_t res_id)
@@ -893,7 +969,7 @@ index 00000000..d0101489
 +   enum virgl_resource_fd_type res_fd_type = res->fd_type;
 +   uint64_t res_size = res->map_size;
 +
-+   if (!vkr_renderer_import_resource(base->ctx_id, res_id, res_fd_type, -1, res_size)) {
++   if (!vkr_renderer_import_resource(ctx->vkr_id, res_id, res_fd_type, -1, res_size)) {
 +      //fprintf(stderr, "failed to import res %d", res_id);
 +   }
 +
@@ -910,7 +986,7 @@ index 00000000..d0101489
 +   if (!venus_context_resource_find(ctx, res_id))
 +      return;
 +
-+   vkr_renderer_destroy_resource(base->ctx_id, res_id);
++   vkr_renderer_destroy_resource(ctx->vkr_id, res_id);
 +
 +   venus_context_resource_remove(ctx, res_id);
 +}
@@ -946,7 +1022,7 @@ index 00000000..d0101489
 +   uint64_t map_ptr;
 +   struct virgl_resource_vulkan_info vulkan_info;
 +
-+   if (!vkr_renderer_create_resource(base->ctx_id, res_id, blob_id, blob_size, blob_flags,
++   if (!vkr_renderer_create_resource(ctx->vkr_id, res_id, blob_id, blob_size, blob_flags,
 +                                     &fd_type, &res_fd, &map_info, &map_ptr, &vulkan_info)) {
 +      //fprintf(stderr, "can't create res %d with blob %llu\n", res_id, blob_id);
 +      return -1;
@@ -978,7 +1054,7 @@ index 00000000..d0101489
 +   if (!size)
 +      return 0;
 +
-+   if (!vkr_renderer_submit_cmd(base->ctx_id, cmd, size)) {
++   if (!vkr_renderer_submit_cmd(ctx->vkr_id, cmd, size)) {
 +      //fprintf(stderr, "error processing command");
 +      return -1;
 +   }
@@ -1126,7 +1202,7 @@ index 00000000..d0101489
 +   /* vkr is given the seqno, as the proxy context gives the render server, and retires with
 +    * what it was given: venus_state_cb_retire_fence takes it for the seqno it is.
 +    */
-+   if (vkr_renderer_submit_fence(base->ctx_id, flags, ring_idx, seqno))
++   if (vkr_renderer_submit_fence(ctx->vkr_id, flags, ring_idx, seqno))
 +      return 0;
 +
 +   /* recover timeline fences and busy_mask on submit_fence request failure */
@@ -1141,14 +1217,14 @@ index 00000000..d0101489
 +
 +
 +static struct venus_context *
-+venus_lookup_context(uint32_t ctx_id)
++venus_lookup_context(uint32_t vkr_id)
 +{
 +   struct venus_context *ctx = NULL;
 +
 +   /* Looked up by vkr's queue threads as they retire, while contexts come and go. */
 +   mtx_lock(&contexts_mutex);
 +   list_for_each_entry (struct venus_context, iter, &contexts, head) {
-+      if (iter->base.ctx_id == ctx_id) {
++      if (iter->vkr_id == vkr_id) {
 +         ctx = iter;
 +         break;
 +      }
@@ -1174,22 +1250,80 @@ index 00000000..d0101489
 +   mtx_unlock(&contexts_mutex);
 +}
 +
++/* What is left once vkr's context is destroyed, and with it the queue threads that retire. */
++static void
++venus_context_free(struct venus_context *ctx)
++{
++   venus_remove_context(ctx);
++
++   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->timelines); i++) {
++      list_for_each_entry_safe (struct venus_fence, fence, &ctx->timelines[i].fences, head)
++         free(fence);
++   }
++   list_for_each_entry_safe (struct venus_fence, fence, &ctx->free_fences, head)
++      free(fence);
++
++   mtx_destroy(&ctx->free_fences_mutex);
++   mtx_destroy(&ctx->timeline_mutex);
++   free(ctx);
++}
++
++static int
++venus_teardown_thread(UNUSED void *arg)
++{
++   mtx_lock(&teardown.mutex);
++   while (true) {
++      while (list_is_empty(&teardown.contexts) && !teardown.stop)
++         cnd_wait(&teardown.cond, &teardown.mutex);
++      if (list_is_empty(&teardown.contexts))
++         break;
++
++      struct venus_context *ctx =
++         list_first_entry(&teardown.contexts, struct venus_context, teardown_head);
++      list_del(&ctx->teardown_head);
++      mtx_unlock(&teardown.mutex);
++
++      vkr_renderer_destroy_detached_context(ctx->vkr);
++      venus_context_free(ctx);
++
++      mtx_lock(&teardown.mutex);
++   }
++   mtx_unlock(&teardown.mutex);
++
++   return 0;
++}
++
++/* Destroying vkr's context waits for the GPU to finish whatever the guest left queued and
++ * destroys every object it left (vkDeviceWaitIdle, then vkDestroy*): tens of milliseconds, or as
++ * long as that work runs. Here, on the virtio-gpu worker, every other context's commands would
++ * wait as long, so vkr's context is only taken out of vkr here -- the guest may create ctx_id
++ * again at once -- and destroyed on the teardown thread.
++ *
++ * Until then its queue threads go on retiring, and what they retire is still completed for the
++ * guest: vkr knows each context by a vkr_id never given twice, which keeps finding this one in
++ * the list of contexts while a new one goes by the same ctx_id.
++ */
 +static void
 +venus_context_destroy(struct virgl_context *base)
 +{
 +   struct venus_context *ctx = (struct venus_context *)base;
 +
-+   vkr_renderer_destroy_context(base->ctx_id);
-+
-+   list_for_each_entry_safe (struct venus_fence, fence, &ctx->free_fences, head)
-+      free(fence);
++   ctx->vkr = vkr_renderer_detach_context(ctx->vkr_id);
 +   venus_context_resource_table_fini(ctx);
 +
-+   venus_remove_context(ctx);
++   mtx_lock(&teardown.mutex);
++   const bool queued = ctx->vkr && teardown.running;
++   if (queued) {
++      list_addtail(&ctx->teardown_head, &teardown.contexts);
++      cnd_signal(&teardown.cond);
++   }
++   mtx_unlock(&teardown.mutex);
++   if (queued)
++      return;
 +
-+   mtx_destroy(&ctx->free_fences_mutex);
-+   mtx_destroy(&ctx->timeline_mutex);
-+   free(ctx);
++   if (ctx->vkr)
++      vkr_renderer_destroy_detached_context(ctx->vkr);
++   venus_context_free(ctx);
 +}
 +
 +#ifdef _WIN32
@@ -1249,7 +1383,17 @@ index 00000000..d0101489
 +
 +   //fprintf(stderr, "%s: entry\n", __func__);
 +
-+   if (!vkr_renderer_create_context(ctx_id, ctx_flags, debug_len, debug_name)) {
++   /* 0 is no context to vkr. After 2^32 contexts the ids come round again, long after the
++    * context that had one was destroyed.
++    */
++   uint32_t vkr_id;
++   mtx_lock(&contexts_mutex);
++   do {
++      vkr_id = next_vkr_id++;
++   } while (!vkr_id);
++   mtx_unlock(&contexts_mutex);
++
++   if (!vkr_renderer_create_context(vkr_id, ctx_flags, debug_len, debug_name)) {
 +      return NULL;
 +   }
 +
@@ -1258,6 +1402,7 @@ index 00000000..d0101489
 +      return NULL;
 +   }
 +
++   ctx->vkr_id = vkr_id;
 +   venus_context_init_base(ctx);
 +   venus_context_resource_table_init(ctx);
 +   mtx_init(&ctx->timeline_mutex, mtx_plain);
@@ -1278,10 +1423,15 @@ index 00000000..d0101489
 +}
 +
 +static void
-+venus_state_cb_retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
++venus_state_cb_retire_fence(uint32_t vkr_id, uint32_t ring_idx, uint64_t fence_id)
 +{
-+   struct venus_context *ctx = venus_lookup_context(ctx_id);
++   /* The context stays in the list until its vkr context, and every queue thread that could
++    * retire for it, is gone (venus_context_destroy).
++    */
++   struct venus_context *ctx = venus_lookup_context(vkr_id);
 +   assert(ctx);
++   if (!ctx)
++      return;
 +
 +   const uint32_t seqno = (uint32_t)fence_id;
 +   venus_context_retire_fences_internal(ctx, ring_idx, seqno);
@@ -1308,7 +1458,37 @@ index 00000000..d0101489
 +      return -1;
 +   }
 +
++   /* Without the thread, contexts are destroyed where they were before: on the worker. */
++   mtx_init(&teardown.mutex, mtx_plain);
++   cnd_init(&teardown.cond);
++   list_inithead(&teardown.contexts);
++   teardown.stop = false;
++   teardown.running = thrd_create(&teardown.thread, venus_teardown_thread, NULL) == thrd_success;
++
 +   return 0;
++}
++
++void
++venus_renderer_fini(void)
++{
++   /* Called once every context has been destroyed: what the thread has yet to destroy, it
++    * destroys before it stops.
++    */
++   mtx_lock(&teardown.mutex);
++   const bool running = teardown.running;
++   teardown.stop = true;
++   cnd_signal(&teardown.cond);
++   mtx_unlock(&teardown.mutex);
++
++   if (running)
++      thrd_join(teardown.thread, NULL);
++   teardown.running = false;
++
++   cnd_destroy(&teardown.cond);
++   mtx_destroy(&teardown.mutex);
++
++   vkr_renderer_fini();
++   mtx_destroy(&contexts_mutex);
 +}
 +
 +void
@@ -1331,10 +1511,10 @@ index 00000000..d0101489
 +}
 diff --git a/src/venus_context.h b/src/venus_context.h
 new file mode 100644
-index 00000000..c7a610ee
+index 00000000..b2de1b25
 --- /dev/null
 +++ b/src/venus_context.h
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,119 @@
 +#ifndef VENUS_CONTEXT_H_
 +#define VENUS_CONTEXT_H_
 +
@@ -1355,6 +1535,8 @@ index 00000000..c7a610ee
 +
 +static_assert(ATOMIC_INT_LOCK_FREE == 2, "proxy renderer requires lock-free atomic_uint");
 +
++struct vkr_context;
++
 +struct venus_timeline {
 +   uint32_t cur_seqno;
 +   uint32_t next_seqno;
@@ -1366,7 +1548,14 @@ index 00000000..c7a610ee
 +struct venus_context {
 +   struct virgl_context base;
 +
++   /* in the list of contexts until vkr's context is destroyed */
 +   struct list_head head;
++
++   /* what vkr knows the context by, never given twice (see venus_context_destroy) */
++   uint32_t vkr_id;
++   /* vkr's context once taken out of vkr, and its place in the teardown thread's queue */
++   struct vkr_context *vkr;
++   struct list_head teardown_head;
 +
 +   /* this tracks resources early attached in get_blob */
 +   struct hash_table *resource_table;
@@ -1395,6 +1584,9 @@ index 00000000..c7a610ee
 +venus_renderer_init(void);
 +
 +void
++venus_renderer_fini(void);
++
++void
 +venus_renderer_reset(void);
 +
 +size_t
@@ -1412,6 +1604,11 @@ index 00000000..c7a610ee
 +venus_renderer_init(void)
 +{
 +   return -1;
++}
++
++static inline void
++venus_renderer_fini(void)
++{
 +}
 +
 +static inline void
@@ -1575,7 +1772,7 @@ index b770a0a9..3b4cd655 100644
  #include "util/os_misc.h"
  #include "util/u_pointer.h"
 diff --git a/src/virglrenderer.c b/src/virglrenderer.c
-index a4b760b6..366b7d9b 100644
+index a4b760b6..e4f019bd 100644
 --- a/src/virglrenderer.c
 +++ b/src/virglrenderer.c
 @@ -38,7 +38,11 @@
@@ -1654,7 +1851,17 @@ index a4b760b6..366b7d9b 100644
        break;
     case VIRTGPU_DRM_CAPSET_DRM:
        *max_ver = 0;
-@@ -1113,6 +1131,15 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
+@@ -918,6 +936,9 @@ void virgl_renderer_cleanup(UNUSED void *cookie)
+    if (state.context_initialized)
+       virgl_context_table_cleanup();
+ 
++   if (state.venus_initialized)
++      venus_renderer_fini();
++
+    if (state.resource_initialized)
+       virgl_resource_table_cleanup();
+ 
+@@ -1113,6 +1134,15 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
        state.proxy_initialized = true;
     }
  
@@ -1670,7 +1877,7 @@ index a4b760b6..366b7d9b 100644
     if ((flags & VIRGL_RENDERER_ASYNC_FENCE_CB) &&
         (flags & VIRGL_RENDERER_DRM)) {
        int drm_fd = get_drm_fd();
-@@ -1193,6 +1220,9 @@ void virgl_renderer_reset(void)
+@@ -1193,6 +1223,9 @@ void virgl_renderer_reset(void)
  
     if (state.drm_initialized)
        drm_renderer_reset();
@@ -1680,7 +1887,7 @@ index a4b760b6..366b7d9b 100644
  }
  
  int virgl_renderer_get_poll_fd(void)
-@@ -1398,6 +1428,9 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
+@@ -1398,6 +1431,9 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
        res = virgl_resource_create_from_opaque_handle(ctx, args->res_handle, blob.u.opaque_handle);
        if (!res)
           return -ENOMEM;
@@ -1690,7 +1897,7 @@ index a4b760b6..366b7d9b 100644
     } else if (blob.type != VIRGL_RESOURCE_FD_INVALID) {
        res = virgl_resource_create_from_fd(args->res_handle,
                                            blob.type,
-@@ -1469,6 +1502,12 @@ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *o
+@@ -1469,6 +1505,12 @@ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *o
           ret = vkr_allocator_resource_map(res, &map, &map_size);
           break;
        case VIRGL_RESOURCE_OPAQUE_HANDLE:
@@ -1703,7 +1910,7 @@ index a4b760b6..366b7d9b 100644
           map = ctx->resource_map(ctx, res, NULL, PROT_WRITE | PROT_READ, MAP_SHARED);
           map_size = res->map_size;
           break;
-@@ -1565,8 +1604,17 @@ int virgl_renderer_resource_unmap(uint32_t res_handle)
+@@ -1565,8 +1607,17 @@ int virgl_renderer_resource_unmap(uint32_t res_handle)
        switch (res->fd_type) {
        case VIRGL_RESOURCE_FD_DMABUF:
        case VIRGL_RESOURCE_FD_SHM:
@@ -1721,7 +1928,7 @@ index a4b760b6..366b7d9b 100644
           break;
        case VIRGL_RESOURCE_FD_OPAQUE:
           ret = vkr_allocator_resource_unmap(res);
-@@ -1619,6 +1667,10 @@ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd)
+@@ -1619,6 +1670,10 @@ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd)
        *fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM;
        break;
     case VIRGL_RESOURCE_OPAQUE_HANDLE:
@@ -1732,7 +1939,7 @@ index a4b760b6..366b7d9b 100644
     case VIRGL_RESOURCE_FD_INVALID:
        /* Avoid a default case so that -Wswitch will tell us at compile time if a
         * new virgl resource type is added without being handled here.
-@@ -1712,7 +1764,9 @@ static int attach_in_fence_fd(struct virgl_context *ctx, int fence_fd)
+@@ -1712,7 +1767,9 @@ static int attach_in_fence_fd(struct virgl_context *ctx, int fence_fd)
     int ret = -EINVAL;
  
  #ifndef WIN32

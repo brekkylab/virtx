@@ -60,7 +60,7 @@ const HANG: Duration = Duration::from_secs(60);
 
 /// A sandbox of [`ALPINE`] with 1 GiB of memory: enough for what these tests run in it, and little
 /// enough that the suite's machines, booting at once, fit a host that commits each one's memory as
-/// it boots (`VIRTX_PREFAULT_MEMORY`, as Windows' CI runs them), where 4 GiB each does not.
+/// it boots, as Windows does, where 4 GiB each does not.
 fn small() -> SandboxCreateArgs {
     let mut args = SandboxCreateArgs::new(ALPINE);
     args.memory_mib = Some(1024);
@@ -644,7 +644,13 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
     // Parked, what it took is let go of.
     let let_go = [format!("let go {disk}"), "let go Volume(\"rw\")".into()];
     until("parked", || sandbox.up_since().is_none()).await;
-    assert_eq!(told.read(), let_go);
+    let mut said = Vec::new();
+    until("let go", || {
+        said.extend(told.read());
+        said.len() >= let_go.len()
+    })
+    .await;
+    assert_eq!(said, let_go);
 
     // Refused its disk, it does not boot; let, it does.
     told.refusing.store(true, Ordering::SeqCst);
@@ -1548,6 +1554,30 @@ async fn a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file(home: Home
     close(Arc::clone(&sandbox)).await;
     let refused = sandbox.sync().await;
     assert!(matches!(refused, Err(SandboxError::Ended)), "{refused:?}");
+}
+
+/// A sandbox closed while its guest syncs hears the guest say it synced, and is closed once it
+/// has, not once the sync has waited out its 5 s.
+async fn a_sandbox_closed_while_it_syncs_hears_its_guest_sync(home: Home) {
+    let sandbox = home.sandbox(&small().memory_mib(2048), None).await;
+    // Written and left dirty, held back from writeback, so the guest's sync has it to write.
+    let dirty = "echo 90 > /proc/sys/vm/dirty_ratio \
+        && echo 80 > /proc/sys/vm/dirty_background_ratio \
+        && echo 360000 > /proc/sys/vm/dirty_expire_centisecs \
+        && dd if=/dev/urandom of=/root/dirty bs=1M count=512 2>/dev/null";
+    let (lines, code) = run(&sandbox, &["sh", "-c", dirty], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    let syncing = {
+        let sandbox = Arc::clone(&sandbox);
+        tokio::spawn(async move {
+            let began = Instant::now();
+            (sandbox.sync().await, began.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    close(Arc::clone(&sandbox)).await;
+    let (synced, took) = syncing.await.unwrap();
+    assert!(matches!(synced, Ok(true)), "{synced:?} after {took:?}");
 }
 
 /// Whether the file at `path` holds each of `whats` anywhere in it.
@@ -2949,13 +2979,14 @@ async fn vulkan_devices(sandbox: &Arc<Sandbox>) -> Vec<String> {
     devices
 }
 
-/// A sandbox with a GPU of `memory_mib` (libkrun's 8 GiB for `None`) and the guest half
-/// installed.
+/// A sandbox with 1 GiB of RAM, as [`small`]'s, a GPU of `memory_mib` (1 GiB for `None`), and
+/// the guest half installed. Windows backs the GPU's window with committed memory, as it does
+/// RAM, so libkrun's 8 GiB window and 4 GiB of RAM each would not fit a host the suite shares.
 async fn gpu_sandbox(home: &Home, memory_mib: Option<u32>, park: Option<Duration>) -> Arc<Sandbox> {
-    let mut args = SandboxCreateArgs::new(GPU_IMAGE).gpu(true);
-    if let Some(mib) = memory_mib {
-        args = args.gpu_memory_mib(mib);
-    }
+    let mut args = SandboxCreateArgs::new(GPU_IMAGE)
+        .gpu(true)
+        .gpu_memory_mib(memory_mib.unwrap_or(1024));
+    args.memory_mib = Some(1024);
     let sandbox = home.sandbox(&args, park).await;
     apk_add(&sandbox, &GPU_GUEST).await;
     sandbox
@@ -3004,7 +3035,9 @@ async fn a_gpu_sandbox_finds_the_host_s_gpu_through_venus(home: Home) {
 /// A sandbox that does not ask for one gets no GPU, in a build that has them and on a host
 /// that has one: the same guest, the same driver, and nothing for it to find.
 async fn a_sandbox_that_asks_for_no_gpu_finds_none(home: Home) {
-    let sandbox = home.sandbox(&SandboxCreateArgs::new(GPU_IMAGE), None).await;
+    let mut args = SandboxCreateArgs::new(GPU_IMAGE);
+    args.memory_mib = Some(1024);
+    let sandbox = home.sandbox(&args, None).await;
     apk_add(&sandbox, &GPU_GUEST).await;
     let devices = vulkan_devices(&sandbox).await;
     assert!(
@@ -3105,8 +3138,7 @@ async fn a_parked_gpu_sandbox_boots_again_with_its_gpu(home: Home) {
     close(sandbox).await;
 }
 
-/// Sandboxes with GPUs at once each have their own, and each gets its own work back. Each
-/// asks for 1 GiB, so two fit beside each other's RAM on any host these run on.
+/// Sandboxes with GPUs at once each have their own, and each gets its own work back.
 async fn gpu_sandboxes_made_at_once_each_compute_their_own(home: Home) {
     let made = join_all((0..2).map(|_| gpu_sandbox(&home, Some(1024), None))).await;
     join_all(made.iter().map(build_gpu_tool)).await;
@@ -3647,6 +3679,7 @@ fn main() -> ExitCode {
         a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway,
         a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs,
         a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file,
+        a_sandbox_closed_while_it_syncs_hears_its_guest_sync,
         a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_written,
         a_machine_paused_past_the_silence_bound_runs_on,
         a_sandbox_s_writable_layer_is_as_large_as_asked,

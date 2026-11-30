@@ -262,25 +262,30 @@ mod tests {
             .route("/version", axum::routing::get(|| async { "answered" }));
         let (url, certificate, _) = super::super::tls::serve_streams(router, 2).await;
         let tcp = Tcp::trusting(&url, certificate).unwrap();
-        let mut logs = Vec::new();
-        for _ in 0..2 {
-            let request = http::Request::get("/log")
-                .header(header::ACCEPT, "text/event-stream")
+        // A log asked for alone, as one is read, and beside JSON, as an exec that reads its log
+        // asks.
+        for accept in ["text/event-stream", "text/event-stream, application/json"] {
+            let mut logs = Vec::new();
+            for _ in 0..2 {
+                let request = http::Request::get("/log")
+                    .header(header::ACCEPT, accept)
+                    .body(super::super::full(""))
+                    .unwrap();
+                logs.push(tcp.send(request).await.unwrap());
+            }
+
+            let request = http::Request::get("/version")
                 .body(super::super::full(""))
                 .unwrap();
-            logs.push(tcp.send(request).await.unwrap());
+            // A minute: what is tried is that it is answered, not how soon.
+            let answered =
+                tokio::time::timeout(std::time::Duration::from_secs(60), tcp.send(request))
+                    .await
+                    .unwrap_or_else(|_| panic!("held back behind the logs accepting {accept}"))
+                    .unwrap();
+            let body = answered.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(body, "answered");
+            drop(logs);
         }
-
-        let request = http::Request::get("/version")
-            .body(super::super::full(""))
-            .unwrap();
-        // A minute: what is tried is that it is answered, not how soon.
-        let answered = tokio::time::timeout(std::time::Duration::from_secs(60), tcp.send(request))
-            .await
-            .expect("held back behind the logs")
-            .unwrap();
-        let body = answered.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body, "answered");
-        drop(logs);
     }
 }

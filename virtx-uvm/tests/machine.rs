@@ -2391,6 +2391,7 @@ async fn built_in(
         gpu: false,
         gpu_memory_mib: None,
         network: false,
+        outward: None,
     };
     let mut said = Vec::new();
     let step = Step::run(command);

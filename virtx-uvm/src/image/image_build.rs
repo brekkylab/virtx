@@ -363,6 +363,7 @@ mod tests {
             gpu: false,
             gpu_memory_mib: None,
             network: false,
+            outward: None,
         };
         for before in [None, Some(""), Some("/")] {
             let mut image = ImageConfiguration::default();

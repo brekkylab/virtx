@@ -45,8 +45,8 @@ Both [transports](#transport) carry HTTP, and every endpoint is reached the same
 
 The server listens on TCP and is reached over HTTP at a base URL, such as `https://host/`.
 Endpoints are paths under it.
-The server MUST offer HTTP/2 (RFC 9113), which a client sends every request over: agreed on with ALPN as TLS opens over `https`, and with prior knowledge over `http`.
-A [port's](#ports) WebSocket is a connection of its own, opened with a `GET` that upgrades it from HTTP/1.1 (RFC 6455), as load balancers and proxies between take one, so the server MUST also offer HTTP/1.1.
+The server MUST offer HTTP/2 (RFC 9113), which a client sends its requests over: agreed on with ALPN as TLS opens over `https`, and with prior knowledge over `http`.
+What a client holds open goes on an HTTP/1.1 connection of its own, so the server MUST also offer HTTP/1.1: a [port's](#ports) WebSocket, opened with a `GET` that upgrades the connection (RFC 6455), as load balancers and proxies between take one; and a job's log, which would otherwise hold one of the streams the server lets an HTTP/2 connection have at once, and so keep the requests beside it waiting once they were all held.
 It MAY also offer HTTP/3.
 
 The server keeps nothing between requests for the transport's sake.

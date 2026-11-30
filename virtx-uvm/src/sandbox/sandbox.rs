@@ -154,17 +154,18 @@ enum State {
 /// it is.
 struct Up {
     machine: Arc<Machine>,
-    /// The room it was given ([`Admission`](crate::Admission)).
-    _room: Option<Room>,
     /// When it came up: by the wall clock, and by one no one sets.
     since: (SystemTime, Instant),
-    /// What the sandbox's backing holds for it.
+    /// What the sandbox's backing holds for it, let go of before its room.
     _holding: Vec<Held>,
+    /// The room it was given ([`Admission`](crate::Admission)).
+    _room: Option<Room>,
     /// Each command sent to it and not yet answered, in the order sent, and who waits for its
     /// job: shared with what reads the machine, which answers them until the machine ends.
     starting: Arc<Mutex<VecDeque<Starting>>>,
-    /// Who waits for its guest to say it has synced.
-    synced: Option<oneshot::Sender<()>>,
+    /// Who waits for its guest to say it has synced: shared with what reads the machine, which
+    /// answers it even once the machine has been taken out of the state.
+    synced: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 /// A sandbox: a machine booted as it was made, again whenever it is needed after it was
@@ -903,7 +904,9 @@ impl Sandbox {
     async fn synced_by(&self, machine: &Arc<Machine>) -> Result<bool, Error> {
         let (told, synced) = oneshot::channel();
         match &mut *self.state.lock().unwrap() {
-            State::Up(up) if Arc::ptr_eq(&up.machine, machine) => up.synced = Some(told),
+            State::Up(up) if Arc::ptr_eq(&up.machine, machine) => {
+                *up.synced.lock().unwrap() = Some(told);
+            }
             _ => return Err(Error::Ended),
         }
         machine.sync()?;
@@ -1064,6 +1067,7 @@ impl Sandbox {
         let (machine, held) = machine.await??;
         let machine = Arc::new(machine.holding(held));
         let starting = Arc::default();
+        let synced = Arc::default();
         let closed = {
             let mut state = self.state.lock().unwrap();
             let closed = matches!(*state, State::Exited);
@@ -1071,11 +1075,11 @@ impl Sandbox {
                 let since = (SystemTime::now(), Instant::now());
                 *state = State::Up(Up {
                     machine: Arc::clone(&machine),
-                    _room: room.take(),
                     since,
                     _holding: std::mem::take(&mut holding),
+                    _room: room.take(),
                     starting: Arc::clone(&starting),
-                    synced: None,
+                    synced: Arc::clone(&synced),
                 });
                 // Told while the state is held, so its going down, however soon, is told after.
                 super::runs::up(&self.id, &self.root, since.0);
@@ -1089,7 +1093,7 @@ impl Sandbox {
             return Err(Error::Ended);
         }
         let (reading, read) = (Arc::clone(self), Arc::clone(&machine));
-        std::thread::spawn(move || reading.read(&read, &starting));
+        std::thread::spawn(move || reading.read(&read, &starting, &synced));
         if let Some(after) = self.park_after
             && !self.watching.swap(true, Ordering::Relaxed)
         {
@@ -1194,7 +1198,12 @@ impl Sandbox {
 
     /// What `machine` says, until it ends: each command's pid, as the job its waiter gets, and
     /// each job's output and end.
-    fn read(&self, machine: &Arc<Machine>, starting: &Mutex<VecDeque<Starting>>) {
+    fn read(
+        &self,
+        machine: &Arc<Machine>,
+        starting: &Mutex<VecDeque<Starting>>,
+        synced: &Mutex<Option<oneshot::Sender<()>>>,
+    ) {
         let _published = self.ports.publish(machine.published.clone());
         let mut running = HashMap::new();
         while let Some(message) = machine.recv() {
@@ -1254,10 +1263,7 @@ impl Sandbox {
                     }
                 }
                 CtrlResp::Synced => {
-                    if let State::Up(up) = &mut *self.state.lock().unwrap()
-                        && Arc::ptr_eq(&up.machine, machine)
-                        && let Some(told) = up.synced.take()
-                    {
+                    if let Some(told) = synced.lock().unwrap().take() {
                         let _ = told.send(());
                     }
                 }
@@ -1277,10 +1283,13 @@ impl Sandbox {
             }
         };
         // What was held for it let go of, since it is down, and whoever waits on it with it.
-        if let Some(State::Up(up)) = &exited {
-            self.went_down(up);
-        }
-        let exited = exited.is_some();
+        let exited = match exited {
+            Some(State::Up(up)) => {
+                self.went_down(&up);
+                true
+            }
+            _ => false,
+        };
         // Kept so, past its process, before any job is seen to end: a server started again
         // knows it exited.
         if exited && let Some(record) = &mut *self.record.lock().unwrap() {

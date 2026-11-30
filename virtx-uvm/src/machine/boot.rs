@@ -870,15 +870,14 @@ impl<'a> AttachDevice<'a> for SyncedOnStop {
 }
 
 /// The directory the image's process starts in -- a machine's, and a build step's: its config's
-/// `WorkingDir`, or the root where the config names none -- unset, or set empty, as images built
-/// by older tools leave it.
+/// `WorkingDir`, under the root where that is relative, or the root where the config names
+/// none -- unset, or set empty, as images built by older tools leave it.
 pub(crate) fn workdir(config: &Config) -> String {
-    config
-        .working_dir()
-        .as_deref()
-        .filter(|dir| !dir.is_empty())
-        .unwrap_or("/")
-        .to_owned()
+    match config.working_dir().as_deref().unwrap_or_default() {
+        "" => "/".to_owned(),
+        dir if dir.starts_with('/') => dir.to_owned(),
+        dir => format!("/{dir}"),
+    }
 }
 
 /// The environment the guest runs in: the image's, with `PATH` and `HOME` added when it
@@ -910,10 +909,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_working_dir_the_image_left_empty_or_unset_is_the_root() {
+    fn a_working_dir_the_image_left_empty_or_unset_is_the_root_and_a_relative_one_under_it() {
         let mut set = Config::default();
         set.set_working_dir(Some("/app".to_string()));
         assert_eq!(workdir(&set), "/app");
+        let mut relative = Config::default();
+        relative.set_working_dir(Some("app".to_string()));
+        assert_eq!(workdir(&relative), "/app");
         let mut empty = Config::default();
         empty.set_working_dir(Some(String::new()));
         assert_eq!(workdir(&empty), "/");

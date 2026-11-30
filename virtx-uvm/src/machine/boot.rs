@@ -704,7 +704,7 @@ fn executable(dir: &Path, deep: bool) {
 /// The directory the image's process starts in -- a machine's, and a build step's: its config's
 /// `WorkingDir`, under the root where that is relative, or the root where the config names
 /// none -- unset, or set empty, as images built by older tools leave it.
-fn workdir(config: &Config) -> String {
+pub(crate) fn workdir(config: &Config) -> String {
     match config.working_dir().as_deref().unwrap_or_default() {
         "" => "/".to_owned(),
         dir if dir.starts_with('/') => dir.to_owned(),

@@ -25,15 +25,15 @@ use futures_util::{
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use virtx_core::{
     ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJobEnd, SandboxJobEndReason,
-    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources, SandboxVolume,
+    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources, SandboxVolume, Step,
 };
 use virtx_uvm::backend::{Backing, Held, Refusal, Stored, Wanted};
 use virtx_uvm::disks::{Disks, DynStorage, Held as DiskHeld, MachineDisk, set_disks};
 use virtx_uvm::runs::{self, Ran};
 use virtx_uvm::{
-    Admission, DEFAULT_DISK_GIB, Files, ImageStore, Machine, MachineConfig, MachineError,
-    MachineSpec, NoRoom, Reference, RegistryClient, Room, Sandbox, SandboxError, SandboxJob,
-    StorageBackend, VolumeError, VolumeMount, VolumeStore,
+    Admission, BuildError, DEFAULT_DISK_GIB, Files, ImageStore, Machine, MachineConfig,
+    MachineError, MachineSpec, NoRoom, Reference, RegistryClient, Room, Sandbox, SandboxError,
+    SandboxJob, StorageBackend, VolumeError, VolumeMount, VolumeStore, build_step,
 };
 
 /// What this binary is spawned with to be a machine.
@@ -2295,6 +2295,58 @@ async fn an_image_s_working_directory_under_a_volume_is_made_in_the_volume(home:
     assert!(volume.files().join("app").is_dir());
 }
 
+/// What a build's `RUN` of `command`, over [`ALPINE`] with `dir` as its config's working
+/// directory, wrote a line at a time, how it ended, and how many layers it added.
+async fn built_in(
+    home: &Home,
+    dir: &str,
+    command: &str,
+) -> (Vec<String>, Result<(), BuildError>, usize) {
+    let alpine: Reference = ALPINE.parse().unwrap();
+    let alpine = home.images.get_tag(&alpine).unwrap().unwrap();
+    let (mut image, mut layers) = home.images.get_image(&alpine).unwrap().unwrap();
+    let mut config = image.config().clone().unwrap_or_default();
+    config.set_working_dir(Some(dir.into()));
+    image.set_config(Some(config));
+    let before = layers.len();
+    let spec = MachineSpec {
+        vcpus: 1,
+        ram_mib: 1024,
+        gpu: false,
+        gpu_memory_mib: None,
+        network: false,
+    };
+    let mut said = Vec::new();
+    let step = Step::run(command);
+    let built = build_step(
+        &home.images,
+        &mut image,
+        &mut layers,
+        &step,
+        &vm(),
+        &spec,
+        |line| said.push(line),
+    )
+    .await;
+    (said, built, layers.len() - before)
+}
+
+/// A build's `RUN` stands in its image's working directory -- made where no layer has it, and
+/// under the root where the config names a relative one -- and fails, adding no layer, where
+/// that directory cannot be made.
+async fn a_build_s_run_stands_in_its_image_s_working_directory_or_fails(home: Home) {
+    for (dir, stood) in [("/made/here", "/made/here"), ("under/root", "/under/root")] {
+        let (said, built, added) = built_in(&home, dir, "pwd").await;
+        built.unwrap();
+        assert_eq!((said, added), (vec![stood.into()], 1), "{dir}");
+    }
+
+    let (said, built, added) = built_in(&home, "/etc/passwd/sub", "pwd; touch made-here").await;
+    assert!(matches!(built, Err(BuildError::Failed { .. })), "{built:?}");
+    let why = "sh: cd: line 0: can't cd to /etc/passwd/sub: Not a directory";
+    assert_eq!((said, added), (vec![why.into()], 0));
+}
+
 async fn a_sandbox_s_machine_has_the_cpus_and_memory_asked_for(home: Home) {
     for (vcpus, mib) in [(1, 512), (2, 1536)] {
         let sandbox = home
@@ -3308,6 +3360,7 @@ fn main() -> ExitCode {
         a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it,
         a_sandbox_whose_working_directory_cannot_be_made_stands_in_the_root,
         an_image_s_working_directory_under_a_volume_is_made_in_the_volume,
+        a_build_s_run_stands_in_its_image_s_working_directory_or_fails,
         a_sandbox_s_machine_has_the_cpus_and_memory_asked_for,
         a_guest_whose_memory_reaches_past_4_gib_sets_aside_no_bounce_buffer,
         a_sandbox_s_sync_flushes_its_disk,

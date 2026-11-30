@@ -70,8 +70,8 @@ pub fn based_on(image: &mut ImageConfiguration, name: &str, digest: &Digest) {
 ///
 /// A `RUN` runs through `/bin/sh -c`, in the config's working directory -- made if it is
 /// not there -- and in a machine as `spec` says, spawned as `vm` (see [`Machine::start`]).
-/// Each line it writes goes to `report`. One that exits with anything but 0 is
-/// [`Error::Failed`], and changes nothing.
+/// Each line it writes goes to `report`. One that exits with anything but 0, or whose working
+/// directory cannot be made, is [`Error::Failed`], and changes nothing.
 ///
 /// The step is kept in the image's history, as `docker history` reads it: its instruction as
 /// `created_by`, and whether it added a layer. Not where the history did not already tell each
@@ -154,12 +154,17 @@ async fn step_further(
     tokio::task::spawn_blocking(move || machine::create_upper(&made, crate::DEFAULT_DISK_GIB))
         .await??;
 
-    // Synced before it is done, since the machine is killed after and what the guest had not
-    // put on the upper disk would be lost.
+    // Into the config's working directory, which the guest's agent has made: where it could
+    // not, the agent stands in the root, and the step fails here rather than run there. Synced
+    // before it is done, since the machine is killed after and what the guest had not put on
+    // the upper disk would be lost.
+    let workdir = machine::workdir(&config);
     let cmd = [
         "/bin/sh",
         "-c",
-        r#"/bin/sh -c "$0"; code=$?; sync; exit $code"#,
+        r#"cd "$1" && /bin/sh -c "$2"; code=$?; sync; exit $code"#,
+        "sh",
+        workdir.as_str(),
         command,
     ];
     let config = MachineConfig {

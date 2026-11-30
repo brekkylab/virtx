@@ -658,7 +658,7 @@ export class PortForwarder {
   readonly on: PortSide
   /** Its local end, as `host:port`: for a port in the sandbox the address it is reached at, for a port on local the target its connections are carried to. */
   readonly local: string
-  /** Why the last connection through the forwarder that failed did, its message naming the port, with the server's reason for closing it if it gave one; `null` while none has, and again once a later connection reaches the port. It is the last failure, not whether the port is reached now. Its `status` is the server's, where it refused the connection's WebSocket. A server on this machine reaches what it is itself, not through the forwarder, so for a port in the sandbox at its own address, and for a port on local over stdio, it has none. */
+  /** Why the last connection through the forwarder that failed did, its message naming the port, with the server's reason for closing it if it gave one; `null` while none has, and again once a later connection reaches the port. It is the last failure, not whether the port is reached now. Its `status` is the server's, where it refused the connection's WebSocket. A server on this machine reaches what it is itself, not through the forwarder, so for a port in the sandbox at its own address it has none. */
   readonly lastError: VirtxError | null
   /** Wait until it has ended, and answer what ended it: for a port on local, `404` once its sandbox is gone. A port in the sandbox is forwarded until it is closed. */
   waitClosed(): Promise<VirtxError>

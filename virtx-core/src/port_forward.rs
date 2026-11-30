@@ -427,7 +427,16 @@ async fn accept(
                                 failures.port,
                                 wait.as_secs()
                             ));
-                            tokio::time::sleep(wait).await;
+                            // The connections carried go on meanwhile: their ends free what
+                            // the process ran out of.
+                            let pause = tokio::time::sleep(wait);
+                            tokio::pin!(pause);
+                            loop {
+                                tokio::select! {
+                                    () = &mut pause => break,
+                                    Some(()) = connections.next(), if !connections.is_empty() => {}
+                                }
+                            }
                         }
                         continue;
                     }
@@ -489,7 +498,10 @@ async fn forward(
 fn refusal(error: http_over_x::Error) -> ForwardError {
     let error = Error::from(error);
     match error.status() {
-        None => ForwardError::new(format!("the server was not reached: {error}")),
+        None => ForwardError {
+            source: error.source_kind(),
+            ..ForwardError::new(format!("the server was not reached: {error}"))
+        },
         status => ForwardError {
             message: format!("its WebSocket was refused: {error}"),
             source: error.source_kind(),
@@ -585,8 +597,9 @@ const MOST_WAIT: Duration = Duration::from_secs(8);
 /// carried to `target`, `host:port`, and each failure on the way said to `failures`: said
 /// [open](Phase::Open) to `said` once it is taken, and ended with the error that ends it, `404`
 /// for a sandbox or a port that is no one's, or once the sandbox is gone. Once taken, a refusal
-/// that can pass, `401`, `429`, a `5xx` or no answer, is taken again after a wait; any other, such
-/// as `403`, ends it. Dropped, the port is let go of, and the connections it carries closed.
+/// that can pass, `401`, `429`, a `5xx` or, over TCP, no answer, is taken again after a wait;
+/// any other, such as `403`, ends it. Dropped, the port is let go of, and the connections it
+/// carries closed.
 async fn take_local(
     client: &Client,
     sandbox: &str,
@@ -608,16 +621,19 @@ async fn take_local(
             Ok(waiting) => waiting,
             Err(refused) => {
                 // Taken again only past what can pass: a token renewed, a server that is
-                // busy or down.
+                // busy or down. Over stdio, the server's process gone does not come back.
                 let passing = match refused.status {
-                    None => true,
+                    None => {
+                        refused.source == crate::Source::Transport && client.wire().reconnects()
+                    }
                     Some(status) => status == 401 || status == 429 || status >= 500,
                 };
                 if !opened || !passing {
                     let message = format!("port {port} on local: {}", refused.message);
-                    return Err(match refused.status {
-                        Some(status) => Error::Status(status, message, Default::default()),
-                        None => Error::Transport(message),
+                    return Err(match (refused.status, refused.source) {
+                        (Some(status), _) => Error::Status(status, message, Default::default()),
+                        (None, crate::Source::Client) => Error::Client(message),
+                        (None, _) => Error::Transport(message),
                     });
                 }
                 if failed == 0 {
@@ -1183,6 +1199,41 @@ mod tests {
                 );
                 assert_eq!(forward.last_error(), None);
             }
+        }
+
+        /// Over stdio, a port taken ends once the server is gone, which does not come back,
+        /// rather than taking it again.
+        #[tokio::test]
+        async fn over_stdio_a_port_taken_ends_once_the_server_is_gone() {
+            let (answered, _answers) = mpsc::unbounded_channel();
+            // The server and the client's end of its pipe on a runtime of their own, which shut
+            // down is the server's process gone.
+            let server = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let client = {
+                let _entered = server.enter();
+                Client::over(http_over_x::Client::embed(app(Arc::default(), answered)))
+            };
+            let args = PortForwarderArgs::new("s", 9222)
+                .on(PortSide::Local)
+                .local("127.0.0.1:9");
+            let (forward, forwarding) = PortForwarder::open(&client, args);
+            tokio::pin!(forwarding);
+            tokio::select! {
+                opened = forward.opened() => opened.unwrap(),
+                () = &mut forwarding => panic!("ended"),
+            };
+            server.shutdown_background();
+            tokio::time::timeout(Duration::from_secs(60), forwarding)
+                .await
+                .expect("taken again");
+            assert_eq!(
+                forward.closed().await.source_kind(),
+                crate::Source::Transport
+            );
         }
 
         /// A connection whose target is not reached has its WebSocket closed, which refuses it,

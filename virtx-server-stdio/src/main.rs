@@ -451,8 +451,7 @@ mod tests {
         assert_eq!(labels["maintainer"], "virtx");
     }
 
-    /// A port on local of a sandbox that is not here is `404`, and a target that is not
-    /// `host:port` is `400`.
+    /// A port on local of a sandbox that is not here is `404`.
     #[tokio::test]
     async fn a_port_on_local_of_no_sandbox_is_refused() {
         let server = Server::spawn("local-port").await;

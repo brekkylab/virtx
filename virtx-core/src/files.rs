@@ -144,6 +144,30 @@ mod tests {
     }
 
     #[test]
+    fn a_path_s_root_is_beside_it() {
+        let args = FilePathArgs {
+            root: FileRoot::Sandbox("s".into()),
+            path: "a/b".into(),
+        };
+        let value = json!({"sandbox": "s", "path": "a/b"});
+        assert_eq!(serde_json::to_value(&args).unwrap(), value);
+        assert_eq!(serde_json::from_value::<FilePathArgs>(value).unwrap(), args);
+        let read: FileReadArgs =
+            serde_json::from_value(json!({"volume": "v", "path": "a", "length": 3})).unwrap();
+        assert_eq!((read.offset, read.length), (0, Some(3)));
+        let moved: FileMoveArgs =
+            serde_json::from_value(json!({"volume": "v", "from": "a", "to": "b"})).unwrap();
+        assert!(!moved.overwrite);
+        assert!(serde_json::from_value::<FilePathArgs>(json!({"path": "a"})).is_err());
+        let written: FileWriteArgs =
+            serde_json::from_value(json!({"volume": "v", "path": "a"})).unwrap();
+        assert_eq!(written.if_match, None);
+        let removed: FileRemoveArgs =
+            serde_json::from_value(json!({"volume": "v", "path": "a"})).unwrap();
+        assert!(!removed.missing_ok);
+    }
+
+    #[test]
     fn metadata_leaves_out_what_it_lacks() {
         let metadata = Metadata {
             is_dir: true,

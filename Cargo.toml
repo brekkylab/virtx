@@ -65,7 +65,7 @@ virtx-core = { path = "virtx-core", default-features = false }
 virtx-uvm = { path = "virtx-uvm" }
 # HTTP/2 between client and server, over TCP or over a child's stdio, both ends of it. No
 # default features, which are its client; a member takes `client` or `server`.
-http-over-x = { git = "https://github.com/ailoy-co/http-over-x", rev = "193a77af71ddfc8f43facf7cb1b77674b9417d97", default-features = false }
+http-over-x = { git = "https://github.com/ailoy-co/http-over-x", rev = "048f3840507eb246551e86df57da8ec013a3d030", default-features = false }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 tokio = "1"

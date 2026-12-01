@@ -1,6 +1,6 @@
 {
-  // What `cargo xtask check` type-checks: the declarations TypeScript users import, which are
-  // written by hand beside index.js and checked by nothing else.
+  // What `cargo xtask check` type-checks: the declarations TypeScript users import and the
+  // regression cases that exercise those declarations.
   "compilerOptions": {
     "strict": true,
     "noEmit": true,
@@ -8,5 +8,5 @@
     "module": "nodenext",
     "types": ["node"]
   },
-  "files": ["index.d.ts"]
+  "include": ["index.d.ts", "__test__/*.types.ts"]
 }

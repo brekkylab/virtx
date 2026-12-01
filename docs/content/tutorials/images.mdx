@@ -84,7 +84,7 @@ A build stores the image under the tag you gave. `create_sandbox` can boot it by
 
 The image keeps the steps it was built with in its history, which `docker history` shows once you push it. It names its base in the labels `org.opencontainers.image.base.name` and `org.opencontainers.image.base.digest`. A `RUN` step's command is kept as written, so don't put a secret in a step: pass it to the commands the sandbox runs instead.
 
-Every command in the sandbox runs with the image's environment variables and working directory. VirtX doesn't run the image's entrypoint or command. To start a server the image contains, run it with `exec`.
+Every command in the sandbox runs with the image's environment variables and working directory. If that directory isn't there, the sandbox makes it as its VM boots. If it can't, because a file is in its place or it is under a read-only volume, commands run in `/` and the VM's kernel log, which `dmesg` prints, says why. A `RUN` step in a build fails instead of running in `/`. VirtX doesn't run the image's entrypoint or command. To start a server the image contains, run it with `exec`.
 
 A build, like a pull or a push, is a [job](/docs/tutorials/running-commands/#follow-a-job):
 

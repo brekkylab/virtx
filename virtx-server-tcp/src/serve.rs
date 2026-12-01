@@ -947,22 +947,6 @@ mod tests {
             jwks: Some(jwks),
             claims: Default::default(),
         };
-        let grants = Grants::new(&ProjectStore::new(&served.home).path(&demo)).unwrap();
-        grants
-            .keep(&Grant {
-                sandbox: "mine".into(),
-                package: format!("{demo}.p"),
-                maker: Maker::LetIn {
-                    way,
-                    subject: "user-1".into(),
-                },
-                max: SandboxResizeArgs::default()
-                    .vcpus(4)
-                    .memory_mib(2048)
-                    .disk_gib(8),
-                origins: vec!["https://app.example".into()],
-            })
-            .unwrap();
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap();
@@ -994,6 +978,24 @@ mod tests {
             request.send().await.unwrap().status()
         };
         let in_demo = [("virtx-project", own.as_str())];
+        // Its home made first, which takes away a grant whose sandbox is gone as it is made.
+        send("GET", "sandboxes/", "alice", &in_demo, "").await;
+        let grants = Grants::new(&ProjectStore::new(&served.home).path(&demo)).unwrap();
+        grants
+            .keep(&Grant {
+                sandbox: "mine".into(),
+                package: format!("{demo}.p"),
+                maker: Maker::LetIn {
+                    way,
+                    subject: "user-1".into(),
+                },
+                max: SandboxResizeArgs::default()
+                    .vcpus(4)
+                    .memory_mib(2048)
+                    .disk_gib(8),
+                origins: vec!["https://app.example".into()],
+            })
+            .unwrap();
 
         // Its sandbox is none the server holds here: reached, and not found.
         for (method, path) in [

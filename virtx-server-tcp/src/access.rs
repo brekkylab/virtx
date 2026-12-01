@@ -909,6 +909,7 @@ mod tests {
             });
         let packages = PackageStore::new(&store.path(&demo)).unwrap();
         let (package, _) = packages
+            .steady()
             .put("app", args, &[], || format!("{demo}.p1"))
             .unwrap();
 
@@ -1093,10 +1094,12 @@ mod tests {
             per_subject: Some(4),
         });
         let (package, _) = packages
+            .steady()
             .put("app", limited, &[], || format!("{demo}.p1"))
             .unwrap();
         let other = PackagePutArgs::new(SandboxCreateArgs::new("app:1"));
         let (other, _) = packages
+            .steady()
             .put("other", other, &[], || format!("{demo}.p2"))
             .unwrap();
         let way = |issuer: &str, audience: &str| PackageAccess::Jwt {

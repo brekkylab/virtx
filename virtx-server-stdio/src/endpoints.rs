@@ -89,14 +89,7 @@ impl Home {
         Sandbox::sweep(root);
         let volumes = VolumeStore::new(root)?;
         let packages = PackageStore::new(root)?;
-        let naming = packages.clone();
-        registry.keeping(Arc::new(move |tag| {
-            let named = naming.steady().naming_tag(tag);
-            named
-                .ok()
-                .flatten()
-                .map(|name| format!("package {name} names it"))
-        }));
+        registry.keeping(packages.kept_tags());
         Ok(Home {
             project,
             packages,
@@ -957,6 +950,8 @@ async fn package_put(
     Whole(request): Whole,
 ) -> Answer {
     let args: PackagePutArgs = body(&request)?;
+    // The tag is asked of once the packages hold still, as the package is kept.
+    let steady = home.packages.steady();
     let here = match &args.sandbox.image {
         ImageName::Tag { tag } => {
             let reference: Reference = tag
@@ -979,7 +974,7 @@ async fn package_put(
         home.volumes.open(&asked.volume)?;
     }
     let project = home.project;
-    let (package, made) = home.packages.put(&name, args, &home.vm, || {
+    let (package, made) = steady.put(&name, args, &home.vm, || {
         format!("{project}.{}", uuid::Uuid::new_v4().simple())
     })?;
     Ok(match made {

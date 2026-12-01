@@ -330,6 +330,19 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Whether a sandbox under `root` has, has made or keeps `id`: its disk or its record is
+    /// there.
+    pub fn is_under(root: &Path, id: &str) -> bool {
+        let dir = root.join(SANDBOX);
+        dir.join(format!("{id}.ext4")).exists() || Record::path(&dir, id).exists()
+    }
+
+    /// An id for a sandbox to be [made](Sandbox::create) under, as one is picked: none under
+    /// `root` has it, nor is it `taken`.
+    pub fn free_id(root: &Path, taken: impl Fn(&str) -> bool) -> String {
+        pick(|id| Sandbox::is_under(root, id) || taken(id))
+    }
+
     /// Boot a sandbox as `args` asks, of what `images` and `volumes` hold, writing over its
     /// image to an upper disk it makes under `root`, by running `vm` as its machine's process
     /// (see [`Machine::start`]). Its machine is stopped once the sandbox has been in use by
@@ -365,8 +378,7 @@ impl Sandbox {
                      letter or digit, 64 at most"
                 )));
             }
-            let dir = root.join(SANDBOX);
-            if dir.join(format!("{id}.ext4")).exists() || Record::path(&dir, id).exists() {
+            if Sandbox::is_under(root, id) {
                 return Err(exists(id));
             }
         }

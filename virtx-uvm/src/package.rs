@@ -23,7 +23,7 @@ use virtx_core::{
 };
 
 use crate::{
-    DEFAULT_DISK_GIB, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Reference, Sandbox, SandboxError,
+    DEFAULT_DISK_GIB, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, KeptTags, Reference, Sandbox, SandboxError,
 };
 
 const PACKAGE: &str = "package";
@@ -81,12 +81,58 @@ impl Store {
         Ok(self.list()?.into_iter().find(|package| package.id == named))
     }
 
+    /// Remove the package `named` names, by its id or its name: `false` where there is none.
+    pub fn remove(&self, named: &str) -> Result<bool, SandboxError> {
+        let _held = self.changing.lock().unwrap();
+        let Some(package) = self.get(named)? else {
+            return Ok(false);
+        };
+        let path = self.path(&package.name);
+        fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
+        Ok(true)
+    }
+
+    /// The packages held still until what this answers drops: what puts one, and what refuses
+    /// to take away what a package names, asks what it needs of them meanwhile.
+    pub fn steady(&self) -> Steady<'_> {
+        Steady {
+            store: self,
+            _held: self.changing.lock().unwrap(),
+        }
+    }
+
+    /// What keeps a tag a package names from being taken away ([`RegistryServer::keeping`]),
+    /// the packages held still from its asking to the tags' removal. Where they cannot be read,
+    /// every tag is kept, as one of them may name it.
+    ///
+    /// [`RegistryServer::keeping`]: crate::RegistryServer::keeping
+    pub fn kept_tags(&self) -> KeptTags {
+        let store = self.clone();
+        Arc::new(move |within| {
+            let steady = store.steady();
+            within(&|tag| match steady.naming_tag(tag) {
+                Ok(named) => named.map(|name| format!("package {name} names it")),
+                Err(e) => {
+                    eprintln!("reading the packages naming {tag}: {e}");
+                    Some("the packages that may name it could not be read".to_owned())
+                }
+            })
+        })
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.json"))
+    }
+}
+
+impl Steady<'_> {
     /// Keep `args` as package `name`, made under the id `id` gives where there is none of that
     /// name, or replacing it in whole and keeping its id: answered with whether it was made.
     /// Refused [`Invalid`](SandboxError::Invalid) for a name that is none, and for `args` no
     /// sandbox could be made of whatever is here ([`Sandbox::check`], with `vm` the program its
     /// machines run as), or whose `max`, `access` or `origins` are no such thing. Whether its
-    /// image and volumes are here is the caller's to ask.
+    /// image and volumes are here is the caller's to ask, while the packages hold still: a tag
+    /// asked of then is not taken away before the package names it ([`Store::kept_tags`]).
     pub fn put(
         &self,
         name: &str,
@@ -101,8 +147,7 @@ impl Store {
             )));
         }
         check(&args, vm)?;
-        let _held = self.changing.lock().unwrap();
-        let path = self.path(name);
+        let path = self.store.path(name);
         let (id, made) = match path.exists() {
             true => (read(&path)?.id, false),
             false => (id(), true),
@@ -116,39 +161,13 @@ impl Store {
             origins: args.origins,
             limits: args.limits,
         };
-        let part = self.dir.join(format!("{name}.json.part"));
+        let part = self.store.dir.join(format!("{name}.json.part"));
         let json = serde_json::to_vec_pretty(&package).expect("a package is JSON");
         fs::write(&part, json).map_err(|e| io_error(&part, e))?;
         fs::rename(&part, &path).map_err(|e| io_error(&path, e))?;
         Ok((package, made))
     }
 
-    /// Remove the package `named` names, by its id or its name: `false` where there is none.
-    pub fn remove(&self, named: &str) -> Result<bool, SandboxError> {
-        let _held = self.changing.lock().unwrap();
-        let Some(package) = self.get(named)? else {
-            return Ok(false);
-        };
-        let path = self.path(&package.name);
-        fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
-        Ok(true)
-    }
-
-    /// The packages held still until what this answers drops: what refuses to take away what a
-    /// package names asks it, so that no package comes to name it meanwhile.
-    pub fn steady(&self) -> Steady<'_> {
-        Steady {
-            store: self,
-            _held: self.changing.lock().unwrap(),
-        }
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(format!("{name}.json"))
-    }
-}
-
-impl Steady<'_> {
     /// The name of a package whose image is tag `tag`, if one's is.
     pub fn naming_tag(&self, tag: &Reference) -> Result<Option<String>, SandboxError> {
         Ok((self.store.list()?.into_iter())
@@ -312,6 +331,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path()).unwrap();
         let (made, new) = store
+            .steady()
             .put("app", args("app:1"), &[], || "p1".into())
             .unwrap();
         assert!(new);
@@ -320,12 +340,14 @@ mod tests {
         assert_eq!(store.get("p1").unwrap(), Some(made));
 
         let (replaced, new) = store
+            .steady()
             .put("app", args("app:2"), &[], || unreachable!())
             .unwrap();
         assert!(!new);
         assert_eq!(replaced.id, "p1");
         assert_eq!(replaced.sandbox.image, ImageName::from("app:2"));
         store
+            .steady()
             .put("other", args("app:1"), &[], || "p2".into())
             .unwrap();
         let names: Vec<_> = store.list().unwrap().into_iter().map(|p| p.name).collect();
@@ -341,7 +363,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path()).unwrap();
         let refused =
-            |name: &str, args: PackagePutArgs| match store.put(name, args, &[], || "p".into()) {
+            |name: &str, args: PackagePutArgs| match store
+                .steady()
+                .put(name, args, &[], || "p".into())
+            {
                 Err(SandboxError::Invalid(why)) => why,
                 answered => panic!("{answered:?}"),
             };
@@ -357,7 +382,10 @@ mod tests {
             refused("app", made.max(SandboxResizeArgs::default().vcpus(1)))
                 .starts_with("max: vcpus")
         );
-        store.put("app", larger, &[], || "p".into()).unwrap();
+        store
+            .steady()
+            .put("app", larger, &[], || "p".into())
+            .unwrap();
         let plain = PackageAccess::Jwt {
             issuer: "http://idp.example".into(),
             audience: "app".into(),
@@ -372,6 +400,7 @@ mod tests {
             claims: Default::default(),
         };
         store
+            .steady()
             .put("app", args("app:1").access(local), &[], || "p".into())
             .unwrap();
         assert!(refused("app", args("app:1").origin("app.example")).starts_with("origins:"));
@@ -389,7 +418,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path()).unwrap();
         let args = PackagePutArgs::new(SandboxCreateArgs::new("app:1").port(8000));
-        let (package, _) = store.put("app", args, &[], || "p".into()).unwrap();
+        let (package, _) = store.steady().put("app", args, &[], || "p".into()).unwrap();
         let asked = PackageSandboxCreateArgs::default()
             .name("dev")
             .port(PortSpec::new(5037).on(PortSide::Local));
@@ -408,7 +437,10 @@ mod tests {
     fn the_tag_a_package_names_is_found_while_the_packages_hold_still() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path()).unwrap();
-        store.put("app", args("app:1"), &[], || "p".into()).unwrap();
+        store
+            .steady()
+            .put("app", args("app:1"), &[], || "p".into())
+            .unwrap();
         let steady = store.steady();
         let tag = |tag: &str| tag.parse::<Reference>().unwrap();
         assert_eq!(
@@ -423,5 +455,43 @@ mod tests {
             Some("app")
         );
         assert_eq!(steady.naming_tag(&tag("app:2")).unwrap(), None);
+    }
+
+    /// A tag a package names is kept, and the packages hold still from its asking to the tags'
+    /// removal: a package put meanwhile waits for it. Where they cannot be read, every tag is.
+    #[test]
+    fn the_packages_hold_still_while_the_tags_they_name_are_taken_away() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path()).unwrap();
+        store
+            .steady()
+            .put("app", args("app:1"), &[], || "p1".into())
+            .unwrap();
+        let tag = |tag: &str| tag.parse::<Reference>().unwrap();
+        let kept_tags = store.kept_tags();
+        let (put, waited) = std::sync::mpsc::channel();
+        kept_tags(&mut |kept: &dyn Fn(&Reference) -> Option<String>| {
+            assert_eq!(kept(&tag("app:1")).as_deref(), Some("package app names it"));
+            assert_eq!(kept(&tag("app:2")), None);
+            let (store, put) = (store.clone(), put.clone());
+            std::thread::spawn(move || {
+                let steady = store.steady();
+                steady
+                    .put("next", args("app:2"), &[], || "p2".into())
+                    .unwrap();
+                put.send(()).unwrap();
+            });
+            let meanwhile = waited.recv_timeout(std::time::Duration::from_millis(200));
+            assert!(meanwhile.is_err(), "a package put meanwhile");
+        });
+        waited.recv().unwrap();
+
+        fs::write(root.path().join(PACKAGE).join("broken.json"), "{").unwrap();
+        kept_tags(&mut |kept: &dyn Fn(&Reference) -> Option<String>| {
+            assert_eq!(
+                kept(&tag("other:1")).as_deref(),
+                Some("the packages that may name it could not be read")
+            );
+        });
     }
 }

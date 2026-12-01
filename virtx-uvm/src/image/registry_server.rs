@@ -75,9 +75,11 @@ impl std::fmt::Debug for Kept {
     }
 }
 
-/// Why a tag is kept from being taken away, if it is: asked of each tag a manifest's `DELETE`
-/// would take away, as it is about to.
-pub type KeptTags = Arc<dyn Fn(&Reference) -> Option<String> + Send + Sync>;
+/// What keeps a tag from being taken away: called with the removal of a manifest's `DELETE`,
+/// which it runs with why each tag is kept, if it is, holding still meanwhile what keeps them,
+/// so that none comes to be kept between its asking and the tags' removal.
+pub type KeptTags =
+    Arc<dyn Fn(&mut dyn FnMut(&dyn Fn(&Reference) -> Option<String>)) + Send + Sync>;
 
 impl Drop for RegistryServer {
     fn drop(&mut self) {
@@ -623,9 +625,17 @@ impl RegistryServer {
             let taken = {
                 let (store, name, reference) = (store.clone(), name.clone(), reference.clone());
                 tokio::task::spawn_blocking(move || {
-                    let kept = |tag: &Reference| kept.as_ref().and_then(|kept| (kept.0)(tag));
-                    delete_here(&store, &name, &reference, |tag| locked.holds(tag), kept)
-                        .map(|taken| (taken, locked))
+                    let mut taken = None;
+                    let mut take = |kept: &dyn Fn(&Reference) -> Option<String>| {
+                        let held = |tag: &Reference| locked.holds(tag);
+                        taken = Some(delete_here(&store, &name, &reference, held, kept));
+                    };
+                    match &kept {
+                        Some(kept) => (kept.0)(&mut take),
+                        None => take(&|_| None),
+                    }
+                    let taken = taken.expect("what keeps tags runs their removal");
+                    taken.map(|taken| (taken, locked))
                 })
                 .await??
             };
@@ -1668,8 +1678,10 @@ mod tests {
         let keeping = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let kept = Arc::clone(&keeping);
         let app1: Reference = "app:1".parse().unwrap();
-        assert!(server.keeping(Arc::new(move |tag: &Reference| {
-            (kept.load(Ordering::SeqCst) && *tag == app1).then(|| "package app names it".into())
+        assert!(server.keeping(Arc::new(move |within| {
+            within(&|tag: &Reference| {
+                (kept.load(Ordering::SeqCst) && *tag == app1).then(|| "package app names it".into())
+            })
         })));
 
         for path in [

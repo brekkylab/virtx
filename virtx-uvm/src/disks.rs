@@ -47,18 +47,6 @@ pub trait Disks: Send + Sync {
         Ok(())
     }
 
-    /// In the machine's process: whether a flush the guest asks of the disk at `disk` reaches
-    /// the host's storage, as it has to where the file is the disk's only copy. One whose copy
-    /// that counts is kept elsewhere -- read from the file through the host's page cache, and
-    /// the file not booted on again once its host has crashed -- may say not: the guest is then
-    /// told the disk has no write cache, and its writes, its kernel's journal's among them,
-    /// wait on no `fsync` of the host's. The storage [`open`](Disks::open) answered is flushed
-    /// and synced once as its machine stops, its guest synced, whatever this says.
-    fn flushed(&self, disk: &Path) -> bool {
-        let _ = disk;
-        true
-    }
-
     /// In the server's process: whatever beside the disk at `disk` says what it is goes with it.
     /// For a disk removed with its sandbox, or as one left over, called once its file is gone,
     /// where there is no one to answer to: a failure is logged and nothing more, and what the
@@ -73,8 +61,7 @@ pub trait Disks: Send + Sync {
 
 /// A sandbox's upper disk as its machine has it open ([`Disks::open`]).
 pub trait MachineDisk: Send + Sync {
-    /// What its block device reads and writes through; asked twice, the second for what is
-    /// flushed and synced as the machine stops, so each answer is the same disk's.
+    /// What its block device reads and writes through.
     fn storage(&self) -> Box<dyn DynStorage>;
 
     /// What it still has to do apart from its machine's reads, done on a thread of its own:

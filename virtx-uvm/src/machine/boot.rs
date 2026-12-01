@@ -109,6 +109,9 @@ const ROOT_DIRS: [&str; 6] = ["dev", "proc", "sys", "newroot", "lower", "upper"]
 /// name the two ends agree on, and one nothing else uses is all this needs.
 const MOUNT_TAG: &str = "mnt";
 
+/// How long the guest may cache a volume's file's attributes: libkrun's default.
+const VOLUME_ATTR_TIMEOUT_MS: u32 = 5000;
+
 /// `S_IFDIR | 0755`, as [`FsOverlay::add_dir`] wants a mode.
 const DIR_MODE: u32 = 0o040_755;
 
@@ -257,13 +260,19 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
         let host = utf8(&files, &shared)?;
         info.shares.push((tag.clone(), at.clone()));
         // Read-only at the device, which is the whole of what `read_only` promises.
-        shares.push(
-            match asked.read_only {
-                true => FsDevice::new_read_only(&tag, host),
-                false => FsDevice::new(&tag, host),
-            }
-            .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?,
-        );
+        let mut share = match asked.read_only {
+            true => FsDevice::new_read_only(&tag, host),
+            false => FsDevice::new(&tag, host),
+        }
+        .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
+        // No lookup kept past its use: the guest lets go of a file it is done with at once,
+        // not when its memory runs short, and on Linux the server holds a descriptor for each
+        // file the guest holds, so a guest holding every file it touched runs this process
+        // out of them. Attributes are cached as long as libkrun's default.
+        share
+            .set_cache_timeouts(0, VOLUME_ATTR_TIMEOUT_MS)
+            .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
+        shares.push(share);
         for mount in volume.mounts() {
             let served =
                 Served::new(Arc::new(Remote::new(&mount.source)?)).map_err(|e| Error::Io {

@@ -540,11 +540,13 @@ pub(super) fn boot(
     // the host sees it has.
     //
     // Once the agent is up it is pinged, and a guest it has said nothing from for
-    // `guest_silence` -- halted, or too stuck to answer -- is ended, as one that powered off.
-    // The check writes nothing: a guest that reads nothing can leave a write waiting.
+    // `guest_silence` -- halted, or too stuck to answer -- is ended, as one that powered off; a
+    // restored one from its restore, its agent up already, so a restore that never answers ends
+    // and the machine is booted in full instead. The check writes nothing: a guest that reads
+    // nothing can leave a write waiting.
     let mut ctrlin = ctrlin;
     let for_guest = Arc::new(Mutex::new(for_guest));
-    let heard = Arc::new(Mutex::new(None::<Instant>));
+    let heard = Arc::new(Mutex::new(restore.is_some().then(Instant::now)));
     // The info goes to a restored agent at once, which waits already, and to any other once it
     // says it waits: the clock in it is the host's as the agent takes it.
     std::thread::spawn({

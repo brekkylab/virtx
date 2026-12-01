@@ -120,7 +120,11 @@ pub unsafe extern "C" fn virtx_stream_poll_next(
     waker: VirtxWaker,
     out: *mut VirtxBytes,
 ) -> c_int {
-    let waker = Waker::new(waker);
+    unsafe { poll_next_with(stream, Waker::new(waker), out) }
+}
+
+/// As [`virtx_stream_poll_next`], with a [`Waker`] of either kind.
+unsafe fn poll_next_with(stream: *mut VirtxStream, waker: Waker, out: *mut VirtxBytes) -> c_int {
     let mut shared = lock(&unsafe { &*stream }.shared);
     let Some((status, item)) = shared.items.pop_front() else {
         if shared.ended {
@@ -144,14 +148,14 @@ pub unsafe extern "C" fn virtx_stream_poll_next(
 ///
 /// # Safety
 ///
-/// As `virtx_stream_poll_next`. Not called from a `wake`, which would block the runtime it
-/// runs on.
+/// As `virtx_stream_poll_next`. Not called from a `wake`, which would park the blocking-pool
+/// thread that wake runs on until the wait is answered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_stream_wait_next(
     stream: *mut VirtxStream,
     out: *mut VirtxBytes,
 ) -> c_int {
-    block_on(|waker| unsafe { virtx_stream_poll_next(stream, waker, out) })
+    block_on(|waker| unsafe { poll_next_with(stream, waker, out) })
 }
 
 /// Free `stream`, cancelling it if it has not ended, and release its waker without waking it.
@@ -269,7 +273,7 @@ mod tests {
 
         assert_eq!(poll(stream, &counts), (VIRTX_PENDING, None));
         runtime.block_on(tasks.lock().unwrap().shutdown());
-        assert_eq!(counts.get(), (1, 1));
+        counts.await_counts((1, 1));
         assert_eq!(poll(stream, &counts).0, VIRTX_ERROR);
         assert_eq!(poll(stream, &counts), (VIRTX_END, None));
 

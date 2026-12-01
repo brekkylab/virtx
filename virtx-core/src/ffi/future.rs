@@ -323,6 +323,16 @@ mod tests {
         }
     }
 
+    /// Opens its gate when dropped, so a test that fails while a wake blocks on the gate ends at
+    /// its own assertion.
+    struct OpenedWhenDropped(Arc<Gate>);
+
+    impl Drop for OpenedWhenDropped {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
     /// Until `done`, which a thread other than the test's makes so.
     fn until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -343,6 +353,7 @@ mod tests {
         let (first, answer_first) = pending(&runtime, &tasks);
         let (second, answer_second) = pending(&runtime, &tasks);
         let gate = Arc::new(Gate::default());
+        let _opened = OpenedWhenDropped(Arc::clone(&gate));
         let counts = Arc::default();
 
         let mut out = empty();
@@ -425,6 +436,7 @@ mod tests {
         let (blocked, answer_blocked) = pending(&runtime, &tasks);
         let (other, answer_other) = pending(&runtime, &tasks);
         let gate = Arc::new(Gate::default());
+        let _opened = OpenedWhenDropped(Arc::clone(&gate));
         let mut out = empty();
         let status = unsafe { virtx_future_poll(blocked, Gate::waker(&gate), &mut out) };
         assert_eq!(status, VIRTX_PENDING);
@@ -436,7 +448,7 @@ mod tests {
         let counts: Arc<Counts> = Default::default();
         assert_eq!(poll(other, &counts).0, VIRTX_PENDING);
         answer_other.send(2).unwrap();
-        // Woken while the first wake still blocks; opened after, so a failing run ends.
+        // Woken while the first wake still blocks.
         counts.await_counts((1, 1));
         gate.open();
         unsafe { virtx_future_free(blocked) };
@@ -455,6 +467,33 @@ mod tests {
         let _ = send.send(7);
         runtime.block_on(tasks.into_inner().unwrap().shutdown());
         assert_eq!(counts.get(), (0, 1));
+    }
+
+    /// A wake whose runtime has shut down, its pool taking no more tasks, is made where it is.
+    #[test]
+    fn a_wake_after_its_runtime_shut_down_is_woken_where_it_is() {
+        let runtime = Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let counts: Arc<Counts> = Default::default();
+        let _entered = handle.enter();
+        Waker::new(waker(&counts)).wake();
+        assert_eq!(counts.get(), (1, 1));
+    }
+
+    /// A future answered on a thread of no runtime, as a client's close is, is woken there.
+    #[test]
+    fn a_future_answered_outside_a_runtime_is_woken() {
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let future = done_by(move || {
+            let _ = gone.recv();
+        });
+        let counts: Arc<Counts> = Default::default();
+        assert_eq!(poll(future, &counts).0, VIRTX_PENDING);
+        go.send(()).unwrap();
+        counts.await_counts((1, 1));
+        assert_eq!(poll(future, &counts).0, VIRTX_OK);
+        unsafe { virtx_future_free(future) };
     }
 
     #[test]

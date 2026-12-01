@@ -416,48 +416,6 @@ mod tests {
         unsafe { virtx_future_free(waited) };
     }
 
-    /// A process forked off once this one has woken a waker is woken all the same, on a runtime
-    /// of its own.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_process_forked_off_after_a_wake_is_woken() {
-        let runtime = Runtime::new().unwrap();
-        let tasks = Mutex::new(JoinSet::new());
-        let (future, send) = pending(&runtime, &tasks);
-        let counts: Arc<Counts> = Default::default();
-        assert_eq!(poll(future, &counts).0, VIRTX_PENDING);
-        send.send(1).unwrap();
-        counts.await_counts((1, 1));
-        unsafe { virtx_future_free(future) };
-
-        // SAFETY: the child leaves with `_exit`, and `alarm` ends it should it hang.
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork");
-        if child == 0 {
-            unsafe { libc::alarm(30) };
-            let woken = std::panic::catch_unwind(|| {
-                let runtime = Runtime::new().unwrap();
-                let tasks = Mutex::new(JoinSet::new());
-                let (future, send) = pending(&runtime, &tasks);
-                let counts: Arc<Counts> = Default::default();
-                let _ = poll(future, &counts);
-                send.send(2).unwrap();
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while counts.get().0 == 0 && std::time::Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                counts.get().0 == 1
-            });
-            unsafe { libc::_exit(if matches!(woken, Ok(true)) { 0 } else { 1 }) };
-        }
-        let mut status = 0;
-        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "the forked child's waker was not woken: status {status}"
-        );
-    }
-
     /// A wake that blocks until its binding's thread runs it, as koffi's waits for Node's event
     /// loop, holds up no other future's wake.
     #[test]

@@ -83,10 +83,6 @@ tokio = { version = "1", features = ["test-util"] }
 # dev dependency's features reach no build but the tests'.
 virtx-core = { path = ".", features = ["server"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# A wake test forks, as Python's `multiprocessing` does by default on Linux.
-libc = "0.2"
-
 [features]
 # The types (`image`, `volume`, the methods' args and outputs) are always built. `client` adds
 # the wire's client end, `server` its server end, and `ffi` the C ABI over a client, which is

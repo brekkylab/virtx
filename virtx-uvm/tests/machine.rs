@@ -25,15 +25,16 @@ use futures_util::{
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use virtx_core::{
     ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJobEnd, SandboxJobEndReason,
-    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources, SandboxVolume,
+    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources, SandboxVolume, Step,
 };
 use virtx_uvm::backend::{Backing, Held, Refusal, Stored, Wanted};
 use virtx_uvm::disks::{Disks, DynStorage, Held as DiskHeld, MachineDisk, set_disks};
+use virtx_uvm::outward::{self, Outward};
 use virtx_uvm::runs::{self, Ran};
 use virtx_uvm::{
-    Admission, DEFAULT_DISK_GIB, Files, ImageStore, Machine, MachineConfig, MachineError,
-    MachineSpec, NoRoom, Reference, RegistryClient, Room, Sandbox, SandboxError, SandboxJob,
-    StorageBackend, VolumeError, VolumeMount, VolumeStore,
+    Admission, BuildError, DEFAULT_DISK_GIB, Files, ImageStore, Machine, MachineConfig,
+    MachineError, MachineSpec, NoRoom, Reference, RegistryClient, Room, Sandbox, SandboxError,
+    SandboxJob, StorageBackend, VolumeError, VolumeMount, VolumeStore, build_step,
 };
 
 /// What this binary is spawned with to be a machine.
@@ -644,7 +645,13 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
     // Parked, what it took is let go of.
     let let_go = [format!("let go {disk}"), "let go Volume(\"rw\")".into()];
     until("parked", || sandbox.up_since().is_none()).await;
-    assert_eq!(told.read(), let_go);
+    let mut said = Vec::new();
+    until("let go", || {
+        said.extend(told.read());
+        said.len() >= let_go.len()
+    })
+    .await;
+    assert_eq!(said, let_go);
 
     // Refused its disk, it does not boot; let, it does.
     told.refusing.store(true, Ordering::SeqCst);
@@ -1550,6 +1557,30 @@ async fn a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file(home: Home
     assert!(matches!(refused, Err(SandboxError::Ended)), "{refused:?}");
 }
 
+/// A sandbox closed while its guest syncs hears the guest say it synced, and is closed once it
+/// has, not once the sync has waited out its 5 s.
+async fn a_sandbox_closed_while_it_syncs_hears_its_guest_sync(home: Home) {
+    let sandbox = home.sandbox(&small().memory_mib(2048), None).await;
+    // Written and left dirty, held back from writeback, so the guest's sync has it to write.
+    let dirty = "echo 90 > /proc/sys/vm/dirty_ratio \
+        && echo 80 > /proc/sys/vm/dirty_background_ratio \
+        && echo 360000 > /proc/sys/vm/dirty_expire_centisecs \
+        && dd if=/dev/urandom of=/root/dirty bs=1M count=512 2>/dev/null";
+    let (lines, code) = run(&sandbox, &["sh", "-c", dirty], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    let syncing = {
+        let sandbox = Arc::clone(&sandbox);
+        tokio::spawn(async move {
+            let began = Instant::now();
+            (sandbox.sync().await, began.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    close(Arc::clone(&sandbox)).await;
+    let (synced, took) = syncing.await.unwrap();
+    assert!(matches!(synced, Ok(true)), "{synced:?} after {took:?}");
+}
+
 /// Whether the file at `path` holds each of `whats` anywhere in it.
 fn holds(path: &Path, whats: &[&[u8]]) -> Vec<bool> {
     use std::io::Read as _;
@@ -2082,6 +2113,51 @@ async fn a_sandbox_without_a_network_reaches_nothing_off_its_machine(home: Home)
     }
 }
 
+/// Each flow a sandbox opens to the internet is put to the embedder's `Outward` in its machine's
+/// process, with what the server gave it: a flow refused there is refused in the guest, and what
+/// it tells reaches the server with the sandbox it came from.
+async fn the_embedder_decides_and_hears_of_each_flow_to_the_internet(home: Home) {
+    let root = home.root.clone();
+    outward::set_given(move |at| {
+        (at == root).then(|| serde_json::json!({ "refuse": ["1.1.1.1"] }))
+    });
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&heard);
+    outward::set_told(move |sandbox, root, message| {
+        kept.lock()
+            .unwrap()
+            .push((sandbox.to_owned(), root.to_owned(), message));
+    });
+    let sandbox = home.sandbox(&small(), None).await;
+    let script = "nc -z -w 5 8.8.8.8 443; echo $?; nc -z -w 5 1.1.1.1 443; echo $?; \
+        nslookup -timeout=1 example.com 8.8.8.8 >/dev/null 2>&1; true";
+    let (lines, _) = run(&sandbox, &["sh", "-c", script], None).await.unwrap();
+    assert_eq!(lines[0], "0", "a flow let through is reached: {lines:?}");
+    assert_ne!(lines[1], "0", "a flow refused is refused: {lines:?}");
+    let id = sandbox.id().to_owned();
+    close(sandbox).await;
+
+    let told: Vec<_> = (heard.lock().unwrap().iter())
+        .filter(|(_, root, _)| *root == home.root)
+        .inspect(|(sandbox, _, _)| assert_eq!(*sandbox, id))
+        .map(|(_, _, message)| message.clone())
+        .collect();
+    assert!(told.len() >= 2, "told too little: {told:?}");
+    assert_eq!(
+        told[..2],
+        [
+            serde_json::json!({ "to": "8.8.8.8:443", "refused": false }),
+            serde_json::json!({ "to": "1.1.1.1:443", "refused": true }),
+        ]
+    );
+    assert!(
+        told[2..]
+            .iter()
+            .any(|m| m == &serde_json::json!({ "to": "8.8.8.8:53", "refused": false })),
+        "a datagram's destination is put to it too: {told:?}"
+    );
+}
+
 /// Each way through a port, the guest's listener on its loopback alone for the way in.
 async fn a_sandbox_s_published_ports_carry_megabytes_each_way(home: Home) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2217,6 +2293,137 @@ async fn a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config(home:
     close(sandbox).await;
 }
 
+/// [`small`], of [`ALPINE`] stored again with `dir` as its config's working directory and its
+/// layers as they are.
+fn small_working_in(home: &Home, dir: &str) -> SandboxCreateArgs {
+    let alpine: Reference = ALPINE.parse().unwrap();
+    let alpine = home.images.get_tag(&alpine).unwrap().unwrap();
+    let (mut image, layers) = home.images.get_image(&alpine).unwrap().unwrap();
+    let mut config = image.config().clone().unwrap_or_default();
+    config.set_working_dir(Some(dir.into()));
+    image.set_config(Some(config));
+    let image = home.images.insert_image(&image, &layers).unwrap();
+
+    let mut args = small();
+    args.image = ImageName::Digest {
+        digest: image.to_string(),
+    };
+    args
+}
+
+/// A sandbox of an image whose config names a working directory none of its layers has stands
+/// there, in a directory made as its machine boots.
+async fn a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it(home: Home) {
+    let sandbox = home
+        .sandbox(&small_working_in(&home, "/made/here"), None)
+        .await;
+    let ask = "pwd; stat -c %a . ..";
+    let (lines, code) = run(&sandbox, &["sh", "-c", ask], None).await.unwrap();
+    assert_eq!(
+        (lines, code),
+        (vec!["/made/here".into(), "755".into(), "755".into()], 0)
+    );
+    close(sandbox).await;
+}
+
+/// A sandbox whose job left a file where its working directory was boots again standing in the
+/// root, and its guest's kernel log says why.
+async fn a_sandbox_whose_working_directory_cannot_be_made_stands_in_the_root(home: Home) {
+    let sandbox = home
+        .sandbox(
+            &small_working_in(&home, "/w"),
+            Some(Duration::from_millis(500)),
+        )
+        .await;
+    let replace = ["sh", "-c", "cd / && rm -rf /w && touch /w"];
+    assert_eq!(run(&sandbox, &replace, None).await.unwrap().1, 0);
+    until("parked", || sandbox.up_since().is_none()).await;
+    let ask = "pwd; dmesg | grep -o 'virtx-uvm-guest: .*'";
+    let (lines, code) = run(&sandbox, &["sh", "-c", ask], None).await.unwrap();
+    let why = "virtx-uvm-guest: standing in /w: File exists (os error 17); in / instead";
+    assert_eq!((lines, code), (vec!["/".into(), why.into()], 0));
+    close(sandbox).await;
+}
+
+/// An image's working directory under a volume's mount point is made in the volume, which keeps
+/// it; under a read-only mount, where it cannot be made, the sandbox stands in the root.
+async fn an_image_s_working_directory_under_a_volume_is_made_in_the_volume(home: Home) {
+    let volume = home.volumes.create("data").unwrap();
+    let image = small_working_in(&home, "/data/app");
+    let mounting = |readonly| SandboxCreateArgs {
+        volumes: vec![SandboxVolume {
+            volume: "data".into(),
+            path: "/data".into(),
+            readonly,
+        }],
+        ..image.clone()
+    };
+    let reader = home.sandbox(&mounting(true), None).await;
+    let stood = run(&reader, &["pwd"], None).await.unwrap();
+    assert_eq!(stood, (vec!["/".into()], 0));
+    close(reader).await;
+    assert!(!volume.files().join("app").exists());
+
+    let writer = home.sandbox(&mounting(false), None).await;
+    let stood = run(&writer, &["pwd"], None).await.unwrap();
+    assert_eq!(stood, (vec!["/data/app".into()], 0));
+    close(writer).await;
+    assert!(volume.files().join("app").is_dir());
+}
+
+/// What a build's `RUN` of `command`, over [`ALPINE`] with `dir` as its config's working
+/// directory, wrote a line at a time, how it ended, and how many layers it added.
+async fn built_in(
+    home: &Home,
+    dir: &str,
+    command: &str,
+) -> (Vec<String>, Result<(), BuildError>, usize) {
+    let alpine: Reference = ALPINE.parse().unwrap();
+    let alpine = home.images.get_tag(&alpine).unwrap().unwrap();
+    let (mut image, mut layers) = home.images.get_image(&alpine).unwrap().unwrap();
+    let mut config = image.config().clone().unwrap_or_default();
+    config.set_working_dir(Some(dir.into()));
+    image.set_config(Some(config));
+    let before = layers.len();
+    let spec = MachineSpec {
+        vcpus: 1,
+        ram_mib: 1024,
+        gpu: false,
+        gpu_memory_mib: None,
+        network: false,
+        outward: None,
+    };
+    let mut said = Vec::new();
+    let step = Step::run(command);
+    let built = build_step(
+        &home.images,
+        &mut image,
+        &mut layers,
+        &step,
+        &vm(),
+        &spec,
+        |line| said.push(line),
+    )
+    .await;
+    (said, built, layers.len() - before)
+}
+
+/// A build's `RUN` stands in its image's working directory -- made where no layer has it, and
+/// under the root where the config names a relative one -- and fails, adding no layer, where
+/// that directory cannot be made.
+async fn a_build_s_run_stands_in_its_image_s_working_directory_or_fails(home: Home) {
+    for (dir, stood) in [("/made/here", "/made/here"), ("under/root", "/under/root")] {
+        let (said, built, added) = built_in(&home, dir, "pwd").await;
+        built.unwrap();
+        assert_eq!((said, added), (vec![stood.into()], 1), "{dir}");
+    }
+
+    let (said, built, added) = built_in(&home, "/etc/passwd/sub", "pwd; touch made-here").await;
+    assert!(matches!(built, Err(BuildError::Failed { .. })), "{built:?}");
+    let why = "sh: cd: line 0: can't cd to /etc/passwd/sub: Not a directory";
+    assert_eq!((said, added), (vec![why.into()], 0));
+}
+
 async fn a_sandbox_s_machine_has_the_cpus_and_memory_asked_for(home: Home) {
     for (vcpus, mib) in [(1, 512), (2, 1536)] {
         let sandbox = home
@@ -2242,8 +2449,7 @@ async fn a_sandbox_s_machine_has_the_cpus_and_memory_asked_for(home: Home) {
     }
 }
 
-/// What a sandbox syncs to its disk is flushed there: its disk mounted with barriers, though it
-/// is mounted without them first.
+/// What a sandbox syncs to its disk is flushed there: its disk mounted with barriers.
 async fn a_sandbox_s_sync_flushes_its_disk(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let flushes = "awk '{print $16}' /sys/block/vdb/stat";
@@ -2252,6 +2458,26 @@ async fn a_sandbox_s_sync_flushes_its_disk(home: Home) {
     assert_eq!((lines.len(), code), (2, 0), "{lines:?}");
     let (before, after): (u64, u64) = (lines[0].parse().unwrap(), lines[1].parse().unwrap());
     assert!(after > before, "{lines:?}");
+    close(sandbox).await;
+}
+
+/// A sandbox's disk is mounted once as its guest starts, never remounted.
+async fn a_sandbox_s_disk_is_mounted_once(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let (lines, code) = run(&sandbox, &["dmesg"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("EXT4-fs (vdb): mounted")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("EXT4-fs (vdb): re-mounted")),
+        "{lines:?}"
+    );
     close(sandbox).await;
 }
 
@@ -2381,6 +2607,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
             gpu: false,
             gpu_memory_mib: None,
             network: false,
+            outward: None,
         },
         volumes: vec![VolumeMount {
             path: volume.path().to_path_buf(),
@@ -3118,9 +3345,26 @@ fn at_once() -> usize {
         .max(1)
 }
 
+/// What decides each flow to the internet in a machine's process here: the addresses its
+/// sandbox was given to refuse are refused, and each flow of a sandbox given anything is told.
+struct Refusing;
+
+impl Outward for Refusing {
+    fn outward(&self, given: &serde_json::Value, flow: &outward::Flow) -> bool {
+        if given.is_null() {
+            return true;
+        }
+        let ip = flow.to.ip().to_string();
+        let refused = (given["refuse"].as_array().into_iter().flatten()).any(|r| r == ip.as_str());
+        outward::tell(serde_json::json!({ "to": flow.to.to_string(), "refused": refused }));
+        !refused
+    }
+}
+
 fn main() -> ExitCode {
     // In this process and each machine's, before either does anything with a disk.
     assert!(set_disks(Arc::new(Embedded)), "said first");
+    assert!(outward::set_outward(Arc::new(Refusing)), "said first");
     // Before any runtime: this process is about to become a machine and never come back.
     if env::args_os().nth(1).is_some_and(|arg| arg == MACHINE) {
         let Err(_) = virtx_uvm::enter_machine();
@@ -3216,6 +3460,7 @@ fn main() -> ExitCode {
         a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway,
         a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs,
         a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file,
+        a_sandbox_closed_while_it_syncs_hears_its_guest_sync,
         a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_written,
         a_machine_paused_past_the_silence_bound_runs_on,
         a_sandbox_s_writable_layer_is_as_large_as_asked,
@@ -3226,10 +3471,16 @@ fn main() -> ExitCode {
         a_sandbox_without_a_network_reaches_nothing_off_its_machine,
         a_sandbox_s_published_ports_carry_megabytes_each_way,
         a_sandbox_s_port_on_local_is_reached_while_it_is_taken,
+        the_embedder_decides_and_hears_of_each_flow_to_the_internet,
         a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config,
+        a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it,
+        a_sandbox_whose_working_directory_cannot_be_made_stands_in_the_root,
+        an_image_s_working_directory_under_a_volume_is_made_in_the_volume,
+        a_build_s_run_stands_in_its_image_s_working_directory_or_fails,
         a_sandbox_s_machine_has_the_cpus_and_memory_asked_for,
         a_guest_whose_memory_reaches_past_4_gib_sets_aside_no_bounce_buffer,
         a_sandbox_s_sync_flushes_its_disk,
+        a_sandbox_s_disk_is_mounted_once,
         a_signal_ends_a_job_with_every_process_it_started,
         a_job_given_no_input_reads_its_end,
         sandboxes_made_at_once_each_run_their_own,

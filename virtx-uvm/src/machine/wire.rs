@@ -50,7 +50,8 @@ pub struct MachineInfo {
     pub shares: Vec<(String, String)>,
     /// The guest's network interface, on a machine with one.
     pub network: Option<GuestNetwork>,
-    /// Where the agent, and so every command, stands.
+    /// Where the agent, and so every command, stands: made where the root has no such
+    /// directory, and the root in its place where it cannot be made.
     pub workdir: String,
 }
 
@@ -156,6 +157,9 @@ pub enum CtrlResp {
     },
     /// The agent's answer to a [`Ping`](CtrlReq::Ping), which the machine's process keeps.
     Pong,
+    /// What the embedder's code in the machine's process told its server: said by the
+    /// machine's process, never by the agent.
+    Told(serde_json::Value),
 }
 
 /// What became of a [`Stdin`](CtrlReq::Stdin) write, in its [`Written`](CtrlResp::Written).

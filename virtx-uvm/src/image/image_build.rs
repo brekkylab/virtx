@@ -70,8 +70,8 @@ pub fn based_on(image: &mut ImageConfiguration, name: &str, digest: &Digest) {
 ///
 /// A `RUN` runs through `/bin/sh -c`, in the config's working directory -- made if it is
 /// not there -- and in a machine as `spec` says, spawned as `vm` (see [`Machine::start`]).
-/// Each line it writes goes to `report`. One that exits with anything but 0 is
-/// [`Error::Failed`], and changes nothing.
+/// Each line it writes goes to `report`. One that exits with anything but 0, or whose working
+/// directory cannot be made, is [`Error::Failed`], and changes nothing.
 ///
 /// The step is kept in the image's history, as `docker history` reads it: its instruction as
 /// `created_by`, and whether it added a layer. Not where the history did not already tell each
@@ -127,11 +127,15 @@ async fn step_further(
             image.set_config(Some(config));
             return Ok(());
         }
-        // Relative to the one before, as a Dockerfile's is.
+        // Relative to the one before, or to the root where the config names none, as a
+        // Dockerfile's is.
         Step::Workdir(dir) => {
-            let dir = match config.working_dir() {
-                Some(at) if !dir.starts_with('/') => format!("{}/{dir}", at.trim_end_matches('/')),
-                _ => dir.clone(),
+            let dir = match dir.starts_with('/') {
+                true => dir.clone(),
+                false => {
+                    let at = config.working_dir().as_deref().unwrap_or("/");
+                    format!("{}/{dir}", at.trim_end_matches('/'))
+                }
             };
             config.set_working_dir(Some(dir));
             image.set_config(Some(config));
@@ -150,15 +154,16 @@ async fn step_further(
     tokio::task::spawn_blocking(move || machine::create_upper(&made, crate::DEFAULT_DISK_GIB))
         .await??;
 
-    // From the root, as the guest's init would fail to go somewhere not there yet. Synced
+    // Into the config's working directory, which the guest's agent has made: where it could
+    // not, the agent stands in the root, and the step fails here rather than run there. Synced
     // before it is done, since the machine is killed after and what the guest had not put on
     // the upper disk would be lost.
     let workdir = machine::workdir(&config);
-    config.set_working_dir(None);
     let cmd = [
         "/bin/sh",
         "-c",
-        r#"mkdir -p "$0" && cd "$0" && /bin/sh -c "$1"; code=$?; sync; exit $code"#,
+        r#"cd "$1" && /bin/sh -c "$2"; code=$?; sync; exit $code"#,
+        "sh",
         workdir.as_str(),
         command,
     ];
@@ -298,6 +303,7 @@ mod tests {
             gpu: false,
             gpu_memory_mib: None,
             network: false,
+            outward: None,
         };
         let steps = [
             Step::Workdir("/app".into()),
@@ -345,6 +351,42 @@ mod tests {
         assert_eq!(config.working_dir().as_deref(), Some("/srv"));
     }
 
+    /// A relative `WORKDIR` over a config that names no working directory, or names the root
+    /// or an empty one, is under the root.
+    #[tokio::test]
+    async fn a_relative_workdir_over_no_working_directory_is_under_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("images")).unwrap();
+        let spec = MachineSpec {
+            vcpus: 1,
+            ram_mib: 512,
+            gpu: false,
+            gpu_memory_mib: None,
+            network: false,
+            outward: None,
+        };
+        for before in [None, Some(""), Some("/")] {
+            let mut image = ImageConfiguration::default();
+            let mut config = image.config().clone().unwrap_or_default();
+            config.set_working_dir(before.map(str::to_owned));
+            image.set_config(Some(config));
+            let step = Step::Workdir("left".into());
+            build_step(
+                &store,
+                &mut image,
+                &mut Vec::new(),
+                &step,
+                &[],
+                &spec,
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let config = image.config().clone().unwrap();
+            assert_eq!(config.working_dir().as_deref(), Some("/left"), "{before:?}");
+        }
+    }
+
     /// Each step is kept after the base's history, as its instruction and with no layer of
     /// its own; over a base whose history does not tell its layers apart, none is.
     #[tokio::test]
@@ -357,6 +399,7 @@ mod tests {
             gpu: false,
             gpu_memory_mib: None,
             network: false,
+            outward: None,
         };
         let steps = [Step::env("TZ", "UTC"), Step::workdir("/app")];
         let layer: Digest = format!("sha256:{}", "a".repeat(64)).parse().unwrap();

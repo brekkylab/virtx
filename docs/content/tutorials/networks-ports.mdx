@@ -143,12 +143,9 @@ A port on local is the other way round: a process in the sandbox reaches a TCP p
 1. Pass it in `ports` with `on="local"`. Inside the sandbox, it is reached at `10.0.2.2:<port>`.
 2. `PortForwarder.open` with `on="local"` takes the sandbox and the port, and carries each connection a process makes to it to its local end, `127.0.0.1:<port>` on your machine or the `host:port` you give it as `local`, for as long as you hold the forwarder.
 
-How it is carried depends on where the server runs:
-
-- **A server on your machine**, started with `Client.spawn`, connects to the local end itself while the forwarder holds a request open to `/sandboxes/{id}/client-ports/{port}`.
-- **A server over HTTP** is reached through a WebSocket, as a port in the sandbox is.
-  The forwarder keeps one open to `/sandboxes/{id}/client-ports/{port}`.
-  When a process connects, the server tells the forwarder over it, and the forwarder connects to its local end and carries the bytes; it opens another WebSocket at once for the next connection.
+It is carried through a WebSocket, over stdio and over HTTP alike, as a port in the sandbox is.
+The forwarder keeps one open to `/sandboxes/{id}/client-ports/{port}`.
+When a process connects, the server tells the forwarder over it, and the forwarder connects to its local end and carries the bytes; it opens another WebSocket at once for the next connection.
 
 
 The process's `connect` waits until the local end is reached, and succeeds then.

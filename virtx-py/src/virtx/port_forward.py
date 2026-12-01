@@ -69,8 +69,7 @@ class PortForwarder:
         port, with the server's reason for closing it if it gave one; ``None`` while none has,
         and again once a later connection reaches the port. ``status`` is the server's, where it
         refused the connection's WebSocket. A server on this machine reaches what it is itself,
-        not through the forwarder, so for a port in the sandbox at its own address, and for a
-        port on local over stdio, it has none."""
+        not through the forwarder, so for a port in the sandbox at its own address it has none."""
         if self._raw is None:
             raise VirtxError("the forwarder is closed")
         out = _Bytes()

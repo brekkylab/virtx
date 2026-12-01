@@ -463,7 +463,7 @@ export interface PackageLimits {
 export interface PackageOptions extends Omit<SandboxCreateOptions, 'name'> {
   /** How large one its access let in may resize a sandbox they made of it. */
   max?: SandboxResizeOptions
-  /** Who beside the project's members may make one. */
+  /** Who beside the project's members may make one. With any, its volumes are mounted read-only. */
   access?: PackageAccess[]
   /** The web pages they may do so from, and reach it from, as `https://app.example`. */
   origins?: string[]

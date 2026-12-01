@@ -51,7 +51,8 @@ pub struct PackagePutArgs {
     pub max: Option<SandboxResizeArgs>,
 
     /// Who beside the project's members may make a sandbox of it, any one way letting a request
-    /// in. Without any, its members alone may.
+    /// in. Without any, its members alone may. With any, a volume `sandbox` mounts writable is
+    /// refused, since every sandbox made of it would share it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access: Vec<PackageAccess>,
 

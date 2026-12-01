@@ -29,6 +29,7 @@ Replacing a package keeps its `id`, and changes no sandbox made of it.
 
 - `max` is how large one its access let in may resize a sandbox they made of it, each no less than what the package makes it with. One left out holds them to the size the sandbox was made with.
 - `access` is who beside the project's members may make one, each a `JwtAccess`: whoever sends a JSON Web Token `issuer` signed for `audience` and carrying each of `claims`, which they then reach the sandbox with.
+  With any, the package's volumes are mounted read-only, since every sandbox made of it mounts the same ones.
 - `origins` are the web pages they may make one from, and reach it from, each as `https://app.example`.
 - `limits` is how many sandboxes made of it by those `access` lets in may live at once: `sandboxes`, all of theirs, and `per_subject`, each one's.
 

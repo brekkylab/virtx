@@ -250,6 +250,17 @@ fn check(args: &PackagePutArgs, vm: &[OsString]) -> Result<(), SandboxError> {
             return invalid(why);
         }
     }
+    // Each one let in has a sandbox of their own, and a volume mounted writable in each would
+    // be one they all write.
+    if !args.access.is_empty()
+        && let Some(mount) = args.sandbox.volumes.iter().find(|mount| !mount.readonly)
+    {
+        return invalid(format!(
+            "sandbox: volumes: {} is mounted writable, which every sandbox `access` lets one \
+             make would share: mount it read-only",
+            mount.volume
+        ));
+    }
     for PackageAccess::Jwt { issuer, jwks, .. } in &args.access {
         for (name, url) in [("issuer", Some(issuer)), ("jwks", jwks.as_ref())] {
             if let Some(url) = url
@@ -401,7 +412,24 @@ mod tests {
         };
         store
             .steady()
-            .put("app", args("app:1").access(local), &[], || "p".into())
+            .put("app", args("app:1").access(local.clone()), &[], || {
+                "p".into()
+            })
+            .unwrap();
+        let writable = PackagePutArgs::new(SandboxCreateArgs::new("app:1").volume("data", "/data"));
+        assert!(
+            refused("app", writable.clone().access(local.clone()))
+                .starts_with("sandbox: volumes: data")
+        );
+        store
+            .steady()
+            .put("app", writable, &[], || "p".into())
+            .unwrap();
+        let read_only =
+            PackagePutArgs::new(SandboxCreateArgs::new("app:1").readonly_volume("data", "/data"));
+        store
+            .steady()
+            .put("app", read_only.access(local), &[], || "p".into())
             .unwrap();
         assert!(refused("app", args("app:1").origin("app.example")).starts_with("origins:"));
         assert!(

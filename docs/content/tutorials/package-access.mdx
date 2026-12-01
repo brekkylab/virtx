@@ -234,9 +234,9 @@ The clients run in Python, Node.js and Rust, not in a browser: a web page speaks
 
 4. **`400`, `invalid`, from `put_package` with `access`**
 
-   **Cause:** An `issuer` or `jwks` that is not an `https` URL.
+   **Cause:** An `issuer` or `jwks` that is not an `https` URL, or a volume mounted writable, which every user's sandbox would share.
 
-   **Fix:** Use the issuer exactly as its tokens' `iss` has it.
+   **Fix:** Use the issuer exactly as its tokens' `iss` has it, and mount the package's volumes read-only.
 
 5. **`401` or `403`, reaching a sandbox made of a package**
 

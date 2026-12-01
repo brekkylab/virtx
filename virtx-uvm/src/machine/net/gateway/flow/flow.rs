@@ -86,6 +86,9 @@ struct Entry {
 pub(in crate::machine::net::gateway) struct Flows {
     entries: Slab<Entry>,
     by_ends: HashMap<(IpProtocol, EndpointPair), usize>,
+    /// The ends of each UDP flow a datagram was refused for, with when the last one was: each
+    /// later one is dropped unasked until none has come for as long as a flow lasts idle.
+    refused: HashMap<EndpointPair, std::time::Instant>,
     /// The port the gateway's end of the next connection to a published port tries.
     next_port: u16,
     /// Past which no flow is opened: a SYN is reset, a datagram dropped, and a connection to a
@@ -98,6 +101,7 @@ impl Default for Flows {
         Flows {
             entries: Slab::new(),
             by_ends: HashMap::new(),
+            refused: HashMap::new(),
             next_port: EPHEMERAL,
             most: MOST,
         }
@@ -132,7 +136,9 @@ impl Flows {
     }
 
     /// A datagram the guest sent between `ends`, sent on the flow between them -- opened to
-    /// where `route` says if there is none. One with nowhere to go is dropped.
+    /// where `route` says if there is none. One with nowhere to go is dropped, and so is each
+    /// later one between the same ends, `route` not asked again, until none has come for
+    /// [`udp::IDLE`].
     pub(in crate::machine::net::gateway) fn udp(
         &mut self,
         poller: &Poller,
@@ -144,7 +150,25 @@ impl Flows {
             Some(&key) => key,
             None if self.entries.len() >= self.most => return,
             None => {
-                let Some(udp) = route().and_then(|at| UdpFlow::open(ends, at).ok()) else {
+                let now = std::time::Instant::now();
+                if let Some(last) = self.refused.get_mut(&ends)
+                    && now.duration_since(*last) < udp::IDLE
+                {
+                    *last = now;
+                    return;
+                }
+                let Some(at) = route() else {
+                    if self.refused.len() >= self.most {
+                        self.refused
+                            .retain(|_, last| now.duration_since(*last) < udp::IDLE);
+                    }
+                    if self.refused.len() < self.most {
+                        self.refused.insert(ends, now);
+                    }
+                    return;
+                };
+                self.refused.remove(&ends);
+                let Ok(udp) = UdpFlow::open(ends, at) else {
                     return;
                 };
                 let Ok(key) = self.insert(poller, ends, Flow::Udp(udp)) else {
@@ -290,5 +314,38 @@ mod tests {
             })
         });
         assert_eq!(flows.entries.len(), 2);
+    }
+
+    /// A datagram refused is the flow refused: each later one between the same ends is dropped
+    /// unasked until none has come for as long as a flow lasts idle, and other ends are asked.
+    #[test]
+    fn a_refused_datagram_s_flow_is_not_asked_again_while_it_would_last() {
+        let mut flows = Flows::default();
+        let poller = Poller::new().unwrap();
+        let to = SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53));
+        let ends = (SocketAddr::from((LAN.guest, 40000)), to);
+        let asked = std::cell::Cell::new(0);
+        let refuse = || {
+            asked.set(asked.get() + 1);
+            None
+        };
+
+        for _ in 0..3 {
+            flows.udp(&poller, ends, b"ping", refuse);
+        }
+        assert_eq!(asked.get(), 1, "asked once for the flow");
+        flows.udp(
+            &poller,
+            (SocketAddr::from((LAN.guest, 40001)), to),
+            b"ping",
+            refuse,
+        );
+        assert_eq!(asked.get(), 2, "other ends asked of their own");
+
+        // Idle past a flow's life, it is asked again.
+        *flows.refused.get_mut(&ends).unwrap() -= udp::IDLE;
+        flows.udp(&poller, ends, b"ping", refuse);
+        assert_eq!(asked.get(), 3);
+        assert!(flows.entries.is_empty());
     }
 }

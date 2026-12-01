@@ -7,7 +7,12 @@
 //! [`Machine::start`](crate::Machine::start) spawns it. It says whether the flow goes, by what
 //! the server gave that machine as it booted ([`set_given`]), and may [`tell`] the server
 //! anything, which reaches the server's [`set_told`] with the sandbox it came from. With no
-//! [`Outward`], every such flow goes and nothing is told.
+//! [`Outward`], every such flow goes and nothing is told; a sandbox's machine given something
+//! ([`set_given`]) in a process with no [`Outward`] is refused its boot, so a forgotten
+//! [`set_outward`] turns no policy off.
+//!
+//! A build's machines, which run its steps, are given nothing: their flows are put to the
+//! [`Outward`] with `Null`, and what they tell is dropped.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -15,13 +20,40 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::Value;
 
+/// A flow a guest opens to the internet, as an [`Outward`] is asked of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Flow {
+    /// Where it goes.
+    pub to: SocketAddr,
+    /// Whether it is a TCP connection or UDP datagrams.
+    pub protocol: Protocol,
+}
+
+/// What carries a [`Flow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+impl Flow {
+    /// A flow to `to` over `protocol`, as an [`Outward`] is asked of one: for an embedder's own
+    /// tests of its [`Outward`], since fields may be added.
+    pub fn new(to: SocketAddr, protocol: Protocol) -> Flow {
+        Flow { to, protocol }
+    }
+}
+
 /// What decides each flow to the internet, in a machine's process.
 pub trait Outward: Send + Sync {
-    /// Whether the guest's flow to `to` goes; refused, a `connect` is `ECONNREFUSED` in the
-    /// guest and a datagram is dropped. `given` is what [`set_given`] answered for the
-    /// machine's sandbox, `Null` for nothing. Asked once for each `connect`, and for each
-    /// destination a datagram socket sends to, the two alike.
-    fn outward(&self, given: &Value, to: SocketAddr) -> bool;
+    /// Whether the guest's `flow` goes; refused, a `connect` is `ECONNREFUSED` in the guest and
+    /// a datagram is dropped, as each later one to the same destination is for as long as a
+    /// flow there would have lasted. `given` is what [`set_given`] answered for the machine's
+    /// sandbox, `Null` for nothing. Asked once for each `connect`, and for each destination a
+    /// datagram socket sends to.
+    fn outward(&self, given: &Value, flow: &Flow) -> bool;
 }
 
 static OUTWARD: OnceLock<Arc<dyn Outward>> = OnceLock::new();
@@ -39,7 +71,8 @@ pub(crate) fn outward() -> Option<Arc<dyn Outward>> {
 }
 
 /// Tell the server that started this machine `message`, from its process: what reaches the
-/// server's [`set_told`]. Nothing outside a machine's process.
+/// server's [`set_told`]. It never waits on the server: one told while too many are still
+/// on their way is dropped. Nothing outside a machine's process.
 pub fn tell(message: Value) {
     crate::machine::tell_host(message);
 }
@@ -54,6 +87,8 @@ static TOLD: RwLock<Option<Told>> = RwLock::new(None);
 
 /// What the [`Outward`] of each sandbox's machine in this server is given, by the root the
 /// sandbox was made under: asked as each machine boots. Said again, the last is what is asked.
+/// It reaches the machine on its process's command line, which other users of the host can
+/// read: it must hold no secret.
 pub fn set_given(given: impl Fn(&Path) -> Option<Value> + Send + Sync + 'static) {
     *GIVEN.write().unwrap() = Some(Arc::new(given));
 }
@@ -63,6 +98,12 @@ pub fn set_given(given: impl Fn(&Path) -> Option<Value> + Send + Sync + 'static)
 /// again, the last is where it goes.
 pub fn set_told(told: impl Fn(&str, &Path, Value) + Send + Sync + 'static) {
     *TOLD.write().unwrap() = Some(Arc::new(told));
+}
+
+/// Whether a machine is refused its boot for flows nothing would decide: one with a `network`,
+/// given something for an [`Outward`], in a process where none is set.
+pub(crate) fn undecided(network: bool, given: Option<&Value>, outward_set: bool) -> bool {
+    network && given.is_some() && !outward_set
 }
 
 /// What a machine of a sandbox under `root` is given.
@@ -82,6 +123,17 @@ pub(crate) fn told(sandbox: &str, root: &Path, message: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine with a network given something, in a process with no `Outward`, is refused;
+    /// given nothing, without a network, or with an `Outward` set, it boots.
+    #[test]
+    fn a_machine_given_something_with_no_outward_set_is_refused() {
+        let given = serde_json::json!({ "refuse": [] });
+        assert!(undecided(true, Some(&given), false));
+        assert!(!undecided(true, Some(&given), true));
+        assert!(!undecided(true, None, false));
+        assert!(!undecided(false, Some(&given), false));
+    }
 
     /// One test, since what is set is the process's.
     #[test]

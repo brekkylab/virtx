@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khj809 <onsealeatang@gmail.com>
+Date: Tue, 1 Dec 2026 20:35:30 +0900
+Subject: readdirplus: readdirplus on Linux gives back the reference of each entry the guest is not sent
+
+## Why virtx needs it
+
+A volume is a host directory shared over virtio-fs (virtx-uvm/src/machine/boot.rs), and on Linux the passthrough holds an O_PATH descriptor for each inode the guest holds a reference to, closed when the guest forgets the last one.
+readdirplus took a reference for every entry it looked up, including the one that did not fit in the reply and, when a later lookup failed, every one already in it: the guest never saw those, so it never forgot them, and their descriptors stayed open for as long as the machine ran.
+A guest listing large directories again and again, as a package manager does over its node_modules, leaked descriptors without bound until the machine's process had none left: close() and open() in the guest then failed with EMFILE, and so did the machine's own disk.
+
+## What it changes
+
+The Linux readdirplus does what upstream's macOS one does since 050e7ccc: an entry that does not fit, or that the reply fails to take, gives back the reference its lookup took, and a name removed since the directory was read lists without attributes (inode 0, which FUSE allows) instead of failing the reply and the entries already in it.
+
+## When it can go
+
+When upstream's Linux passthrough gives back the reference of an entry readdirplus does not send.
+---
+ .../src/virtio/fs/linux/passthrough.rs        | 25 ++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/src/devices/src/virtio/fs/linux/passthrough.rs b/src/devices/src/virtio/fs/linux/passthrough.rs
+index dc1fdbdc..1942a9a2 100644
+--- a/src/devices/src/virtio/fs/linux/passthrough.rs
++++ b/src/devices/src/virtio/fs/linux/passthrough.rs
+@@ -1070,9 +1070,28 @@ impl FileSystem for PassthroughFs {
+             // interior '\0' bytes. We trust the kernel to provide us with properly formatted data
+             // so we'll just skip the checks here.
+             let name = unsafe { CStr::from_bytes_with_nul_unchecked(dir_entry.name) };
+-            let entry = self.lookup(ctx, inode, name)?;
+-
+-            add_entry(dir_entry, entry)
++            let entry = match self.lookup(ctx, inode, name) {
++                Ok(entry) => entry,
++                // A name removed since the directory was read still lists, without attributes,
++                // instead of failing the reply and the entries already in it.
++                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
++                    return add_entry(dir_entry, Entry::without_attributes());
++                }
++                Err(e) => return Err(e),
++            };
++            let looked_up = entry.inode;
++            match add_entry(dir_entry, entry) {
++                // The entry did not fit, so the kernel never saw the reference this lookup took.
++                Ok(0) => {
++                    forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
++                    Ok(0)
++                }
++                Err(e) => {
++                    forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
++                    Err(e)
++                }
++                added => added,
++            }
+         })
+     }
+ 

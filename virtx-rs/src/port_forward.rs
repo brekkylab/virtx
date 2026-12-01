@@ -129,8 +129,7 @@ impl PortForwarder {
     /// port, with the server's reason for closing it if it gave one; `None` while none has, and
     /// again once a later connection reaches the port. [`Error::Status`] where the server
     /// refused the connection's WebSocket. A server on this machine reaches what it is itself,
-    /// not through the forwarder, so for a port in the sandbox at its own address, and for a
-    /// port on local over stdio, it has none.
+    /// not through the forwarder, so for a port in the sandbox at its own address it has none.
     pub fn last_error(&self) -> Option<Error> {
         let Raw { api, raw } = self.raw;
         let mut out = VirtxBytes::empty();

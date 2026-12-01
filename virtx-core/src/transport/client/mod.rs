@@ -5,8 +5,6 @@ mod credentials;
 mod port_forward;
 mod stdio;
 mod tcp;
-#[cfg(test)]
-mod tls;
 
 use std::io;
 use std::sync::{PoisonError, RwLock};
@@ -141,13 +139,6 @@ impl TransportClient {
     /// but this machine.
     pub fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Self, Error> {
         Tcp::connect(url, auth, headers).map(|tcp| Self::new(Connection::Tcp(tcp)))
-    }
-
-    /// [`connect`](Self::connect) to a test's own server over HTTPS, trusting `certificate`
-    /// alone.
-    #[cfg(test)]
-    pub(crate) fn trusting(url: &str, certificate: reqwest::Certificate) -> Self {
-        Self::new(Connection::Tcp(Tcp::trusting(url, certificate).unwrap()))
     }
 
     /// Send `auth` with every request from now on, in place of what was given at

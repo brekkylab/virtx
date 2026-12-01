@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khj809 <onsealeatang@gmail.com>
+Date: Tue, 1 Dec 2026 19:30:52 +0900
+Subject: config: iptables over nf_tables and legacy iptables, for containers in a guest
+
+## Why virtx needs it
+
+A sandbox runs a container engine of its own: Docker, as a CI job brings it up, with `dockerd` and no flags, and the `iptables` of its image. Upstream's config has nf_tables but no xtables, so `iptables-nft` cannot add any rule that needs an xtables match or target -- Docker's `-j MASQUERADE`, `-m addrtype` and `-m conntrack` among them -- and `iptables-legacy` has no tables at all. Docker then refuses to start: `Unable to enable NAT rule: ... Extension MASQUERADE revision 0 not supported`. With the patch, Docker 27 and 29 start with their default iptables backend, and their containers reach each other, the internet and published ports.
+
+## What it changes
+
+The options are added at the end of the aarch64 and x86_64 configs, where they override upstream's `is not set` above them, rather than edited in place, so the patch keeps applying while upstream's config moves. They are built in, as upstream builds the rest of netfilter: the guest kernel has no modules. The Windows config is left alone: it has no netfilter or bridge at all.
+
+## When it can go
+
+When libkrunfw's own config has `CONFIG_NETFILTER_XTABLES` and `CONFIG_NFT_COMPAT` on, with the matches and targets above, and virtx builds that release.
+---
+ config-libkrunfw_aarch64 | 37 +++++++++++++++++++++++++++++++++++++
+ config-libkrunfw_x86_64  | 37 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 74 insertions(+)
+
+diff --git a/config-libkrunfw_aarch64 b/config-libkrunfw_aarch64
+index 325ed0c..091ff95 100644
+--- a/config-libkrunfw_aarch64
++++ b/config-libkrunfw_aarch64
+@@ -3641,3 +3641,40 @@ CONFIG_ARCH_USE_MEMTEST=y
+ #
+ # end of Rust hacking
+ # end of Kernel hacking
++
++#
++# virtx: iptables over nf_tables (nft_compat) and legacy iptables, for containers run in a guest
++#
++CONFIG_NETFILTER_XTABLES=y
++CONFIG_NFT_COMPAT=y
++CONFIG_NETFILTER_XT_MARK=y
++CONFIG_NETFILTER_XT_CONNMARK=y
++CONFIG_NETFILTER_XT_NAT=y
++CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
++CONFIG_NETFILTER_XT_TARGET_REDIRECT=y
++CONFIG_NETFILTER_XT_TARGET_CHECKSUM=y
++CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
++CONFIG_NETFILTER_XT_MATCH_COMMENT=y
++CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
++CONFIG_NETFILTER_XT_MATCH_STATE=y
++CONFIG_NETFILTER_XT_MATCH_MULTIPORT=y
++CONFIG_NETFILTER_XT_MATCH_MARK=y
++CONFIG_NETFILTER_XT_MATCH_IPRANGE=y
++CONFIG_NETFILTER_XT_MATCH_PKTTYPE=y
++CONFIG_NETFILTER_XT_MATCH_PHYSDEV=y
++CONFIG_NETFILTER_XT_MATCH_STATISTIC=y
++CONFIG_NETFILTER_XT_MATCH_LIMIT=y
++CONFIG_IP_NF_IPTABLES=y
++CONFIG_IP_NF_FILTER=y
++CONFIG_IP_NF_NAT=y
++CONFIG_IP_NF_TARGET_MASQUERADE=y
++CONFIG_IP_NF_TARGET_REJECT=y
++CONFIG_IP_NF_MANGLE=y
++CONFIG_IP_NF_RAW=y
++CONFIG_IP6_NF_IPTABLES=y
++CONFIG_IP6_NF_FILTER=y
++CONFIG_IP6_NF_NAT=y
++CONFIG_IP6_NF_TARGET_MASQUERADE=y
++CONFIG_IP6_NF_TARGET_REJECT=y
++CONFIG_IP6_NF_MANGLE=y
++CONFIG_IP6_NF_RAW=y
+diff --git a/config-libkrunfw_x86_64 b/config-libkrunfw_x86_64
+index 17e5d9d..2c0978f 100644
+--- a/config-libkrunfw_x86_64
++++ b/config-libkrunfw_x86_64
+@@ -3002,3 +3002,40 @@ CONFIG_ARCH_USE_MEMTEST=y
+ #
+ # end of Rust hacking
+ # end of Kernel hacking
++
++#
++# virtx: iptables over nf_tables (nft_compat) and legacy iptables, for containers run in a guest
++#
++CONFIG_NETFILTER_XTABLES=y
++CONFIG_NFT_COMPAT=y
++CONFIG_NETFILTER_XT_MARK=y
++CONFIG_NETFILTER_XT_CONNMARK=y
++CONFIG_NETFILTER_XT_NAT=y
++CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
++CONFIG_NETFILTER_XT_TARGET_REDIRECT=y
++CONFIG_NETFILTER_XT_TARGET_CHECKSUM=y
++CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
++CONFIG_NETFILTER_XT_MATCH_COMMENT=y
++CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
++CONFIG_NETFILTER_XT_MATCH_STATE=y
++CONFIG_NETFILTER_XT_MATCH_MULTIPORT=y
++CONFIG_NETFILTER_XT_MATCH_MARK=y
++CONFIG_NETFILTER_XT_MATCH_IPRANGE=y
++CONFIG_NETFILTER_XT_MATCH_PKTTYPE=y
++CONFIG_NETFILTER_XT_MATCH_PHYSDEV=y
++CONFIG_NETFILTER_XT_MATCH_STATISTIC=y
++CONFIG_NETFILTER_XT_MATCH_LIMIT=y
++CONFIG_IP_NF_IPTABLES=y
++CONFIG_IP_NF_FILTER=y
++CONFIG_IP_NF_NAT=y
++CONFIG_IP_NF_TARGET_MASQUERADE=y
++CONFIG_IP_NF_TARGET_REJECT=y
++CONFIG_IP_NF_MANGLE=y
++CONFIG_IP_NF_RAW=y
++CONFIG_IP6_NF_IPTABLES=y
++CONFIG_IP6_NF_FILTER=y
++CONFIG_IP6_NF_NAT=y
++CONFIG_IP6_NF_TARGET_MASQUERADE=y
++CONFIG_IP6_NF_TARGET_REJECT=y
++CONFIG_IP6_NF_MANGLE=y
++CONFIG_IP6_NF_RAW=y

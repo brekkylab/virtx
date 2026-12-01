@@ -3,7 +3,7 @@
 The projects virtx's server is built on that virtx changes.
 None is a fork: each is upstream's own repository, a submodule pinned to a commit, and each change of ours is a patch in [`_patches/`](_patches/), under the project's name, applied in order to that commit.
 A project virtx comes to change is taken the same way.
-The guest kernel, libkrunfw, is not among them: [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) builds it from upstream's tag as it is, with no submodule and no patch.
+The guest kernel, libkrunfw, is the one with no submodule: [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) clones upstream's tag, which it pins, and applies the patches to that clone.
 
 | Project | Its patches | Where they are applied |
 | --- | --- | --- |
@@ -13,6 +13,7 @@ The guest kernel, libkrunfw, is not among them: [`_scripts/build-libkrunfw.sh`](
 | [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) | [`_patches/virglrenderer/`](_patches/virglrenderer/) | a copy under `build/`, by [`_scripts/build-virglrenderer.sh`](_scripts/build-virglrenderer.sh) and [`.ps1`](_scripts/build-virglrenderer.ps1) |
 | [MoltenVK](https://github.com/KhronosGroup/MoltenVK) | [`_patches/MoltenVK/`](_patches/MoltenVK/) | a copy under `build/`, by [`_scripts/build-moltenvk.sh`](_scripts/build-moltenvk.sh) |
 | [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) | [`_patches/SPIRV-Cross/`](_patches/SPIRV-Cross/) | a copy under `build/`, by [`_scripts/build-moltenvk.sh`](_scripts/build-moltenvk.sh) |
+| [libkrunfw](https://github.com/containers/libkrunfw) | [`_patches/libkrunfw/`](_patches/libkrunfw/) | a clone of its tag under `build/`, by [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) |
 
 ## Making a patch
 

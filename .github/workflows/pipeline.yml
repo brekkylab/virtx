@@ -221,13 +221,13 @@ jobs:
         with:
           submodules: true
 
-      # A kernel is only its tag, its config and this script, which pins both. runs-on/cache is
-      # actions/cache on GitHub's runners, and keeps its entries in S3 on ours.
+      # A kernel is only its tag, which this script pins, and the patches it applies. runs-on/cache
+      # is actions/cache on GitHub's runners, and keeps its entries in S3 on ours.
       - uses: runs-on/cache@3c223729b4fda74ee12f4976048dd69b420fdd26 # v5
         id: cache
         with:
           path: build/krunfw
-          key: kernel-${{ matrix.arch }}-${{ matrix.kernels }}-${{ hashFiles('3rdparty/_scripts/build-libkrunfw.sh') }}
+          key: kernel-${{ matrix.arch }}-${{ matrix.kernels }}-${{ hashFiles('3rdparty/_scripts/build-libkrunfw.sh', '3rdparty/_patches/libkrunfw/*.patch') }}
 
       - name: Kernel
         if: steps.cache.outputs.cache-hit != 'true'

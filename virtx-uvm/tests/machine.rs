@@ -44,16 +44,20 @@ const MACHINE: &str = "vm";
 /// answered nothing for 10 s (`VIRTX_GUEST_SILENCE`), not a minute: what a test of that waits on.
 const MACHINE_HEARD_BRIEFLY: &str = "vm-heard-briefly";
 
+// The images below are Docker Hub's, pulled through mirror.gcr.io, which has no rate limit for
+// an anonymous pull: Docker Hub's is per address, which a runner shares with whatever else
+// pulls from behind its NAT.
+
 /// The image every sandbox here is made of.
-const ALPINE: &str = "alpine:3.20";
+const ALPINE: &str = "mirror.gcr.io/library/alpine:3.20";
 
 /// An image on glibc and bash, as most are: the base of Python's.
-const DEBIAN: &str = "debian:bookworm-slim";
+const DEBIAN: &str = "mirror.gcr.io/library/debian:bookworm-slim";
 
 /// The image a GPU sandbox is made of: edge, the one Alpine whose repositories carry venus's
 /// guest driver (`mesa-vulkan-virtio`); no stable branch does yet. Pulled only for the GPU's
 /// test.
-const GPU_IMAGE: &str = "alpine:edge";
+const GPU_IMAGE: &str = "mirror.gcr.io/library/alpine:edge";
 
 /// How long a test waits on what should come before it fails, rather than holding the suite:
 /// a guard against a hang, not a time anything is held to.

@@ -182,27 +182,28 @@ Without a render server, `on_worker_thread` is set, as it is on a worker thread.
 **It does so on a thread of its own.** Destroying a vkr context waits for the GPU to finish
 what the guest left queued, then destroys each object (`vkDeviceWaitIdle`, `vkDestroy*`). Done on
 the virtio-gpu worker, which serves every context, it held up every other process's commands as
-long: 22 ms after a process that left 1 GiB of device memory behind, 33 to 38 ms after one that
-left 256 MiB mapped, and 0.66 to 0.71 s after one killed with two 370 ms submissions in flight. A
-context is now taken out of vkr on the worker, so the guest can create its ctx_id again at once,
-and destroyed on a teardown thread, which renderer cleanup joins. Its queue threads go on retiring
-until then, and what they retire is completed for the guest as before, since libkrun answers a
-fenced command only when its fence retires: vkr knows a context by an id venus never gives
-twice, not by its ctx_id, so they find the old context and never a new one with the same ctx_id.
-Afterwards a killed process and one that left 1 GiB behind held nothing up, and one that left
-256 MiB mapped about 20 ms.
+long, the longest after a process killed with submissions in flight. A context is now taken out
+of vkr on the worker, so the guest can create its ctx_id again at once, and destroyed on a
+teardown thread, which renderer cleanup joins. Its queue threads go on retiring until then, and
+what they retire is completed for the guest as before, since libkrun answers a fenced command
+only when its fence retires: vkr knows a context by an id venus never gives twice, not by its
+ctx_id, so they find the old context and never a new one with the same ctx_id. Afterwards a
+killed process holds nothing up, and one that left memory mapped holds the others up only
+briefly.
 
 **A short sleep sleeps as long as asked.** venus's ring thread polls for the guest's commands
-for the idle timeout the guest gives it (venus asks for 1 ms) with sleeps from 10 us up
-(`vkr_ring_relax`), and only then waits for a notify. `Sleep` wakes on the system timer's tick
--- 1 to 2 ms where something has raised the timer's resolution, 15.6 ms where nothing has --
-and `nanosleep` here took every request under a millisecond to `Sleep(1)`, so a command the
-guest sent while the thread slept waited for that tick. A submission's round trip took about
-2 ms against 40 us natively, and llama.cpp generated 228 tokens/s against 641. A wait shorter
-than the timer's finest period (`NtQueryTimerResolution`; 0.5 ms where measured, 1 ms if it
-cannot be asked) is now waited on the performance counter, yielding between reads, and a
-longer one on a high-resolution waitable timer. The round trip is 86 us, and llama.cpp
-generates 603 tokens/s.
+for the idle timeout the guest gives it, with sleeps from 10 us up (`vkr_ring_relax`), and only
+then waits for a notify. `Sleep` wakes on the system timer's next tick, and `nanosleep` here took
+every request under a millisecond to `Sleep(1)`, so a command the guest sent while the thread
+slept waited for that tick. A wait shorter than the timer's finest period
+(`NtQueryTimerResolution`, or 1 ms if that cannot be asked) is now waited on the performance
+counter, yielding between reads, and a longer one on a high-resolution waitable timer.
+
+That costs a core while the ring polls. Within venus's 1 ms idle timeout every sleep
+`vkr_ring_relax` asks for is below the timer's finest period, so after each command the ring
+thread now polls the performance counter for up to the whole timeout, giving its core up only to
+a thread waiting for it (`SwitchToThread`), where `Sleep(1)` let the core go. The waitable timer
+is not reached at that timeout; it is there for a guest that asks a longer one.
 
 The guest kernel needs nothing: `config-libkrunfw-windows_x86_64` already sets
 `CONFIG_DRM_VIRTIO_GPU=y` and `CONFIG_DRM_VIRTIO_GPU_KMS=y`.
@@ -241,9 +242,9 @@ Parts of it stand alone and go when upstream has them: the null resource_map cal
  src/virgl_util.c                    |   4 +
  src/virglrenderer.c                 |  61 ++-
  src/virglrenderer.h                 |  16 +-
- src/win32_compat.c                  | 126 ++++++
+ src/win32_compat.c                  | 127 ++++++
  src/win32_compat.h                  |  61 +++
- 31 files changed, 1311 insertions(+), 18 deletions(-)
+ 31 files changed, 1312 insertions(+), 18 deletions(-)
  create mode 100644 src/venus_context.c
  create mode 100644 src/venus_context.h
  create mode 100644 src/win32_compat.c
@@ -1997,10 +1998,10 @@ index 0bcafef4..ce3aa70d 100644
  virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd);
 diff --git a/src/win32_compat.c b/src/win32_compat.c
 new file mode 100644
-index 00000000..7354846d
+index 00000000..89570443
 --- /dev/null
 +++ b/src/win32_compat.c
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,127 @@
 +/**************************************************************************
 + *
 + * The POSIX calls from win32_compat.h that are more than a rename.
@@ -2064,7 +2065,7 @@ index 00000000..7354846d
 +#endif
 +
 +/* The shortest wait a timer can time on this machine, in ns: the finest period the system timer
-+ * takes (0.5ms on many), from NtQueryTimerResolution; 1ms where that cannot be asked.
++ * takes, from NtQueryTimerResolution; 1ms where that cannot be asked.
 + */
 +static uint64_t
 +timer_floor_ns(void)
@@ -2088,12 +2089,13 @@ index 00000000..7354846d
 +{
 +   const uint64_t ns = (uint64_t)req->tv_sec * NSEC_PER_SEC + (uint64_t)req->tv_nsec;
 +
-+   /* Sleep() wakes on the system timer's tick: 1-2ms where something has raised its resolution,
-+    * 15.6ms where nothing has. A wait shorter than any timer can time -- venus's ring thread
-+    * polls for the guest's commands with sleeps from 10us up (vkr_ring_relax) -- is waited on
-+    * the performance counter instead, handing the CPU to any other ready thread between reads.
-+    * A longer one sleeps on a high-resolution waitable timer, which keeps to the timer's finest
-+    * period whatever resolution the system runs at.
++   /* Sleep() wakes on the system timer's next tick, 15.6ms apart where nothing has raised its
++    * resolution. A wait shorter than any timer can time -- venus's ring thread polls for the
++    * guest's commands with sleeps from 10us up (vkr_ring_relax) -- is waited on the performance
++    * counter instead, handing the core to any thread waiting for it between reads, so the waiting
++    * thread keeps its core busy where Sleep() let it go. A longer one sleeps on a high-resolution
++    * waitable timer, which keeps to the timer's finest period whatever resolution the system runs
++    * at.
 +    */
 +   if (!ns) {
 +      /* nothing */

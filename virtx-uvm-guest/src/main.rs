@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
@@ -460,7 +462,8 @@ fn renew(asked: &wire::MachineInfo) -> io::Result<()> {
 
 /// Build the root the commands run in and step into it: the upper disk overlaid on the lower,
 /// the kernel's filesystems, the resolver named on the overlay, and over it each share where
-/// it was asked.
+/// it was asked. Then stand in the working directory asked, made where the root has none, or
+/// in the root where it cannot be.
 ///
 /// libkrun's init stays PID 1 on the boot root it started this from, which is where it tells
 /// the host how the machine ended.
@@ -479,21 +482,13 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
                 None,
             )
         });
-        // ext4 mounted with no barrier and given it back at once: the superblock it writes as it
-        // mounts waits on no flush of its own -- each flush after covers it -- and every write
-        // from then on is ordered as one with barriers is.
-        let ext4 = asked.upper_fstype == "ext4";
         let upper = mount(
             Some(&asked.upper_device),
             UPPER_AT,
             Some(&asked.upper_fstype),
             0,
-            ext4.then_some("nobarrier"),
-        )
-        .and_then(|()| match ext4 {
-            true => mount(None, UPPER_AT, None, libc::MS_REMOUNT, Some("barrier")),
-            false => Ok(()),
-        });
+            None,
+        );
         lower
             .join()
             .map_err(|_| io::Error::other("mounting the lower disk panicked"))??;
@@ -543,7 +538,31 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
         fs::create_dir_all(at)?;
         mount(Some(tag), at, Some("virtiofs"), 0, None)?;
     }
-    std::env::set_current_dir(&asked.workdir)
+    // An image's config may name a directory none of its layers has, as a build leaves the
+    // one its last `WORKDIR` names when no `RUN` comes after. Made once the shares are
+    // mounted, as runc makes a container's, so one under a volume's mount point is made in
+    // the volume. One that cannot be made or stood in -- a file in its place, a read-only
+    // volume -- leaves the agent in the root rather than failing the boot, which would leave a
+    // sandbox none of whose jobs could reach its disk to put it right. Why goes to the kernel's
+    // log, which `dmesg` reads in the guest: the host keeps a booting machine's console only to
+    // tell why one did not start, and this agent's stderr goes nowhere.
+    if let Err(e) = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(&asked.workdir)
+        .and_then(|()| std::env::set_current_dir(&asked.workdir))
+    {
+        let said = format!(
+            "<4>{}: standing in {}: {e}; in / instead\n",
+            env!("CARGO_BIN_NAME"),
+            asked.workdir
+        );
+        let _ = File::options()
+            .write(true)
+            .open("/dev/kmsg")
+            .and_then(|mut kmsg| kmsg.write_all(said.as_bytes()));
+    }
+    Ok(())
 }
 
 /// The guest's one virtio-net interface, which the kernel names first.

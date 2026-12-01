@@ -173,7 +173,11 @@ pub unsafe extern "C" fn virtx_future_poll(
     waker: VirtxWaker,
     out: *mut VirtxBytes,
 ) -> c_int {
-    let waker = Waker::new(waker);
+    unsafe { poll_with(future, Waker::new(waker), out) }
+}
+
+/// As [`virtx_future_poll`], with a [`Waker`] of either kind.
+unsafe fn poll_with(future: *mut VirtxFuture, waker: Waker, out: *mut VirtxBytes) -> c_int {
     let mut state = lock(&unsafe { &*future }.state);
     let (status, output) = match mem::replace(&mut *state, State::Taken) {
         State::Pending(kept) => {
@@ -195,13 +199,14 @@ pub unsafe extern "C" fn virtx_future_poll(
 ///
 /// # Safety
 ///
-/// As `virtx_future_poll`. Not called from a `wake`, which would block the runtime it runs on.
+/// As `virtx_future_poll`. Not called from a `wake`, which would park the blocking-pool thread
+/// that wake runs on until the wait is answered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_future_wait(
     future: *mut VirtxFuture,
     out: *mut VirtxBytes,
 ) -> c_int {
-    block_on(|waker| unsafe { virtx_future_poll(future, waker, out) })
+    block_on(|waker| unsafe { poll_with(future, waker, out) })
 }
 
 /// Free `future`, cancelling it if it has not answered, and release its waker without waking
@@ -273,14 +278,181 @@ mod tests {
         assert_eq!(first.get(), (0, 1), "replaced, so released unwoken");
 
         send.send(7).unwrap();
-        last.await_wakes(1);
-        assert_eq!(last.get(), (1, 1));
+        last.await_counts((1, 1));
 
         assert_eq!(poll(future, &after), (0, Some(Value::from(7))));
         assert_eq!(poll(future, &after).0, VIRTX_ERROR);
         assert_eq!(after.get(), (0, 2), "a ready poll keeps no waker");
 
         unsafe { virtx_future_free(future) };
+    }
+
+    /// What a binding's `wake` blocks on until its own thread runs it, as koffi's waits for
+    /// Node's event loop: entered once called, and returning once opened.
+    #[derive(Default)]
+    struct Gate {
+        entered: std::sync::atomic::AtomicBool,
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn waker(gate: &Arc<Gate>) -> VirtxWaker {
+            unsafe extern "C" fn wake(data: *mut std::ffi::c_void) {
+                let gate = unsafe { &*data.cast::<Gate>() };
+                gate.entered
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let open = gate.open.lock().unwrap();
+                let _ = gate
+                    .opened
+                    .wait_timeout_while(open, Duration::from_secs(120), |open| !*open);
+            }
+            unsafe extern "C" fn release(data: *mut std::ffi::c_void) {
+                drop(unsafe { Arc::from_raw(data.cast::<Gate>()) });
+            }
+            VirtxWaker {
+                data: Arc::into_raw(Arc::clone(gate)).cast_mut().cast(),
+                wake,
+                release: Some(release),
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// Opens its gate when dropped, so a test that fails while a wake blocks on the gate ends at
+    /// its own assertion.
+    struct OpenedWhenDropped(Arc<Gate>);
+
+    impl Drop for OpenedWhenDropped {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// Until `done`, which a thread other than the test's makes so.
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_wake_that_blocks_holds_up_no_other_request() {
+        // One thread to run every request: a wake that blocked it would hold up the rest.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let tasks = Mutex::new(JoinSet::new());
+        let (first, answer_first) = pending(&runtime, &tasks);
+        let (second, answer_second) = pending(&runtime, &tasks);
+        let gate = Arc::new(Gate::default());
+        let _opened = OpenedWhenDropped(Arc::clone(&gate));
+        let counts = Arc::default();
+
+        let mut out = empty();
+        let status = unsafe { virtx_future_poll(first, Gate::waker(&gate), &mut out) };
+        assert_eq!(status, VIRTX_PENDING);
+        assert_eq!(poll(second, &counts), (VIRTX_PENDING, None));
+        answer_first.send(1).unwrap();
+        until("the first's wake is never called", || {
+            gate.entered.load(std::sync::atomic::Ordering::SeqCst)
+        });
+
+        answer_second.send(2).unwrap();
+        let mut answered = None;
+        until(
+            "the second never answers while the first's wake blocks",
+            || {
+                let (status, value) = poll(second, &counts);
+                answered = value;
+                status != VIRTX_PENDING
+            },
+        );
+        assert_eq!(answered, Some(Value::from(2)));
+
+        gate.open();
+        unsafe { virtx_future_free(first) };
+        unsafe { virtx_future_free(second) };
+    }
+
+    #[test]
+    fn a_wait_is_woken_while_a_wake_waits_for_the_waiting_thread() {
+        let runtime = Runtime::new().unwrap();
+        let tasks = Mutex::new(JoinSet::new());
+        let (other, answer_other) = pending(&runtime, &tasks);
+        let (waited, answer_waited) = pending(&runtime, &tasks);
+        // `other`'s wake waits for this thread, as koffi's waits for Node's event loop while it
+        // is in `virtx_future_wait`; opened later, it lets a test that fails end.
+        let gate = Arc::new(Gate::default());
+        let mut out = empty();
+        let status = unsafe { virtx_future_poll(other, Gate::waker(&gate), &mut out) };
+        assert_eq!(status, VIRTX_PENDING);
+        answer_other.send(1).unwrap();
+        until("the other's wake is never called", || {
+            gate.entered.load(std::sync::atomic::Ordering::SeqCst)
+        });
+
+        let (returned, has_returned) = std::sync::mpsc::channel::<()>();
+        let opener = thread::spawn({
+            let gate = Arc::clone(&gate);
+            move || {
+                thread::sleep(Duration::from_millis(100));
+                answer_waited.send(2).unwrap();
+                let _ = has_returned.recv_timeout(Duration::from_secs(5));
+                gate.open();
+            }
+        });
+        let started = std::time::Instant::now();
+        let status = unsafe { virtx_future_wait(waited, &mut out) };
+        let waited_for = started.elapsed();
+        let _ = returned.send(());
+        assert_eq!(
+            (status, unsafe { taken(out) }),
+            (VIRTX_OK, Some(Value::from(2)))
+        );
+        assert!(
+            waited_for < Duration::from_secs(5),
+            "woken only once the other's wake returned, after {waited_for:?}"
+        );
+
+        opener.join().unwrap();
+        unsafe { virtx_future_free(other) };
+        unsafe { virtx_future_free(waited) };
+    }
+
+    /// A wake that blocks until its binding's thread runs it, as koffi's waits for Node's event
+    /// loop, holds up no other future's wake.
+    #[test]
+    fn a_wake_that_blocks_holds_up_no_other_wake() {
+        let runtime = Runtime::new().unwrap();
+        let tasks = Mutex::new(JoinSet::new());
+        let (blocked, answer_blocked) = pending(&runtime, &tasks);
+        let (other, answer_other) = pending(&runtime, &tasks);
+        let gate = Arc::new(Gate::default());
+        let _opened = OpenedWhenDropped(Arc::clone(&gate));
+        let mut out = empty();
+        let status = unsafe { virtx_future_poll(blocked, Gate::waker(&gate), &mut out) };
+        assert_eq!(status, VIRTX_PENDING);
+        answer_blocked.send(1).unwrap();
+        until("the blocked future's wake is never called", || {
+            gate.entered.load(std::sync::atomic::Ordering::SeqCst)
+        });
+
+        let counts: Arc<Counts> = Default::default();
+        assert_eq!(poll(other, &counts).0, VIRTX_PENDING);
+        answer_other.send(2).unwrap();
+        // Woken while the first wake still blocks.
+        counts.await_counts((1, 1));
+        gate.open();
+        unsafe { virtx_future_free(blocked) };
+        unsafe { virtx_future_free(other) };
     }
 
     #[test]
@@ -297,6 +469,33 @@ mod tests {
         assert_eq!(counts.get(), (0, 1));
     }
 
+    /// A wake whose runtime has shut down, its pool taking no more tasks, is made where it is.
+    #[test]
+    fn a_wake_after_its_runtime_shut_down_is_woken_where_it_is() {
+        let runtime = Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let counts: Arc<Counts> = Default::default();
+        let _entered = handle.enter();
+        Waker::new(waker(&counts)).wake();
+        assert_eq!(counts.get(), (1, 1));
+    }
+
+    /// A future answered on a thread of no runtime, as a client's close is, is woken there.
+    #[test]
+    fn a_future_answered_outside_a_runtime_is_woken() {
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let future = done_by(move || {
+            let _ = gone.recv();
+        });
+        let counts: Arc<Counts> = Default::default();
+        assert_eq!(poll(future, &counts).0, VIRTX_PENDING);
+        go.send(()).unwrap();
+        counts.await_counts((1, 1));
+        assert_eq!(poll(future, &counts).0, VIRTX_OK);
+        unsafe { virtx_future_free(future) };
+    }
+
     #[test]
     fn a_future_cancelled_with_its_client_answers_with_an_error() {
         let runtime = Runtime::new().unwrap();
@@ -306,7 +505,7 @@ mod tests {
 
         assert_eq!(poll(future, &counts), (VIRTX_PENDING, None));
         runtime.block_on(tasks.lock().unwrap().shutdown());
-        assert_eq!(counts.get(), (1, 1));
+        counts.await_counts((1, 1));
         assert_eq!(poll(future, &counts).0, VIRTX_ERROR);
 
         unsafe { virtx_future_free(future) };

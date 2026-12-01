@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: selloriwoo <39435633+selloriwoo@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:21:10 +0900
+Subject: wsi-x11-sw-present-id: vkWaitForPresentKHR returns for an image the X11 software path sent
+
+## Why virtx needs it
+
+`/alib`'s venus presents to X11 by the software path, which sends an image with PutImage requests: virtx's display has no DRI3, and venus takes that path anyway where the host's driver exports no dma_buf, as on Windows.
+That path never signals present IDs, so a program that waits for its presents -- DXVK presenting with FIFO, Unity's Vulkan renderer -- stops after its first frame.
+
+## What it changes
+
+x11_present_to_x11_sw() sends the image with PutImage requests and gets
+no Present event back for it, so nothing raises chain->present_id for
+that image: only x11_present_complete() does, on the DRI3 path.
+vkWaitForPresentKHR then waits until its timeout, which applications
+commonly pass as UINT64_MAX.
+
+The software path is taken when the X server has no DRI3, and so no
+MIT-SHM is used either, as with Xvfb or the X server in a VM, or when
+MESA_VK_WSI_DEBUG=sw forces it. A driver that advertises
+VK_KHR_present_wait whatever the surface, such as venus, then stalls
+every application that waits for presents.
+
+Signal the image's present ID once the X server has answered the
+geometry request sent after the PutImage requests. The X server handles
+a client's requests in order, so it has processed the image by then,
+which is the latest point this path can observe.
+
+## When it can go
+
+When Mesa signals present IDs on the software path itself.
+---
+ src/vulkan/wsi/wsi_common_x11.c | 34 ++++++++++++++++++++++++---------
+ 1 file changed, 25 insertions(+), 9 deletions(-)
+
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index bb03c04..0e53d9d 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1401,6 +1401,21 @@ static void x11_present_update_refresh_cycle_estimate(struct x11_swapchain *swap
+    entry->ust = ust;
+ }
+ 
++/* Let vkWaitForPresentKHR return for every present up to present_id. */
++static void
++x11_signal_present_id(struct x11_swapchain *swapchain, uint64_t present_id)
++{
++   if (!present_id)
++      return;
++
++   mtx_lock(&swapchain->present_progress_mutex);
++   if (present_id > swapchain->present_id) {
++      swapchain->present_id = present_id;
++      u_cnd_monotonic_broadcast(&swapchain->present_progress_cond);
++   }
++   mtx_unlock(&swapchain->present_progress_mutex);
++}
++
+ static void x11_present_complete(struct x11_swapchain *swapchain,
+                                  struct x11_image *image, uint32_t index,
+                                  uint64_t msc, uint64_t ust, bool flip)
+@@ -1417,15 +1432,8 @@ static void x11_present_complete(struct x11_swapchain *swapchain,
+    if (timing_serial)
+       wsi_swapchain_present_timing_notify_completion(&swapchain->base, timing_serial, ust * 1000, &image->base);
+ 
+-   uint64_t signal_present_id = image->pending_completions[index].signal_present_id;
+-   if (signal_present_id) {
+-      mtx_lock(&swapchain->present_progress_mutex);
+-      if (signal_present_id > swapchain->present_id) {
+-         swapchain->present_id = signal_present_id;
+-         u_cnd_monotonic_broadcast(&swapchain->present_progress_cond);
+-      }
+-      mtx_unlock(&swapchain->present_progress_mutex);
+-   }
++   x11_signal_present_id(swapchain,
++                         image->pending_completions[index].signal_present_id);
+ 
+    image->present_queued_count--;
+    if (image->present_queued_count) {
+@@ -1930,6 +1938,14 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
+    free(err);
+    free(geom);
+ 
++   /* No Present event completes an image sent this way, so nothing else
++    * signals its present ID, and vkWaitForPresentKHR would wait forever.
++    * The X server answers the geometry request only after the PutImage
++    * requests sent before it, so the image is as presented as this path
++    * can tell.
++    */
++   x11_signal_present_id(chain, image->present_id);
++
+    wsi_queue_push(&chain->acquire_queue, image_index);
+    return result;
+ }

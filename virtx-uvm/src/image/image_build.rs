@@ -263,26 +263,69 @@ fn written(store: &Store, disk: &Path) -> Result<Option<Digest>> {
 
 /// The upper disk a layer's machine writes to, in a directory of the temp directory's that
 /// goes with it.
-struct Scratch(PathBuf);
+/// A build step's upper disk, in a directory of the temp directory that is this process's and
+/// this step's, removed as the step ends. Its `lock`, held for as long as the step runs, says
+/// whether the process that made it is gone: [`sweep`](Scratch::sweep) removes those a crash
+/// left, which hold a whole layer's disk each.
+struct Scratch(PathBuf, Option<File>);
+
+/// Where in the temp directory a build step's scratch is.
+const SCRATCH: &str = "virtx-uvm-layer-";
+
+/// How old a scratch with no `lock` -- one made before scratches had one -- is before it is
+/// taken as left.
+const SCRATCH_GRACE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 impl Scratch {
     fn new() -> Result<Scratch> {
         static LAYERS: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "virtx-uvm-layer-{}-{}",
+        let temp = std::env::temp_dir();
+        Scratch::sweep(&temp);
+        let dir = temp.join(format!(
+            "{SCRATCH}{}-{}",
             std::process::id(),
             LAYERS.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&dir).map_err(|e| Error::Io {
+        let made = |e| Error::Io {
             context: format!("making {}", dir.display()),
             source: e,
-        })?;
-        Ok(Scratch(dir))
+        };
+        fs::create_dir_all(&dir).map_err(made)?;
+        let lock = File::create(dir.join("lock"))
+            .and_then(|file| file.lock().map(|()| file))
+            .map_err(made)?;
+        Ok(Scratch(dir, Some(lock)))
+    }
+
+    /// Each scratch in `temp` whose process is gone removed: its `lock` free, or, with none,
+    /// [`SCRATCH_GRACE`] old.
+    fn sweep(temp: &Path) {
+        let Ok(entries) = fs::read_dir(temp) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with(SCRATCH) {
+                continue;
+            }
+            let dir = entry.path();
+            let left = match File::open(dir.join("lock")) {
+                Ok(lock) => lock.try_lock().is_ok(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::metadata(&dir)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= SCRATCH_GRACE)),
+                Err(_) => false,
+            };
+            if left {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        // Let go of first: Windows removes no file still open.
+        drop(self.1.take());
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -290,6 +333,27 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A build step's scratch a crashed process left -- its lock free -- is swept, and one whose
+    /// step still runs is not.
+    #[test]
+    fn a_scratch_whose_process_is_gone_is_swept_and_one_in_use_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join(format!("{SCRATCH}1-0"));
+        fs::create_dir_all(&left).unwrap();
+        File::create(left.join("lock")).unwrap();
+        let running = temp.path().join(format!("{SCRATCH}2-0"));
+        fs::create_dir_all(&running).unwrap();
+        let held = File::create(running.join("lock")).unwrap();
+        held.lock().unwrap();
+        let other = temp.path().join("someone-else");
+        fs::create_dir_all(&other).unwrap();
+
+        Scratch::sweep(temp.path());
+        assert!(!left.exists());
+        assert!(running.exists());
+        assert!(other.exists());
+    }
 
     #[tokio::test]
     async fn a_workdir_is_under_the_one_before_and_an_env_set_again_takes_the_last_value() {

@@ -148,11 +148,9 @@ pub async fn bind(listen: std::net::SocketAddr) -> anyhow::Result<tokio::net::Tc
     Ok(listener)
 }
 
-/// `router` served on `listener` until this process is asked to stop, each request knowing the
-/// address it came from.
+/// `router` served on `listener` until this process is asked to stop.
 pub async fn run(listener: tokio::net::TcpListener, router: axum::Router) -> anyhow::Result<()> {
-    let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    axum::serve(listener, service)
+    axum::serve(listener, router)
         .with_graceful_shutdown(interrupted())
         .await?;
     Ok(())
@@ -876,6 +874,25 @@ mod tests {
             .send("DELETE", "images/oci/v2/app/manifests/1", demo, "")
             .await;
         assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    /// A tag is refused its removal where the packages that may name it cannot be read.
+    #[tokio::test]
+    async fn a_tag_is_kept_while_a_package_cannot_be_read() {
+        let served = Served::spawn("unread-package").await;
+        let demo = Some("demo");
+        served.file_image("app:1").await;
+        let named = r#"{"sandbox": {"image": {"type": "tag", "tag": "app:1"}}}"#;
+        let (status, body) = served.send("PUT", "packages/app", demo, named).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let packages = served.project("demo").await.join("package");
+        std::fs::write(packages.join("broken.json"), "{").unwrap();
+
+        let (status, body) = served
+            .send("DELETE", "images/oci/v2/app/manifests/1", demo, "")
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("could not be read"), "{body}");
     }
 
     /// One a package's access let in reaches the sandbox they made with a token of the same

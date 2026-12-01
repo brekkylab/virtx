@@ -126,11 +126,14 @@ impl Home {
         let packages = PackageStore::new(root)?;
         let naming = packages.clone();
         registry.keeping(Arc::new(move |tag| {
-            let named = naming.steady().naming_tag(tag);
-            named
-                .ok()
-                .flatten()
-                .map(|name| format!("package {name} names it"))
+            match naming.steady().naming_tag(tag) {
+                Ok(named) => named.map(|name| format!("package {name} names it")),
+                // Unread, a package may name it.
+                Err(e) => {
+                    eprintln!("reading the packages naming {tag}: {e:#}");
+                    Some("the packages that may name it could not be read".to_owned())
+                }
+            }
         }));
         let vm: Vec<OsString> = vec![
             std::env::current_exe()?.into(),

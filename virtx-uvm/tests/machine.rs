@@ -14,6 +14,7 @@ use std::{
     process::ExitCode,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::{Arc, Mutex},
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -1565,19 +1566,18 @@ async fn a_sandbox_closed_while_it_syncs_hears_its_guest_sync(home: Home) {
     let dirty = "echo 90 > /proc/sys/vm/dirty_ratio \
         && echo 80 > /proc/sys/vm/dirty_background_ratio \
         && echo 360000 > /proc/sys/vm/dirty_expire_centisecs \
-        && dd if=/dev/urandom of=/root/dirty bs=1M count=512 2>/dev/null";
+        && dd if=/dev/urandom of=/root/dirty bs=1M count=128 2>/dev/null";
     let (lines, code) = run(&sandbox, &["sh", "-c", dirty], None).await.unwrap();
     assert_eq!(code, 0, "{lines:?}");
-    let syncing = {
-        let sandbox = Arc::clone(&sandbox);
-        tokio::spawn(async move {
-            let began = Instant::now();
-            (sandbox.sync().await, began.elapsed())
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    close(Arc::clone(&sandbox)).await;
-    let (synced, took) = syncing.await.unwrap();
+    let began = Instant::now();
+    // Unconstrained, its first poll is not cut short by the task's budget: it takes the
+    // sandbox's turn, asks the guest to sync and waits for the answer.
+    let mut syncing = std::pin::pin!(tokio::task::unconstrained(sandbox.sync()));
+    let polled = std::future::poll_fn(|cx| Poll::Ready(syncing.as_mut().poll(cx))).await;
+    assert!(polled.is_pending(), "{polled:?}");
+    // Closed as the guest writes what was left dirty.
+    let (synced, ()) = tokio::join!(syncing, close(Arc::clone(&sandbox)));
+    let took = began.elapsed();
     assert!(matches!(synced, Ok(true)), "{synced:?} after {took:?}");
 }
 

@@ -12,6 +12,7 @@ mod files;
 mod fstree;
 mod image;
 mod machine;
+pub mod outward;
 pub mod ports;
 mod project;
 mod sandbox;

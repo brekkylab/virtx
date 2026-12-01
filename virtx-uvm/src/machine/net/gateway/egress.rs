@@ -9,13 +9,18 @@
 //! Its client's ports, at the gateway's address, it reaches with or without a network, through
 //! the sandbox's relay: a connection there opens with the relay's greeting.
 //!
+//! Each flow to the internet is also put to the embedder's [`Outward`], where it set one, with
+//! what the server gave this machine: one it refuses goes nowhere.
+//!
 //! What goes nowhere: a SYN is reset, as a port nothing listens on is, and a datagram is
 //! dropped.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use super::{LAN, resolver};
 use crate::machine::ClientRelay;
+use crate::outward::{Flow, Outward, Protocol};
 
 /// The DNS port, the one the nameserver answers on.
 const DNS_PORT: u16 = 53;
@@ -27,6 +32,9 @@ pub(super) struct Egress {
     pub(super) resolver: Option<SocketAddr>,
     /// Where a connection to one of its client's ports goes.
     pub(super) client: Option<ClientRelay>,
+    /// The embedder's say on each flow to the internet, and what it was given for this
+    /// machine.
+    pub(super) outward: Option<(Arc<dyn Outward>, serde_json::Value)>,
 }
 
 /// Where a guest's TCP connection goes on this host, and what is sent there first.
@@ -48,7 +56,18 @@ impl Egress {
             enabled,
             resolver: resolver.map(|ip| SocketAddr::new(ip.into(), DNS_PORT)),
             client,
+            outward: None,
         }
+    }
+
+    /// Each flow to the internet put to `outward` too, with `given`.
+    pub(super) fn with_outward(
+        mut self,
+        outward: Arc<dyn Outward>,
+        given: serde_json::Value,
+    ) -> Egress {
+        self.outward = Some((outward, given));
+        self
     }
 
     /// Where a TCP connection the guest opened to `to` goes on this host, or `None` for
@@ -62,21 +81,26 @@ impl Egress {
                 greeting: relay.greeting(to.port()),
             });
         }
-        self.route(to).map(|at| Route {
+        self.route(to, Protocol::Tcp).map(|at| Route {
             at,
             greeting: Vec::new(),
         })
     }
 
-    /// Where a flow the guest sent to `to` goes on this host, or `None` for nowhere.
-    pub(super) fn route(&self, to: SocketAddr) -> Option<SocketAddr> {
+    /// Where a flow the guest sent to `to` over `protocol` goes on this host, or `None` for
+    /// nowhere.
+    pub(super) fn route(&self, to: SocketAddr, protocol: Protocol) -> Option<SocketAddr> {
         if !self.enabled {
             return None;
         }
         if to.ip() == LAN.nameserver || to.ip() == LAN.nameserver_v6 {
             return self.resolver.filter(|_| to.port() == DNS_PORT);
         }
-        routed(to.ip()).then_some(to)
+        let outward = || {
+            (self.outward.as_ref())
+                .is_none_or(|(outward, given)| outward.outward(given, &Flow::new(to, protocol)))
+        };
+        (routed(to.ip()) && outward()).then_some(to)
     }
 }
 
@@ -134,6 +158,13 @@ mod tests {
 
     use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
+    impl Egress {
+        /// Where a TCP connection to `to` goes, as [`route`](Egress::route) says.
+        fn tcp(&self, to: SocketAddr) -> Option<SocketAddr> {
+            self.route(to, Protocol::Tcp)
+        }
+    }
+
     const PUBLIC: SocketAddr =
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(93, 184, 215, 14), 443));
     const PUBLIC_V6: SocketAddr = SocketAddr::V6(SocketAddrV6::new(
@@ -148,6 +179,7 @@ mod tests {
             enabled: true,
             resolver: Some(SocketAddr::new(Ipv4Addr::new(192, 168, 1, 1).into(), 53)),
             client: None,
+            outward: None,
         }
     }
 
@@ -164,7 +196,7 @@ mod tests {
     #[test]
     fn a_network_reaches_what_the_internet_routes() {
         for to in [PUBLIC, PUBLIC_V6] {
-            assert_eq!(on().route(to), Some(to));
+            assert_eq!(on().tcp(to), Some(to));
         }
     }
 
@@ -192,7 +224,7 @@ mod tests {
         ]
         .map(IpAddr::from);
         for ip in v4.into_iter().chain(v6) {
-            assert_eq!(on().route(SocketAddr::new(ip, 80)), None, "{ip}");
+            assert_eq!(on().tcp(SocketAddr::new(ip, 80)), None, "{ip}");
         }
     }
 
@@ -207,9 +239,9 @@ mod tests {
         };
         for ip in [IpAddr::from(LAN.nameserver), LAN.nameserver_v6.into()] {
             let dns = SocketAddr::new(ip, 53);
-            assert_eq!(egress.route(dns), egress.resolver, "{ip}");
-            assert_eq!(egress.route(SocketAddr::new(ip, 80)), None, "{ip}");
-            assert_eq!(unnamed.route(dns), None, "{ip}");
+            assert_eq!(egress.tcp(dns), egress.resolver, "{ip}");
+            assert_eq!(egress.tcp(SocketAddr::new(ip, 80)), None, "{ip}");
+            assert_eq!(unnamed.tcp(dns), None, "{ip}");
         }
     }
 
@@ -225,7 +257,7 @@ mod tests {
             PUBLIC_V6,
             SocketAddr::new(LAN.nameserver.into(), 53),
         ] {
-            assert_eq!(off.route(to), None, "{to}");
+            assert_eq!(off.tcp(to), None, "{to}");
         }
     }
 
@@ -252,7 +284,7 @@ mod tests {
                 None
             );
             // Not a UDP flow's.
-            assert_eq!(egress.route(port), None);
+            assert_eq!(egress.tcp(port), None);
         }
         assert_eq!(on().connect(port), None);
         assert_eq!(
@@ -280,5 +312,60 @@ mod tests {
         ] {
             assert_eq!(routed(ip.parse().unwrap()), is, "{ip}");
         }
+    }
+
+    /// What an embedder's `Outward` was asked: what it was given, and of which flow.
+    struct Asked(std::sync::Mutex<Vec<(serde_json::Value, Flow)>>);
+
+    impl Outward for Asked {
+        fn outward(&self, given: &serde_json::Value, flow: &Flow) -> bool {
+            self.0.lock().unwrap().push((given.clone(), *flow));
+            flow.to.port() != 25
+        }
+    }
+
+    /// With a network, the embedder says whether each flow to the internet goes, with what it
+    /// was given; the nameserver's DNS and what the internet does not route are not put to it,
+    /// nor anything without a network.
+    #[test]
+    fn the_embedder_decides_each_flow_to_the_internet_and_nothing_else() {
+        let asked = Arc::new(Asked(std::sync::Mutex::new(Vec::new())));
+        let given = serde_json::json!({ "sandbox": "a" });
+        let egress = on().with_outward(asked.clone(), given.clone());
+        let smtp = SocketAddr::new(Ipv4Addr::new(142, 250, 0, 26).into(), 25);
+        assert_eq!(egress.tcp(PUBLIC), Some(PUBLIC));
+        assert_eq!(egress.tcp(smtp), None);
+        assert!(
+            egress
+                .tcp(SocketAddr::new(LAN.nameserver.into(), 53))
+                .is_some()
+        );
+        assert_eq!(
+            egress.tcp(SocketAddr::new(Ipv4Addr::new(10, 0, 0, 1).into(), 80)),
+            None
+        );
+        assert_eq!(
+            egress.tcp(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8080)),
+            None
+        );
+        assert_eq!(
+            *asked.0.lock().unwrap(),
+            [
+                (given.clone(), Flow::new(PUBLIC, Protocol::Tcp)),
+                (given.clone(), Flow::new(smtp, Protocol::Tcp)),
+            ]
+        );
+
+        let off = Egress {
+            enabled: false,
+            ..on()
+        }
+        .with_outward(asked.clone(), given);
+        assert_eq!(off.tcp(PUBLIC), None);
+        assert_eq!(
+            asked.0.lock().unwrap().len(),
+            2,
+            "not asked without a network"
+        );
     }
 }

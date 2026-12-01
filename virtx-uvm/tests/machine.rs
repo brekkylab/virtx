@@ -1216,23 +1216,70 @@ async fn a_command_reading_a_file_past_its_memory_again_and_again_is_not_killed(
 async fn a_machine_s_process_leads_a_process_group_of_its_own(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     assert_eq!(run(&sandbox, &["true"], None).await.unwrap().1, 0);
+    let machines = machines();
+    assert_eq!(machines.len(), 1, "{machines:?}");
+    let (pid, group) = &machines[0];
+    assert_eq!(group, pid);
+    close(sandbox).await;
+}
+
+/// Each machine this process started: its pid and its process group.
+#[cfg(unix)]
+fn machines() -> Vec<(String, String)> {
     let ps = std::process::Command::new("ps")
         .args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,args="])
         .output()
         .unwrap();
     let ps = String::from_utf8(ps.stdout).unwrap();
     let ours = std::process::id().to_string();
-    // Each machine this process started: its pid and its process group.
-    let machines: Vec<_> = ps
-        .lines()
+    ps.lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>())
         .filter(|fields| fields.get(1) == Some(&ours.as_str()) && fields.get(4) == Some(&MACHINE))
         .map(|fields| (fields[0].to_owned(), fields[2].to_owned()))
-        .collect();
-    assert_eq!(machines.len(), 1, "{ps}");
-    let (pid, group) = &machines[0];
-    assert_eq!(group, pid);
+        .collect()
+}
+
+/// A machine's process holds a descriptor for none of a volume's files its guest is done
+/// with: not one for each file the guest has made or listed, of which a package manager makes
+/// tens of thousands, and not one for an entry of a listing the guest was never sent.
+#[cfg(unix)]
+async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = SandboxCreateArgs {
+        volumes: vec![SandboxVolume {
+            volume: "data".to_owned(),
+            path: "/data".to_owned(),
+            readonly: false,
+        }],
+        ..small()
+    };
+    let sandbox = home.sandbox(&args, None).await;
+    let machines = machines();
+    assert_eq!(machines.len(), 1, "{machines:?}");
+    let pid = &machines[0].0;
+    // What the process holds open: on Linux its descriptors, and on macOS what `lsof` lists.
+    let open = || match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(fds) => fds.count(),
+        Err(_) => {
+            let lsof = std::process::Command::new("lsof")
+                .args(["-n", "-P", "-p", pid])
+                .output()
+                .unwrap();
+            String::from_utf8(lsof.stdout).unwrap().lines().count()
+        }
+    };
+    let before = open();
+    // `find` stats each entry as it reads the directory, so the kernel asks for each part of
+    // the listing with the entries' attributes.
+    let many = "mkdir /data/many && cd /data/many && seq 20000 | xargs touch \
+        && for i in 1 2 3; do find /data/many -type f > /dev/null; done";
+    assert_eq!(run(&sandbox, &["sh", "-c", many], None).await.unwrap().1, 0);
+    let after = open();
     close(sandbox).await;
+    assert!(
+        after < before + 1000,
+        "{before} open before 20000 files were made and listed, {after} after"
+    );
 }
 
 /// A machine's process holds what it was handed and none of its starter's other descriptors:
@@ -3425,7 +3472,8 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     alone.extend(tests![
         a_machine_s_process_leads_a_process_group_of_its_own,
-        a_machine_s_process_holds_none_of_its_starter_s_descriptors
+        a_machine_s_process_holds_none_of_its_starter_s_descriptors,
+        a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with
     ]);
     if gpu {
         alone.extend(tests![

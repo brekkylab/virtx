@@ -85,6 +85,11 @@ pub(super) fn shape(
     machine.rootfs.hash(&mut hash);
     // The agent's, which every command inherits: an image's own though another has its layers.
     env.hash(&mut hash);
+    // Whether its disk offers the guest a write cache, which the guest negotiated before the
+    // snapshot (`Disks::flushed`).
+    crate::disks::disks()
+        .flushed(&machine.upper)
+        .hash(&mut hash);
     fs::metadata(&machine.upper).ok()?.len().hash(&mut hash);
     fs::create_dir_all(&dir).ok()?;
     Some(dir.join(format!("{:016x}", hash.finish())))

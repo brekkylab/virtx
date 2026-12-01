@@ -404,4 +404,55 @@ rABUOPQZw+SIzclThn/7Vcn7i0rAcmmlVj8sdMeJsFeMZ3CehtnTDGVK
         assert!(elsewhere.accept().is_err(), "the redirect was followed");
         task.abort();
     }
+
+    /// A token the provider signed for the client is refused all the same if its `iss` or `aud`
+    /// is not a string, or its header's `crit` names a claim.
+    #[tokio::test]
+    async fn a_token_whose_iss_or_aud_is_no_string_or_whose_crit_names_a_claim_is_refused() {
+        let keys = json!({"keys": [{
+            "kty": "EC", "crv": "P-256", "kid": "k1", "alg": "ES256", "use": "sig", "x": X, "y": Y,
+        }]});
+        let served = axum::Router::new().route(
+            "/keys",
+            axum::routing::get(move || async move { keys.to_string() }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/keys", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, served).await });
+
+        let issuer = "https://gateway.example";
+        let oidc = Oidc::new(Config {
+            issuer: issuer.into(),
+            client_id: "node".into(),
+            username_claim: "sub".into(),
+            jwks_uri: Some(url),
+        });
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let key = EncodingKey::from_ec_pem(KEY.as_bytes()).unwrap();
+        let signed = |iss: Value, aud: Value, crit: Option<&str>| {
+            let mut header = Header::new(Algorithm::ES256);
+            header.kid = Some("k1".into());
+            header.crit = crit.map(|claim| vec![claim.to_owned()]);
+            let claims =
+                json!({"iss": iss, "aud": aud, "exp": now.as_secs() + 600, "sub": "agent"});
+            jsonwebtoken::encode(&header, &claims, &key).unwrap()
+        };
+
+        assert!(
+            oidc.principal(&signed(issuer.into(), "node".into(), None))
+                .await
+                .is_some()
+        );
+        for token in [
+            signed(issuer.into(), 1234.into(), None),
+            signed(issuer.into(), json!(["another", 5]), None),
+            signed(1234.into(), "node".into(), None),
+            signed(issuer.into(), "node".into(), Some("exp")),
+        ] {
+            assert!(oidc.principal(&token).await.is_none(), "{token}");
+        }
+        task.abort();
+    }
 }

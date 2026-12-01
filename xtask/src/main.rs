@@ -1609,7 +1609,7 @@ impl FixtureProvider {
         let shared = jsonwebtoken::encode(
             &shared,
             &self.claims("alice", DAY),
-            &EncodingKey::from_secret(b"fixture"),
+            &EncodingKey::from_secret(b"fixture")?,
         )?;
         Ok(serde_json::json!({
             "expired": self.token("alice", -DAY)?,

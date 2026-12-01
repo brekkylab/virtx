@@ -789,7 +789,8 @@ int virtx_future_poll(struct VirtxFuture *future, struct VirtxWaker waker, struc
 //
 // # Safety
 //
-// As `virtx_future_poll`. Not called from a `wake`, which would block the runtime it runs on.
+// As `virtx_future_poll`. Not called from a `wake`, which would park the blocking-pool thread
+// that wake runs on until the wait is answered.
 int virtx_future_wait(struct VirtxFuture *future, struct VirtxBytes *out);
 
 // Free `future`, cancelling it if it has not answered, and release its waker without waking
@@ -818,8 +819,8 @@ int virtx_stream_poll_next(struct VirtxStream *stream,
 //
 // # Safety
 //
-// As `virtx_stream_poll_next`. Not called from a `wake`, which would block the runtime it
-// runs on.
+// As `virtx_stream_poll_next`. Not called from a `wake`, which would park the blocking-pool
+// thread that wake runs on until the wait is answered.
 int virtx_stream_wait_next(struct VirtxStream *stream, struct VirtxBytes *out);
 
 // Free `stream`, cancelling it if it has not ended, and release its waker without waking it.

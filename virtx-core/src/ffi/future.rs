@@ -199,8 +199,8 @@ unsafe fn poll_with(future: *mut VirtxFuture, waker: Waker, out: *mut VirtxBytes
 ///
 /// # Safety
 ///
-/// As `virtx_future_poll`. Not called from a `wake`, which would park the library's waking thread
-/// and every wake behind it.
+/// As `virtx_future_poll`. Not called from a `wake`, which would park the blocking-pool thread
+/// that wake runs on until the wait is answered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_future_wait(
     future: *mut VirtxFuture,
@@ -416,8 +416,8 @@ mod tests {
         unsafe { virtx_future_free(waited) };
     }
 
-    /// A process forked off once this one has woken a waker -- its waking thread started, which
-    /// the child has not -- is woken all the same.
+    /// A process forked off once this one has woken a waker is woken all the same, on a runtime
+    /// of its own.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_process_forked_off_after_a_wake_is_woken() {
@@ -456,6 +456,33 @@ mod tests {
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "the forked child's waker was not woken: status {status}"
         );
+    }
+
+    /// A wake that blocks until its binding's thread runs it, as koffi's waits for Node's event
+    /// loop, holds up no other future's wake.
+    #[test]
+    fn a_wake_that_blocks_holds_up_no_other_wake() {
+        let runtime = Runtime::new().unwrap();
+        let tasks = Mutex::new(JoinSet::new());
+        let (blocked, answer_blocked) = pending(&runtime, &tasks);
+        let (other, answer_other) = pending(&runtime, &tasks);
+        let gate = Arc::new(Gate::default());
+        let mut out = empty();
+        let status = unsafe { virtx_future_poll(blocked, Gate::waker(&gate), &mut out) };
+        assert_eq!(status, VIRTX_PENDING);
+        answer_blocked.send(1).unwrap();
+        until("the blocked future's wake is never called", || {
+            gate.entered.load(std::sync::atomic::Ordering::SeqCst)
+        });
+
+        let counts: Arc<Counts> = Default::default();
+        assert_eq!(poll(other, &counts).0, VIRTX_PENDING);
+        answer_other.send(2).unwrap();
+        // Woken while the first wake still blocks; opened after, so a failing run ends.
+        counts.await_counts((1, 1));
+        gate.open();
+        unsafe { virtx_future_free(blocked) };
+        unsafe { virtx_future_free(other) };
     }
 
     #[test]

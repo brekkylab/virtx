@@ -148,8 +148,8 @@ unsafe fn poll_next_with(stream: *mut VirtxStream, waker: Waker, out: *mut Virtx
 ///
 /// # Safety
 ///
-/// As `virtx_stream_poll_next`. Not called from a `wake`, which would park the library's waking
-/// thread and every wake behind it.
+/// As `virtx_stream_poll_next`. Not called from a `wake`, which would park the blocking-pool
+/// thread that wake runs on until the wait is answered.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_stream_wait_next(
     stream: *mut VirtxStream,

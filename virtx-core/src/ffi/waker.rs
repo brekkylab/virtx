@@ -2,7 +2,6 @@
 
 use std::{
     ffi::c_void,
-    sync::{Mutex, PoisonError, mpsc},
     thread::{self, Thread},
 };
 
@@ -34,48 +33,40 @@ impl Waker {
         Waker::C(waker)
     }
 
-    /// Wakes it, and then releases it, on the library's one waking thread: a binding's `wake`
-    /// may block until its own thread runs it (koffi waits for Node's event loop, ctypes for
-    /// Python's lock), which on a runtime's thread would hold up every request that thread
-    /// drives. Without that thread, where it is woken.
+    /// Wakes it, and then releases it, on a thread of the blocking pool of the runtime that
+    /// answered it: a binding's `wake` may block until its own thread runs it (koffi waits for
+    /// Node's event loop, ctypes for Python's lock), which on one of the runtime's workers would
+    /// hold up every request that worker drives. On the pool it holds that one thread, and no
+    /// other wake. Outside a runtime, where it is woken.
     pub(super) fn wake(self) {
         if let Waker::Parked(thread) = &self {
             // Where it is woken: an unpark never blocks, and the parked thread may be the one a
-            // wake on the waking thread waits for, as koffi's waits for Node's event loop.
+            // binding's wake waits for, as koffi's waits for Node's event loop.
             return thread.unpark();
         }
-        // The waking thread, by the process that started it: a process forked off has only the
-        // thread that forked, so it starts one of its own.
-        static WAKING: Mutex<Option<(u32, Option<mpsc::Sender<Waker>>)>> = Mutex::new(None);
-        let process = std::process::id();
-        let mut waking = WAKING.lock().unwrap_or_else(PoisonError::into_inner);
-        if waking
-            .as_ref()
-            .is_none_or(|(started_in, _)| *started_in != process)
-        {
-            let (sender, woken) = mpsc::channel::<Waker>();
-            let started = thread::Builder::new()
-                .name("virtx-wake".into())
-                .spawn(move || woken.into_iter().for_each(Waker::wake_here))
-                .ok()
-                .map(|_| sender);
-            // Not dropped: dropping the parent's sender signals a thread this process lacks.
-            std::mem::forget(waking.replace((process, started)));
-        }
-        let sent = match &*waking {
-            Some((_, Some(sender))) => sender.send(self),
-            _ => Err(mpsc::SendError(self)),
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return self.wake_here();
         };
-        drop(waking);
-        if let Err(mpsc::SendError(waker)) = sent {
-            waker.wake_here();
-        }
+        let woken = WokenWhenDropped(Some(self));
+        runtime.spawn_blocking(move || drop(woken));
     }
 
     fn wake_here(self) {
         match &self {
             Waker::C(waker) => unsafe { (waker.wake)(waker.data) },
             Waker::Parked(thread) => thread.unpark(),
+        }
+    }
+}
+
+/// A waker woken wherever it is dropped: on the blocking pool once it runs there, or, should the
+/// runtime shut down before it does, where its task is dropped -- so none is released unwoken.
+struct WokenWhenDropped(Option<Waker>);
+
+impl Drop for WokenWhenDropped {
+    fn drop(&mut self) {
+        if let Some(waker) = self.0.take() {
+            waker.wake_here();
         }
     }
 }
@@ -136,7 +127,7 @@ pub(super) mod testing {
             (self.wakes.load(SeqCst), self.releases.load(SeqCst))
         }
 
-        /// Until `wakes` reaches `n`, which the waking thread does.
+        /// Until `wakes` reaches `n`, which a blocking-pool thread does.
         pub fn await_wakes(&self, n: usize) {
             let deadline = Instant::now() + Duration::from_secs(5);
             while self.wakes.load(SeqCst) < n {
@@ -145,7 +136,7 @@ pub(super) mod testing {
             }
         }
 
-        /// Until the wakes and releases are `counts`, which the waking thread makes them.
+        /// Until the wakes and releases are `counts`, which a blocking-pool thread makes them.
         pub fn await_counts(&self, counts: (usize, usize)) {
             let deadline = Instant::now() + Duration::from_secs(5);
             while self.get() != counts {

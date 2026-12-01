@@ -83,6 +83,16 @@ impl Homes for ProjectStore {
 /// An issuer, and where its keys are where it is said.
 type IssuerKeys = (String, Option<String>);
 
+/// The most issuers [`Access`] keeps: a member names any they like.
+const ISSUERS_KEPT: usize = 1024;
+
+/// The issuers kept, each with when it was last asked for, counted in asks.
+#[derive(Default)]
+struct Issuers {
+    kept: HashMap<IssuerKeys, (Arc<Issuer>, u64)>,
+    asks: u64,
+}
+
 pub struct Access {
     /// The `Origin`s a browser may call from.
     origins: Vec<String>,
@@ -104,7 +114,7 @@ pub struct Access {
     public: Option<Arc<dyn PublicImages>>,
     /// The issuers packages' access names, by issuer and where its keys are, each made as a
     /// token is first checked against it.
-    issuers: Mutex<HashMap<IssuerKeys, Arc<Issuer>>>,
+    issuers: Mutex<Issuers>,
     /// Where those issuers are reached.
     issuers_reach: PublicAddresses,
 }
@@ -376,17 +386,29 @@ impl Access {
         subject_of(way, &issuer.claims(token, audience).await?)
     }
 
-    /// The issuer `issuer`, its keys at `jwks` where it says, made as it is first asked for.
+    /// The issuer `issuer`, its keys at `jwks` where it says, made as it is first asked for. The
+    /// one asked for longest ago makes room past [`ISSUERS_KEPT`], its keys fetched again as a
+    /// token next needs them.
     fn issuer(&self, issuer: &str, jwks: Option<&str>) -> Arc<Issuer> {
         let key = (issuer.to_owned(), jwks.map(str::to_owned));
         let mut issuers = self.issuers.lock().unwrap();
-        Arc::clone(issuers.entry(key).or_insert_with(|| {
-            Arc::new(Issuer::new(
-                issuer.to_owned(),
-                jwks.map(str::to_owned),
-                Some(self.issuers_reach.clone()),
-            ))
-        }))
+        issuers.asks += 1;
+        let asked = issuers.asks;
+        if !issuers.kept.contains_key(&key) && issuers.kept.len() >= ISSUERS_KEPT {
+            let oldest = (issuers.kept.iter())
+                .min_by_key(|(_, (_, asked))| *asked)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                issuers.kept.remove(&oldest);
+            }
+        }
+        let (kept, last) = issuers.kept.entry(key).or_insert_with(|| {
+            let reach = Some(self.issuers_reach.clone());
+            let made = Issuer::new(issuer.to_owned(), jwks.map(str::to_owned), reach);
+            (Arc::new(made), asked)
+        });
+        *last = asked;
+        Arc::clone(kept)
     }
 
     /// Who a request with `headers` is from: `403` from an `Origin` not let in, and `401` for a
@@ -569,6 +591,33 @@ mod tests {
             headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
         }
         headers
+    }
+
+    /// Past [`ISSUERS_KEPT`], the issuer asked for longest ago makes room, and one asked for
+    /// again since stays.
+    #[test]
+    fn the_issuers_kept_are_the_most_recently_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(dir.path());
+        let access = Access::new(
+            Vec::new(),
+            Arc::new(TokenIsUser(Default::default())),
+            Arc::new(TcpMembership::new(dir.path())),
+            store.clone(),
+            Arc::new(store),
+        );
+        let named = |n: usize| format!("https://{n}.example");
+        let first = access.issuer(&named(0), None);
+        let second = access.issuer(&named(1), None);
+        for n in 2..ISSUERS_KEPT {
+            access.issuer(&named(n), None);
+        }
+        assert!(Arc::ptr_eq(&first, &access.issuer(&named(0), None)));
+
+        access.issuer(&named(ISSUERS_KEPT), None);
+        assert_eq!(access.issuers.lock().unwrap().kept.len(), ISSUERS_KEPT);
+        assert!(Arc::ptr_eq(&first, &access.issuer(&named(0), None)));
+        assert!(!Arc::ptr_eq(&second, &access.issuer(&named(1), None)));
     }
 
     #[test]

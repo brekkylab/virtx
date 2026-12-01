@@ -436,7 +436,6 @@ impl Sandbox {
             )
         };
         let sandbox = Arc::new(tokio::task::spawn_blocking(built).await??);
-        // The backend holds its disk as its own, `made`, before the machine boots and takes it.
         if let Some(backend) = backend {
             let size = u64::from(args.disk_gib.unwrap_or(DEFAULT_DISK_GIB)) << 30;
             if let Err(e) = backend.made(Stored::Disk(&sandbox.id), size).await {

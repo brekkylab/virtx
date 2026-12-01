@@ -28,6 +28,16 @@ export class VirtxError extends Error {
    * it: that `409`, `ended`, alone has it.
    */
   written: number | null
+
+  /** Make the error `index.js` raises; every argument but `message` defaults as there. */
+  constructor(
+    message: string,
+    status?: number | null,
+    body?: string | null,
+    source?: 'server' | 'job' | 'transport' | 'client',
+    code?: string | null,
+    written?: number | null,
+  )
 }
 
 /** Open the library at `file` for this process's clients; another than the one open is refused. */
@@ -560,17 +570,11 @@ export class Client {
   static spawn(program?: string | null, args?: string[]): Client
   /**
    * Reach the server at `url`, its base `http` or `https` URL, sending `auth`, the credentials
-   * it wants, `project`, the project every request is in (the user's own without one),
-   * and `headers`, whatever else it asks of each request, with every request. `Authorization`
-   * is `auth`'s, and `virtx-project` names `project`, over one given as a header. Refused when a
-   * token would go in the clear: over `http` to any host but this machine.
+   * it wants, and `project`, the project every request is in (the user's own without one), with
+   * every request. Refused when a token would go in the clear: over `http` to any host but this
+   * machine.
    */
-  static connect(
-    url: string,
-    auth?: Auth | null,
-    project?: string | null,
-    headers?: Record<string, string>,
-  ): Client
+  static connect(url: string, auth?: Auth | null, project?: string | null): Client
   /**
    * Send `auth` with every request from now on, in place of what was given at `connect`: a new
    * token, when the server's are short-lived. A forwarder already open sends it with its next
@@ -579,16 +583,8 @@ export class Client {
    */
   setAuth(auth: Auth | null): void
   /**
-   * Send `headers` with every request from now on, in place of those given at `connect`. A
-   * forwarder already open sends them with its next connection. Over stdio, where none are
-   * sent, nothing changes. A header that cannot be sent throws, the headers unchanged.
-   */
-  setHeaders(headers: Record<string, string>): void
-  /**
-   * Name `project` in every request from now on, over either transport, in place of a
-   * `virtx-project` among the headers given. With null, that header names it where there is one,
-   * and otherwise none is named, for the user's own project. A name no header carries throws,
-   * the project unchanged.
+   * Name `project` in every request from now on, over either transport. With null, none is
+   * named, for the user's own project. A name no header carries throws, the project unchanged.
    */
   setProject(project: string | null): void
   /** Take over one hold of the `VirtxClient*` `raw`, made by the library this process opened. */
@@ -672,7 +668,7 @@ export class PortForwarder {
   readonly on: PortSide
   /** Its local end, as `host:port`: for a port in the sandbox the address it is reached at, for a port on local the target its connections are carried to. */
   readonly local: string
-  /** Why the last connection through the forwarder that failed did, its message naming the port, with the server's reason for closing it if it gave one; `null` while none has, and again once a later connection reaches the port. It is the last failure, not whether the port is reached now. Its `status` is the server's, where it refused the connection's WebSocket. A server on this machine reaches what it is itself, not through the forwarder, so for a port in the sandbox at its own address, and for a port on local over stdio, it has none. */
+  /** Why the last connection through the forwarder that failed did, its message naming the port, with the server's reason for closing it if it gave one; `null` while none has, and again once a later connection reaches the port. It is the last failure, not whether the port is reached now. Its `status` is the server's, where it refused the connection's WebSocket. A server on this machine reaches what it is itself, not through the forwarder, so for a port in the sandbox at its own address it has none. */
   readonly lastError: VirtxError | null
   /** Wait until it has ended, and answer what ended it: for a port on local, `404` once its sandbox is gone. A port in the sandbox is forwarded until it is closed. */
   waitClosed(): Promise<VirtxError>

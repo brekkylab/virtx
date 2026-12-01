@@ -121,8 +121,8 @@ that GPA. On an RTX 5090 every case passed:
 | `VK_EXT_external_memory_host`, imported host pointer | pass |
 | `VK_KHR_external_memory_win32`, exported section | pass |
 
-Two of those are worth keeping in mind. ReBAR memory — 32 GiB of host-visible
-`DEVICE_LOCAL` on this card — is coherent through EPT, so blob resources need
+Two of those are worth keeping in mind. ReBAR memory, host-visible
+`DEVICE_LOCAL`, is coherent through EPT, so blob resources need
 not be confined to system RAM. And an `OPAQUE_WIN32` export is a real section
 object that `MapViewOfFile` accepts, which macOS could not offer: the
 descriptor route stays open here, and `export_blob` need not stay
@@ -136,8 +136,8 @@ and virglrenderer never recorded the blob as mapped: the
 `virgl_renderer_resource_unmap` that followed answered `-EINVAL` for every blob,
 libkrun, which removes the hypervisor's alias first, was left believing the blob
 still mapped, and the `RESOURCE_UNREF` after it failed too, so the blob stayed
-until the VM ended. On virtx main, 20 runs of `vulkaninfo` left 40 blobs that
-way (80 guest errors), and 10 llama.cpp runs 462. The hook lends the `map_ptr`
+until the VM ended. On virtx main every run of `vulkaninfo` or llama.cpp left
+its blobs that way, each with two guest errors. The hook lends the `map_ptr`
 the blob was made with, so the map is recorded as any other, and
 `virgl_renderer_resource_unmap` forgets an `OPAQUE_HANDLE` map on Windows rather
 than `munmap` it: the mapping is the context's own, undone with the memory
@@ -159,9 +159,9 @@ host showed the one critical section held, by a thread running in
 context gives the render server the fence's seqno, and the retire callback
 takes what it is given back for a seqno, so a fence id, far ahead of any seqno,
 retired every fence pending on its timeline as soon as the first did. On virtx
-main without the fix, 10 llama.cpp runs failed every time, twice over:
-`SUBMIT_3D` was refused and the app lost its device, and from the fifth run on
-a new process could not load the model at all.
+main without the fix, every llama.cpp run failed, twice over: `SUBMIT_3D` was
+refused and the app lost its device, and after a few runs a new process could
+not load the model at all.
 
 So a timeline's fences and busy mask change under `timeline_mutex`, which
 `submit_fence` lets go of before asking vkr — vkr's queue thread takes it while
@@ -175,8 +175,7 @@ destroyed with Vulkan objects its guest never destroyed -- the process crashed, 
 without tearing down -- vkr destroys them only where `on_worker_thread` is set. It takes any
 other context to be in a render worker process of its own, which exits with the context and
 leaves the cleanup to the OS. Served in-process, that process is the VM's, which lives on: every
-such context left its device and its memory until the VM ended, some 17 MiB of dedicated GPU
-memory a device plus all the host-visible memory it had in use, and some 73 MiB a llama.cpp run.
+such context left its device and all the memory it had in use until the VM ended.
 Without a render server, `on_worker_thread` is set, as it is on a worker thread.
 
 **It does so on a thread of its own.** Destroying a vkr context waits for the GPU to finish

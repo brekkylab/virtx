@@ -1,12 +1,10 @@
 //! The files of a volume or a sandbox, which the protocol's Files has a server serve with WebDAV
-//! (RFC 4918) under `/volumes/{name}/files/` or `/sandboxes/{id}/files/`: what each request names,
-//! and what a `PROPFIND` reads into. The client's end is [`client`].
+//! (RFC 4918) under `/volumes/{name}/files/` or `/sandboxes/{id}/files/`: whose they are, and what
+//! each call on them names, and what a file or a directory there is, as the C ABI and the packages
+//! read and write them.
 //!
 //! A path is relative to the root, `/`-separated, as `dir/file.txt`; the empty path is the
 //! root. The server refuses one that leads outside.
-
-#[cfg(feature = "client")]
-pub(crate) mod client;
 
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +111,22 @@ pub struct DirEntry {
     pub name: String,
 
     pub metadata: Metadata,
+}
+
+#[cfg(feature = "client")]
+impl From<http_over_x::webdav::Meta> for Metadata {
+    fn from(meta: http_over_x::webdav::Meta) -> Self {
+        let since_epoch = |at: std::time::SystemTime| at.duration_since(std::time::UNIX_EPOCH);
+        Metadata {
+            is_dir: meta.is_dir,
+            size: meta.size,
+            modified: meta
+                .modified
+                .and_then(|at| since_epoch(at).ok())
+                .map(|d| d.as_secs()),
+            etag: meta.etag,
+        }
+    }
 }
 
 #[cfg(test)]

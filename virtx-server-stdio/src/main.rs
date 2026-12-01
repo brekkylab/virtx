@@ -397,7 +397,7 @@ mod tests {
             (status, String::from_utf8(body.to_vec()).unwrap())
         };
         let mounting = r#"{"sandbox": {"image": {"type": "tag", "tag": "app:1"},
-            "volumes": [{"volume": "data", "path": "/data"}]},
+            "volumes": [{"volume": "data", "path": "/data", "readonly": true}]},
             "access": [{"type": "jwt", "issuer": "https://idp.example", "audience": "app"}]}"#;
         assert_eq!(send("PUT", "/packages/app", mounting).await.0, 404);
         server.file_image("app:1");

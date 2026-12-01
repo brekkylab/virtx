@@ -5,15 +5,20 @@
 //! The issuer's keys are found through its discovery document, or at the config's `jwks_uri`,
 //! and kept; a token signed with a key not among them has them fetched again, at most once in
 //! [`REFETCH_AFTER`], or in [`RETRY_AFTER`] after a fetch failed.
+//!
+//! The config's issuer is reached wherever it is. One a package names is reached where
+//! [`PublicAddresses`] lets it alone, since a member says where it is.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, RwLock};
+use virtx_uvm::PublicAddresses;
 
 use crate::access::Principal;
 
@@ -69,7 +74,8 @@ impl Keys {
 pub struct Issuer {
     issuer: String,
     jwks_uri: Option<String>,
-    http: reqwest::Client,
+    /// Where it is reached, if not anywhere.
+    reach: Option<PublicAddresses>,
     keys: RwLock<Keys>,
     /// Held while the keys are fetched, so one fetch runs at a time.
     fetching: Mutex<()>,
@@ -77,15 +83,12 @@ pub struct Issuer {
 
 impl Issuer {
     /// `issuer`, its keys at `jwks_uri` where it is given, and otherwise where its discovery
-    /// document says.
-    pub fn new(issuer: String, jwks_uri: Option<String>) -> Issuer {
+    /// document says: reached where `reach` lets it, or anywhere for none.
+    pub fn new(issuer: String, jwks_uri: Option<String>, reach: Option<PublicAddresses>) -> Issuer {
         Issuer {
             issuer,
             jwks_uri,
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .expect("an HTTP client"),
+            reach,
             keys: RwLock::new(Keys {
                 set: JwkSet { keys: Vec::new() },
                 due: Instant::now(),
@@ -162,7 +165,23 @@ impl Issuer {
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> anyhow::Result<T> {
-        let response = self.http.get(url).send().await?.error_for_status()?;
+        let url = Url::parse(url)?;
+        let mut http = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        if let Some(reach) = &self.reach {
+            let host = url.host_str().context("no host")?;
+            let port = url.port_or_known_default().context("no port")?;
+            let addresses = reach
+                .resolve(host, port)
+                .await
+                .with_context(|| format!("{host}:{port}"))?;
+            // Connected at the addresses checked alone: a proxy would resolve the host in their
+            // place, and a redirect send it to one unchecked.
+            http = http
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(host, &addresses);
+        }
+        let response = http.build()?.get(url).send().await?.error_for_status()?;
         Ok(response.json().await?)
     }
 }
@@ -175,7 +194,7 @@ pub struct Oidc {
 
 impl Oidc {
     pub fn new(config: Config) -> Oidc {
-        let issuer = Issuer::new(config.issuer.clone(), config.jwks_uri.clone());
+        let issuer = Issuer::new(config.issuer.clone(), config.jwks_uri.clone(), None);
         Oidc { config, issuer }
     }
 
@@ -310,6 +329,79 @@ rABUOPQZw+SIzclThn/7Vcn7i0rAcmmlVj8sdMeJsFeMZ3CehtnTDGVK
                 .await
                 .is_none()
         );
+        task.abort();
+    }
+
+    /// A package's issuer, and where it says its keys are, is reached on the addresses the
+    /// internet routes, and on this host only where it is named: an address named outright, by a
+    /// name or by a discovery document. A redirect is not followed.
+    #[tokio::test]
+    async fn a_package_s_issuer_reaches_no_private_address_unnamed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let at = format!("http://127.0.0.1:{port}");
+        // Where a redirect would send a fetch, on the loopback but not named.
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let moved = format!("http://{}/keys", elsewhere.local_addr().unwrap());
+        let keys = json!({"keys": [{
+            "kty": "EC", "crv": "P-256", "kid": "k1", "alg": "ES256", "use": "sig", "x": X, "y": Y,
+        }]});
+        let discovery =
+            json!({"issuer": format!("{at}/inside"), "jwks_uri": "http://10.0.0.5:8080/keys"});
+        let served = axum::Router::new()
+            .route(
+                "/keys",
+                axum::routing::get(move || async move { keys.to_string() }),
+            )
+            .route(
+                "/moved",
+                axum::routing::get(
+                    move || async move { axum::response::Redirect::temporary(&moved) },
+                ),
+            )
+            .route(
+                "/inside/.well-known/openid-configuration",
+                axum::routing::get(move || async move { discovery.to_string() }),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, served).await });
+        let unnamed = PublicAddresses::default();
+        let named = PublicAddresses::new([format!("127.0.0.1:{port}")]).unwrap();
+        let issuer = |issuer: &str, jwks: Option<String>, reach: &PublicAddresses| {
+            Issuer::new(issuer.into(), jwks, Some(reach.clone()))
+        };
+
+        for jwks in [
+            format!("{at}/keys"),
+            format!("http://localhost:{port}/keys"),
+        ] {
+            let refused = issuer("https://idp.example", Some(jwks), &unnamed)
+                .fetch()
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("not a public address"),
+                "{refused:#}"
+            );
+        }
+        let fetched = issuer("https://idp.example", Some(format!("{at}/keys")), &named)
+            .fetch()
+            .await
+            .unwrap();
+        assert_eq!(fetched.keys.len(), 1);
+        let refused = issuer(&format!("{at}/inside"), None, &named)
+            .fetch()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("10.0.0.5:8080: it is not a public address"),
+            "{refused:#}"
+        );
+        issuer("https://idp.example", Some(format!("{at}/moved")), &named)
+            .fetch()
+            .await
+            .unwrap_err();
+        assert!(elsewhere.accept().is_err(), "the redirect was followed");
         task.abort();
     }
 }

@@ -15,6 +15,7 @@ mod machine;
 mod package;
 pub mod ports;
 mod project;
+mod public_addresses;
 mod sandbox;
 mod volume;
 
@@ -50,6 +51,7 @@ pub use project::{
     Error as ProjectError, Owner as ProjectOwner, Project, ProjectId, Store as ProjectStore,
     is_name as is_project_name,
 };
+pub use public_addresses::PublicAddresses;
 pub use sandbox::runs;
 pub use sandbox::{
     Activity, ClientConnection, ClientPortTaker, DEFAULT_DISK_GIB, DEFAULT_MEMORY_MIB,

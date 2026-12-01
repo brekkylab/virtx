@@ -16,8 +16,8 @@ use futures_util::future::BoxFuture;
 use http::{HeaderMap, Method, StatusCode, header};
 use virtx_core::{DEFAULT_PROJECT, PROJECT_HEADER, Package, PackageAccess, Role};
 use virtx_uvm::{
-    ImageStore, ProjectError, ProjectId, ProjectStore, PublicImages, PublicRegistries,
-    RegistryProxy, RegistryServer, Sandbox,
+    ImageStore, ProjectError, ProjectId, ProjectStore, PublicAddresses, PublicImages,
+    PublicRegistries, RegistryProxy, RegistryServer, Sandbox,
 };
 
 use crate::config::Config;
@@ -105,13 +105,17 @@ pub struct Access {
     /// The issuers packages' access names, by issuer and where its keys are, each made as a
     /// token is first checked against it.
     issuers: Mutex<HashMap<IssuerKeys, Arc<Issuer>>>,
+    /// Where those issuers are reached.
+    issuers_reach: PublicAddresses,
 }
 
 impl Access {
     /// Requests from the `origins` a browser may call from, sent by whom `identity` says, to the
     /// projects `membership` names, kept in `store`, the home of each made by `maker` as it is
     /// first reached. The homes' image jobs connect to registries on public addresses alone,
-    /// through [`PublicRegistries`] with none named, unless [`Access::through`] says otherwise.
+    /// through [`PublicRegistries`] with none named, unless [`Access::through`] says otherwise,
+    /// and packages' issuers are reached there alone, unless [`Access::issuers_through`] says
+    /// otherwise.
     pub fn new(
         origins: Vec<String>,
         identity: Arc<dyn Identity>,
@@ -131,7 +135,14 @@ impl Access {
             mirror: None,
             public: None,
             issuers: Mutex::default(),
+            issuers_reach: PublicAddresses::default(),
         }
+    }
+
+    /// This, the issuers packages name from here on reached where `addresses` lets them.
+    pub fn issuers_through(mut self, addresses: PublicAddresses) -> Access {
+        self.issuers_reach = addresses;
+        self
     }
 
     /// This, the image jobs of the homes it makes from here on -- a pull, a push, a build's
@@ -174,7 +185,8 @@ impl Access {
         )
         .through(Arc::new(config.registries()?))
         .mirroring(config.registry_mirror.as_deref())
-        .sharing(config.public_images());
+        .sharing(config.public_images())
+        .issuers_through(config.issuers()?);
         for id in access.store.list()? {
             access.home_of(&id).await?;
         }
@@ -368,11 +380,13 @@ impl Access {
     fn issuer(&self, issuer: &str, jwks: Option<&str>) -> Arc<Issuer> {
         let key = (issuer.to_owned(), jwks.map(str::to_owned));
         let mut issuers = self.issuers.lock().unwrap();
-        Arc::clone(
-            issuers.entry(key).or_insert_with(|| {
-                Arc::new(Issuer::new(issuer.to_owned(), jwks.map(str::to_owned)))
-            }),
-        )
+        Arc::clone(issuers.entry(key).or_insert_with(|| {
+            Arc::new(Issuer::new(
+                issuer.to_owned(),
+                jwks.map(str::to_owned),
+                Some(self.issuers_reach.clone()),
+            ))
+        }))
     }
 
     /// Who a request with `headers` is from: `403` from an `Origin` not let in, and `401` for a
@@ -825,7 +839,9 @@ mod tests {
             projects,
             store.clone(),
             Arc::new(store.clone()),
-        );
+        )
+        // Its issuer is served on the loopback.
+        .issuers_through(PublicAddresses::new(["127.0.0.1"]).unwrap());
         let home = access.home_of(&demo).await.unwrap().unwrap();
         let mut claims = serde_json::Map::new();
         claims.insert("repository".into(), json!("owner/app"));

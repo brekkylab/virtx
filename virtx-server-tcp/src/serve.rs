@@ -913,7 +913,9 @@ mod tests {
                 Arc::new(TcpMembership::new(home)),
                 store.clone(),
                 Arc::new(store),
-            );
+            )
+            // Its issuer is served on the loopback.
+            .issuers_through(virtx_uvm::PublicAddresses::new(["127.0.0.1"]).unwrap());
             let access = Arc::new(access);
             super::router(Arc::clone(&access), super::projects(&access))
         })

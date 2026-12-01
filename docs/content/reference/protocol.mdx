@@ -518,6 +518,8 @@ A volume it names is not held by it: the volume's `DELETE` is not refused, and a
 A package's tag is in use from its `PUT` until its `DELETE`: the `DELETE` that would take it away is refused as under [Images](#images). Moving the tag to another image is not refused.
 `DELETE` removes the package, and what it lets in from then on.
 A sandbox made of a package is a sandbox as any other, and knows nothing of it: replacing or removing the package changes no sandbox made of it, nor its grant.
+What takes one's sandbox from them is its `DELETE`, by a member, which takes its grant with it.
+A package removed and `PUT` again under its name is another package, of another `id`: the sandboxes made of the one removed are neither listed nor counted toward its `limits`.
 
 `POST /packages/{package}/sandboxes/` makes a sandbox as the package says, answered as a sandbox's `POST` is; for one `access` let in, the server keeps its [grant](#grants).
 

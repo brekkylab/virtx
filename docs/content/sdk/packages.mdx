@@ -228,6 +228,8 @@ pub fn list_package_sandbox(&self, package: impl AsRef<str>) -> Call<Vec<Sandbox
 
 Removes the package, and what its access lets in from then on.
 The sandboxes made of it stay, each reached by who made it.
+Putting it again under its name makes another package, of another `id`, which neither lists nor counts toward its `limits` the sandboxes made of this one.
+To take a user's sandbox from them, remove that sandbox.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">

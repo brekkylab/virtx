@@ -120,7 +120,7 @@ impl Grants {
         }
     }
 
-    /// Every grant here, by its sandbox's id.
+    /// Every grant here, by its sandbox's id. One taken away as they are read is not among them.
     pub fn list(&self) -> io::Result<Vec<Grant>> {
         let mut grants: Vec<Grant> = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
@@ -129,7 +129,11 @@ impl Grants {
                 .extension()
                 .is_some_and(|extension| extension == "json")
             {
-                grants.push(serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?);
+                let json = match fs::read(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    read => read?,
+                };
+                grants.push(serde_json::from_slice(&json).map_err(io::Error::other)?);
             }
         }
         grants.sort_by(|a, b| a.sandbox.cmp(&b.sandbox));
@@ -187,6 +191,18 @@ mod tests {
         store.take_away("a").unwrap();
         assert_eq!(store.find("a").unwrap(), None);
         assert_eq!(store.list().unwrap(), [grant("b")]);
+    }
+
+    /// A grant listed as it is taken away, which a name left with no file stands in for, is
+    /// not among those listed, and fails none of the others.
+    #[cfg(unix)]
+    #[test]
+    fn a_grant_taken_away_as_they_are_listed_is_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Grants::new(root.path()).unwrap();
+        store.keep(&grant("a")).unwrap();
+        std::os::unix::fs::symlink(root.path().join("gone"), store.dir.join("b.json")).unwrap();
+        assert_eq!(store.list().unwrap(), [grant("a")]);
     }
 
     /// One let in reaches a sandbox's own requests, and not the listing of them all.

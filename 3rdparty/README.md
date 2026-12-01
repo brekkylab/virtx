@@ -13,7 +13,7 @@ The guest kernel, libkrunfw, is the one with no submodule: [`_scripts/build-libk
 | [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) | [`_patches/virglrenderer/`](_patches/virglrenderer/) | a copy under `build/`, by [`_scripts/build-virglrenderer.sh`](_scripts/build-virglrenderer.sh) and [`.ps1`](_scripts/build-virglrenderer.ps1) |
 | [MoltenVK](https://github.com/KhronosGroup/MoltenVK) | [`_patches/MoltenVK/`](_patches/MoltenVK/) | a copy under `build/`, by [`_scripts/build-moltenvk.sh`](_scripts/build-moltenvk.sh) |
 | [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) | [`_patches/SPIRV-Cross/`](_patches/SPIRV-Cross/) | a copy under `build/`, by [`_scripts/build-moltenvk.sh`](_scripts/build-moltenvk.sh) |
-| [libkrunfw](https://github.com/containers/libkrunfw) | [`_patches/libkrunfw/`](_patches/libkrunfw/) | a clone of its tag under `build/`, by [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) |
+| [libkrunfw](https://github.com/libkrun/libkrunfw) | [`_patches/libkrunfw/`](_patches/libkrunfw/) | a clone of its tag under `build/`, by [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) |
 
 ## Making a patch
 

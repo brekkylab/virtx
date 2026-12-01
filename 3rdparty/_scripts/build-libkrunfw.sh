@@ -114,7 +114,7 @@ rm -f "$PREFIX/.virtx-tree"
 if [ "$(cat "$BUILD/libkrunfw/.virtx-tree" 2>/dev/null)" != "$TREE" ]; then
     rm -rf "$BUILD/libkrunfw"
     git clone --depth 1 --branch "$LIBKRUNFW_TAG" \
-        https://github.com/containers/libkrunfw.git "$BUILD/libkrunfw"
+        https://github.com/libkrun/libkrunfw.git "$BUILD/libkrunfw"
     for patch in "$PATCHES"/*.patch; do
         git -C "$BUILD/libkrunfw" apply "$patch"
     done

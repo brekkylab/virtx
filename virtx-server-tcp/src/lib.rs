@@ -31,6 +31,10 @@
 //! - [`virtx_uvm::disks::set_disks`]: what a sandbox's upper disk is past its file, such as data
 //!   fetched from elsewhere as the guest first reads it. Said before
 //!   [`serve::become_machine_if_spawned`], so a machine's process has it too.
+//! - [`virtx_uvm::outward`]: which flows to the internet its sandboxes open go, decided in each
+//!   machine's process by what the server gave it, and what it hears of them. Its
+//!   [`set_outward`](virtx_uvm::outward::set_outward) said before
+//!   [`serve::become_machine_if_spawned`]. The binary sets none, and every such flow goes.
 //! - [`access::Access::through`]: what its image jobs connect to registries through. The
 //!   binary's is its config's ([`config::Config::registries`]); without one, a server's image
 //!   jobs reach registries on public addresses alone.

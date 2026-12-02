@@ -1277,7 +1277,7 @@ async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_wit
     let after = open();
     close(sandbox).await;
     assert!(
-        after < before + 1000,
+        after < before + 100,
         "{before} open before 20000 files were made and listed, {after} after"
     );
 }

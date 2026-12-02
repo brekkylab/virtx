@@ -422,10 +422,18 @@ pub fn router() -> Router {
 /// Making a sandbox of a package, answered from the [`Host`] in its extensions: in the project
 /// its id names, or by its name in the one the request names.
 pub fn package_sandboxes() -> Router {
-    Router::new().route(
-        "/packages/{package}/sandboxes/",
-        post(package_sandbox_create),
-    )
+    Router::new()
+        .route(
+            "/packages/{package}/sandboxes/",
+            post(package_sandbox_create),
+        )
+        .method_not_allowed_fallback(async || {
+            refused(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "this path takes no such method",
+            )
+        })
 }
 
 pub fn projects() -> Router {

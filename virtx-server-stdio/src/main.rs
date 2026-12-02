@@ -444,6 +444,9 @@ mod tests {
                 .0,
             400
         );
+        let (status, body) = send("GET", &format!("/packages/{id}/sandboxes/"), "").await;
+        assert_eq!(status, 405);
+        assert!(body.contains("method_not_allowed"), "{body}");
 
         assert_eq!(send("DELETE", &format!("/packages/{id}"), "").await.0, 204);
         assert_eq!(send("GET", "/packages/app", "").await.0, 404);

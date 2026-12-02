@@ -861,10 +861,18 @@ pub fn router() -> Router {
 /// [`Access`] in its extensions, which reaches the package's home by its id with no member's
 /// token.
 pub fn package_sandboxes() -> Router {
-    Router::new().route(
-        "/packages/{package}/sandboxes/",
-        post(package_sandbox_create).get(package_sandbox_list),
-    )
+    Router::new()
+        .route(
+            "/packages/{package}/sandboxes/",
+            post(package_sandbox_create).get(package_sandbox_list),
+        )
+        .method_not_allowed_fallback(async || {
+            refused(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "this path takes no such method",
+            )
+        })
 }
 
 /// The projects, and their members, each request answered as its sender, from the [`Access`] in

@@ -851,6 +851,11 @@ mod tests {
             .send("GET", "packages/app/sandboxes/", demo, "")
             .await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "[]"));
+        let (status, body) = served
+            .send("DELETE", "packages/app/sandboxes/", demo, "")
+            .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(body.contains("method_not_allowed"), "{body}");
 
         let named = r#"{"sandbox": {"image": {"type": "tag", "tag": "app:1"}, "name": "dev"}}"#;
         let (status, body) = served.send("PUT", "packages/named", demo, named).await;

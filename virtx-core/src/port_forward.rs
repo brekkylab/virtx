@@ -1048,6 +1048,40 @@ mod tests {
         }
     }
 
+    /// Over stdio, a connection that ends has its end at once, even where the server never
+    /// answers the forwarder's Close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn over_stdio_a_connections_end_does_not_wait_for_the_servers_close() {
+        let app = axum::Router::new().route(
+            "/sandboxes/{sandbox}/ports/{port}",
+            axum::routing::any(|upgrade: WebSocketUpgrade| async move {
+                upgrade
+                    .protocols([TCP_SUBPROTOCOL])
+                    .on_upgrade(move |mut socket| async move {
+                        // What the connection said, then the WebSocket held and not read.
+                        let _ = socket.recv().await;
+                        std::future::pending::<()>().await;
+                    })
+            }),
+        );
+        let client = Client::over(http_over_x::Client::embed(app));
+        let (forward, forwarding) = PortForwarder::open(&client, PortForwarderArgs::new("s", 7000));
+        let ended = async {
+            let address = forward.opened().await.unwrap();
+            let mut stream = TcpStream::connect(&address).await.unwrap();
+            stream.write_all(b"bye").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest)).await;
+            assert!(matches!(read, Ok(Ok(0))), "{read:?}");
+        };
+        tokio::select! {
+            () = ended => {}
+            () = forwarding => panic!("ended"),
+        }
+    }
+
     #[tokio::test]
     async fn a_connection_goes_with_the_auth_current_when_it_is_made() {
         let client = Client::connect(&serve(Some("later")).await, Auth::None).unwrap();
@@ -1304,6 +1338,53 @@ mod tests {
             };
             tokio::select! {
                 () = carried => {}
+                () = forwarding => panic!("ended"),
+            }
+        }
+
+        /// Over stdio, a target whose WebSocket fails has its end at once, even where the server
+        /// never answers the forwarder's Close.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn over_stdio_a_targets_end_does_not_wait_for_the_servers_close() {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = target.local_addr().unwrap().to_string();
+            let said = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/sandboxes/{id}/client-ports/{port}",
+                any(move |upgrade: WebSocketUpgrade| {
+                    let first = said.fetch_add(1, SeqCst) == 0;
+                    async move {
+                        upgrade
+                            .protocols(["virtx.tcp"])
+                            .on_upgrade(move |mut socket| async move {
+                                // On the first WebSocket, a connection said and, once answered,
+                                // text, which no TCP is; then every WebSocket held and not read.
+                                if first {
+                                    let said = WsMessage::Binary(Vec::new().into());
+                                    let _ = socket.send(said).await;
+                                    let _ = socket.recv().await;
+                                    let _ = socket.send(WsMessage::Text("no".into())).await;
+                                }
+                                std::future::pending::<()>().await;
+                            })
+                    }
+                }),
+            );
+            let client = Client::over(http_over_x::Client::embed(app));
+            let args = PortForwarderArgs::new("s", 9222)
+                .on(PortSide::Local)
+                .local(&at);
+            let (_forward, forwarding) = PortForwarder::open(&client, args);
+            let ended = async {
+                let (mut reached, _) = target.accept().await.unwrap();
+                let mut rest = Vec::new();
+                let read =
+                    tokio::time::timeout(Duration::from_secs(2), reached.read_to_end(&mut rest))
+                        .await;
+                assert!(matches!(read, Ok(Ok(0))), "{read:?}");
+            };
+            tokio::select! {
+                () = ended => {}
                 () = forwarding => panic!("ended"),
             }
         }

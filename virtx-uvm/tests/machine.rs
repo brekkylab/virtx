@@ -2278,6 +2278,25 @@ async fn a_sandbox_s_port_on_local_is_reached_while_it_is_taken(home: Home) {
     close(sandbox).await;
 }
 
+/// A container engine in a sandbox adds its rules with the image's iptables, over nf_tables or
+/// legacy: Docker's masquerade, and its `addrtype` and `conntrack` matches.
+async fn a_sandbox_s_iptables_adds_the_rules_a_container_engine_does(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let rules = "apk add --no-cache -q iptables iptables-legacy >/dev/null || exit 9
+        for t in iptables-nft iptables-legacy; do
+            $t -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE || exit 1
+            $t -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j RETURN || exit 1
+            $t -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
+            echo $t
+        done";
+    let (lines, code) = run(&sandbox, &["sh", "-c", rules], None).await.unwrap();
+    assert_eq!(
+        (lines, code),
+        (vec!["iptables-nft".into(), "iptables-legacy".into()], 0)
+    );
+    close(sandbox).await;
+}
+
 async fn a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config(home: Home) {
     let mut args = SandboxCreateArgs::new(DEBIAN);
     args.memory_mib = Some(1024);
@@ -3946,10 +3965,12 @@ fn main() -> ExitCode {
         a_guest_s_kernel_boots_seeded_and_tests_none_of_its_crypto
     ]);
     // The Windows guest kernel has no ACPI, so its guest halts rather than powers off, and is
-    // ended only once it has been silent, as one that halts.
+    // ended only once it has been silent, as one that halts. Nor has it netfilter, which
+    // libkrunfw's patch for iptables leaves out of the Windows config.
     if cfg!(not(windows)) {
         beside.extend(tests![
-            a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs
+            a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs,
+            a_sandbox_s_iptables_adds_the_rules_a_container_engine_does
         ]);
     }
     let filter = filter(env::args().skip(1));

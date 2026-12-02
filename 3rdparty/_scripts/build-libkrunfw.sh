@@ -5,6 +5,9 @@
 # Windows, and a release or a bottle is whatever the packager built rather than the tag
 # pinned below.
 #
+# **Patched** with `3rdparty/_patches/libkrunfw/`, applied to the clone of the tag. A
+# kernel is the tag and those patches: either changing builds it again from a new tree.
+#
 # **Not below v5.6.2.** Before it, the x86_64 config had `CONFIG_MTRR` off, and
 # `CONFIG_X86_PAT` is `def_bool y` with `depends on MTRR`, so PAT went with it. A guest
 # without PAT has no way to spell write-combining -- every `ioremap_wc` a driver asks for
@@ -52,6 +55,11 @@ IMAGE="${LIBKRUNFW_IMAGE:-ubuntu:24.04}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD="$ROOT/build/libkrunfw-build"
 PREFIX="$ROOT/build/krunfw"
+PATCHES="$ROOT/3rdparty/_patches/libkrunfw"
+
+# What a kernel is built from: the tag and the patches, which `.virtx-tree` records in the
+# clone, the container's copy of it and beside the library.
+TREE="$LIBKRUNFW_TAG $(cat "$PATCHES"/*.patch | cksum | cut -d' ' -f1)"
 
 case "$(uname -s)" in
     Linux) HOST=linux ;;
@@ -92,19 +100,25 @@ case "$TARGET" in
 esac
 
 # shellcheck disable=SC2086
-if [ -z "${LIBKRUNFW_REBUILD:-}" ] && [ -n "$(find "$PREFIX" -maxdepth 1 -name "$PATTERN" 2>/dev/null)" ]; then
+if [ -z "${LIBKRUNFW_REBUILD:-}" ] && [ -n "$(find "$PREFIX" -maxdepth 1 -name "$PATTERN" 2>/dev/null)" ] \
+    && [ "$(cat "$PREFIX/.virtx-tree" 2>/dev/null)" = "$TREE" ]; then
     echo "libkrunfw already built in $PREFIX (LIBKRUNFW_REBUILD=1 to build it again)"
     exit 0
 fi
 
 mkdir -p "$BUILD" "$PREFIX"
+rm -f "$PREFIX/.virtx-tree"
 
-# A tree from another tag is cloned again rather than moved: the Makefile unpacks the
-# kernel and copies the config in once, so an old tree would keep the old kernel.
-if [ "$(git -C "$BUILD/libkrunfw" describe --tags 2>/dev/null)" != "$LIBKRUNFW_TAG" ]; then
+# A tree from another tag or other patches is cloned again rather than moved: the Makefile
+# unpacks the kernel and copies the config in once, so an old tree would keep the old kernel.
+if [ "$(cat "$BUILD/libkrunfw/.virtx-tree" 2>/dev/null)" != "$TREE" ]; then
     rm -rf "$BUILD/libkrunfw"
     git clone --depth 1 --branch "$LIBKRUNFW_TAG" \
-        https://github.com/containers/libkrunfw.git "$BUILD/libkrunfw"
+        https://github.com/libkrun/libkrunfw.git "$BUILD/libkrunfw"
+    for patch in "$PATCHES"/*.patch; do
+        git -C "$BUILD/libkrunfw" apply "$patch"
+    done
+    echo "$TREE" > "$BUILD/libkrunfw/.virtx-tree"
 fi
 
 build_in_container() {
@@ -126,11 +140,11 @@ apt-get install -y --no-install-recommends \
     python3 python3-pyelftools git curl ca-certificates xz-utils \
     patch rsync cpio zstd kmod ${EXTRA_PACKAGES:-}
 
-# The clone is copied into the volume once per tag, for the same reason the host one is
+# The clone is copied into the volume once per tree, for the same reason the host one is
 # cloned again: an old tree would keep the old kernel. Anything a build left in the host
 # clone -- a kernel tree from before the volume, a `kernel.c` -- stays behind.
 SRC=/work/libkrunfw
-if [ "$(git -C "$SRC" describe --tags 2>/dev/null)" != "$LIBKRUNFW_TAG" ]; then
+if [ "$(cat "$SRC/.virtx-tree" 2>/dev/null)" != "$(cat /build/libkrunfw/.virtx-tree)" ]; then
     rm -rf "$SRC"
     mkdir -p "$SRC"
     tar -C /build/libkrunfw --exclude='./linux-*' --exclude='./kernel.c' \
@@ -152,7 +166,6 @@ EOF
         -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
         -e MAKE_ARGS="${MAKE_ARGS:-}" \
         -e COPY_BACK="${COPY_BACK:-}" \
-        -e LIBKRUNFW_TAG="$LIBKRUNFW_TAG" \
         -v "$BUILD:/build" \
         -v "$PREFIX:/out" \
         -v "$VOLUME:/work" \
@@ -190,4 +203,5 @@ case "$TARGET" in
         ;;
 esac
 
+echo "$TREE" > "$PREFIX/.virtx-tree"
 echo "built libkrunfw ($LIBKRUNFW_TAG) into $PREFIX"

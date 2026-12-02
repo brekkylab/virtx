@@ -936,7 +936,8 @@ fn ready(exe: &Path) -> anyhow::Result<()> {
         .parent()
         .context("the server binary is in a directory")?;
     let beside = dir.join(kernel.file_name().expect("the kernel is a file"));
-    if !beside.is_file() {
+    // Replaced whenever it is not the one built, which a new kernel under the same name is not.
+    if !same_contents(&kernel, &beside) {
         place(&kernel, &beside)?;
     }
     let alib = alib_dir();
@@ -1348,6 +1349,14 @@ fn place(from: &Path, to: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("copying {} to {}", from.display(), part.display()))?;
     fs::rename(&part, to)
         .with_context(|| format!("renaming {} to {}", part.display(), to.display()))
+}
+
+/// Whether `b` is a file with `a`'s bytes; false where either cannot be read.
+fn same_contents(a: &Path, b: &Path) -> bool {
+    let len = |path: &Path| fs::metadata(path).ok().map(|meta| meta.len());
+    len(a).is_some()
+        && len(a) == len(b)
+        && matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn place_dir(from: &Path, to: &Path) -> anyhow::Result<()> {

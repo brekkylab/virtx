@@ -59,7 +59,7 @@ PATCHES="$ROOT/3rdparty/_patches/libkrunfw"
 
 # What a kernel is built from: the tag and the patches, which `.virtx-tree` records in the
 # clone, the container's copy of it and beside the library.
-TREE="$LIBKRUNFW_TAG $(cat "$PATCHES"/*.patch | cksum | cut -d' ' -f1)"
+TREE="$LIBKRUNFW_TAG $(cat "$PATCHES"/*.patch 2>/dev/null | cksum | cut -d' ' -f1)"
 
 case "$(uname -s)" in
     Linux) HOST=linux ;;
@@ -116,6 +116,7 @@ if [ "$(cat "$BUILD/libkrunfw/.virtx-tree" 2>/dev/null)" != "$TREE" ]; then
     git clone --depth 1 --branch "$LIBKRUNFW_TAG" \
         https://github.com/libkrun/libkrunfw.git "$BUILD/libkrunfw"
     for patch in "$PATCHES"/*.patch; do
+        [ -e "$patch" ] || continue
         git -C "$BUILD/libkrunfw" apply "$patch"
     done
     echo "$TREE" > "$BUILD/libkrunfw/.virtx-tree"
@@ -152,6 +153,9 @@ if [ "$(cat "$SRC/.virtx-tree" 2>/dev/null)" != "$(cat /build/libkrunfw/.virtx-t
 fi
 
 cd "$SRC"
+# The tree is shared by the targets one tag and its patches build, so a library another
+# target linked here would be copied out with this one's.
+rm -f libkrunfw*
 # bin2cbundle.py needs pyelftools; the kernel build needs the rest.
 make ${MAKE_ARGS:-} -j"$(nproc)"
 cp -v libkrunfw* /out/ 2>/dev/null || true

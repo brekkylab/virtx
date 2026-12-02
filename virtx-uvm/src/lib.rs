@@ -11,6 +11,7 @@ pub mod disks;
 mod files;
 mod fstree;
 mod image;
+mod lock;
 mod machine;
 pub mod ports;
 mod project;

@@ -60,6 +60,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::vmdk;
 use crate::fstree::{self, FsTree};
+use crate::lock::Locked;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -135,7 +136,7 @@ enum OriginFile {
 }
 
 /// An image held for as long as this lives: see [`Store::hold_image`].
-pub struct ImageHold(#[allow(dead_code)] File);
+pub struct ImageHold(#[allow(dead_code)] Locked);
 
 /// The store's changes, one at a time, for as long as this lives: see the module.
 struct Change(#[allow(dead_code)] File);
@@ -632,13 +633,7 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(Error::io(format!("opening {}", lock.display()), e)),
         };
-        match held.try_lock() {
-            Ok(()) => Ok(false),
-            Err(fs::TryLockError::WouldBlock) => Ok(true),
-            Err(fs::TryLockError::Error(e)) => {
-                Err(Error::io(format!("locking {}", lock.display()), e))
-            }
-        }
+        crate::lock::held(held).map_err(|e| Error::io(format!("locking {}", lock.display()), e))
     }
 
     /// Hold `image` for a machine, for as long as the answer lives: a prune leaves it, and
@@ -656,7 +651,7 @@ impl Store {
         if !path.is_file() {
             return Err(Error::Missing(image.clone()));
         }
-        Ok(ImageHold(held))
+        Ok(ImageHold(Locked::new(held)))
     }
 
     /// Delete what nothing here needs and is older than `grace`: each image no tag names and
@@ -1349,6 +1344,20 @@ mod tests {
         );
         assert_eq!(store.remove_tag(&reference("alpine:3.21")).unwrap(), None);
         assert!(store.remove_image(&image).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_let_go_of_is_removed_while_a_child_forked_before_has_not_execd() {
+        let scratch = Scratch::new("forked");
+        let store = &scratch.0;
+        let image = store.insert_image(&config("a"), &[]).unwrap();
+        let hold = store.hold_image(&image).unwrap();
+        let forked = crate::lock::Forked::new();
+        drop(hold);
+        let removed = store.remove_image(&image);
+        drop(forked);
+        assert!(removed.unwrap());
     }
 
     #[test]

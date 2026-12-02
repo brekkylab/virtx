@@ -428,8 +428,11 @@ mod tests {
         assert_eq!(status, 409, "{body}");
 
         let named = r#"{"name": "dev"}"#;
-        let elsewhere = format!("/packages/{}.none/sandboxes/", virtx_uvm::ProjectId::new());
+        let nobody_s = virtx_uvm::ProjectId::new();
+        let elsewhere = format!("/packages/{nobody_s}.none/sandboxes/");
         assert_eq!(send("POST", &elsewhere, named).await.0, 404);
+        let nobody_s_home = server.home.with_file_name(nobody_s.to_string());
+        assert!(!nobody_s_home.exists(), "no such project's home");
         assert_eq!(
             send("POST", "/packages/none/sandboxes/", named).await.0,
             404

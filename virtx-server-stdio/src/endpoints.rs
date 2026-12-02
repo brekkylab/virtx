@@ -1012,6 +1012,10 @@ async fn package_sandbox_create(
     };
     let package = home.packages.get(&named)?;
     let package = package.ok_or_else(|| not_found(format!("no package here is {named}")))?;
+        // A project not here is given no home.
+        Some(project) if host.store().read(&project).map_err(internal)?.is_none() => {
+            return Err(not_found(format!("no package here is {named}")));
+        }
     let args: PackageSandboxCreateArgs = body(&request)?;
     let made = virtx_uvm::package_sandbox_args(&package, args)?;
     let sandbox = home.create(made).await?;

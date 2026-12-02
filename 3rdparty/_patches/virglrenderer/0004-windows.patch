@@ -121,8 +121,8 @@ that GPA. On an RTX 5090 every case passed:
 | `VK_EXT_external_memory_host`, imported host pointer | pass |
 | `VK_KHR_external_memory_win32`, exported section | pass |
 
-Two of those are worth keeping in mind. ReBAR memory — 32 GiB of host-visible
-`DEVICE_LOCAL` on this card — is coherent through EPT, so blob resources need
+Two of those are worth keeping in mind. ReBAR memory, host-visible
+`DEVICE_LOCAL`, is coherent through EPT, so blob resources need
 not be confined to system RAM. And an `OPAQUE_WIN32` export is a real section
 object that `MapViewOfFile` accepts, which macOS could not offer: the
 descriptor route stays open here, and `export_blob` need not stay
@@ -136,8 +136,8 @@ and virglrenderer never recorded the blob as mapped: the
 `virgl_renderer_resource_unmap` that followed answered `-EINVAL` for every blob,
 libkrun, which removes the hypervisor's alias first, was left believing the blob
 still mapped, and the `RESOURCE_UNREF` after it failed too, so the blob stayed
-until the VM ended. On virtx main, 20 runs of `vulkaninfo` left 40 blobs that
-way (80 guest errors), and 10 llama.cpp runs 462. The hook lends the `map_ptr`
+until the VM ended. On virtx main every run of `vulkaninfo` or llama.cpp left
+its blobs that way, each with two guest errors. The hook lends the `map_ptr`
 the blob was made with, so the map is recorded as any other, and
 `virgl_renderer_resource_unmap` forgets an `OPAQUE_HANDLE` map on Windows rather
 than `munmap` it: the mapping is the context's own, undone with the memory
@@ -159,9 +159,9 @@ host showed the one critical section held, by a thread running in
 context gives the render server the fence's seqno, and the retire callback
 takes what it is given back for a seqno, so a fence id, far ahead of any seqno,
 retired every fence pending on its timeline as soon as the first did. On virtx
-main without the fix, 10 llama.cpp runs failed every time, twice over:
-`SUBMIT_3D` was refused and the app lost its device, and from the fifth run on
-a new process could not load the model at all.
+main without the fix, every llama.cpp run failed, twice over: `SUBMIT_3D` was
+refused and the app lost its device, and after a few runs a new process could
+not load the model at all.
 
 So a timeline's fences and busy mask change under `timeline_mutex`, which
 `submit_fence` lets go of before asking vkr — vkr's queue thread takes it while
@@ -175,22 +175,34 @@ destroyed with Vulkan objects its guest never destroyed -- the process crashed, 
 without tearing down -- vkr destroys them only where `on_worker_thread` is set. It takes any
 other context to be in a render worker process of its own, which exits with the context and
 leaves the cleanup to the OS. Served in-process, that process is the VM's, which lives on: every
-such context left its device and its memory until the VM ended, some 17 MiB of dedicated GPU
-memory a device plus all the host-visible memory it had in use, and some 73 MiB a llama.cpp run.
+such context left its device and all the memory it had in use until the VM ended.
 Without a render server, `on_worker_thread` is set, as it is on a worker thread.
 
 **It does so on a thread of its own.** Destroying a vkr context waits for the GPU to finish
 what the guest left queued, then destroys each object (`vkDeviceWaitIdle`, `vkDestroy*`). Done on
 the virtio-gpu worker, which serves every context, it held up every other process's commands as
-long: 22 ms after a process that left 1 GiB of device memory behind, 33 to 38 ms after one that
-left 256 MiB mapped, and 0.66 to 0.71 s after one killed with two 370 ms submissions in flight. A
-context is now taken out of vkr on the worker, so the guest can create its ctx_id again at once,
-and destroyed on a teardown thread, which renderer cleanup joins. Its queue threads go on retiring
-until then, and what they retire is completed for the guest as before, since libkrun answers a
-fenced command only when its fence retires: vkr knows a context by an id venus never gives
-twice, not by its ctx_id, so they find the old context and never a new one with the same ctx_id.
-Afterwards a killed process and one that left 1 GiB behind held nothing up, and one that left
-256 MiB mapped about 20 ms.
+long, the longest after a process killed with submissions in flight. A context is now taken out
+of vkr on the worker, so the guest can create its ctx_id again at once, and destroyed on a
+teardown thread, which renderer cleanup joins. Its queue threads go on retiring until then, and
+what they retire is completed for the guest as before, since libkrun answers a fenced command
+only when its fence retires: vkr knows a context by an id venus never gives twice, not by its
+ctx_id, so they find the old context and never a new one with the same ctx_id. Afterwards a
+killed process holds nothing up, and one that left memory mapped holds the others up only
+briefly.
+
+**A short sleep sleeps as long as asked.** venus's ring thread polls for the guest's commands
+for the idle timeout the guest gives it, with sleeps from 10 us up (`vkr_ring_relax`), and only
+then waits for a notify. `Sleep` wakes on the system timer's next tick, and `nanosleep` here took
+every request under a millisecond to `Sleep(1)`, so a command the guest sent while the thread
+slept waited for that tick. A wait shorter than the timer's finest period
+(`NtQueryTimerResolution`, or 1 ms if that cannot be asked) is now waited on the performance
+counter, yielding between reads, and a longer one on a high-resolution waitable timer.
+
+That costs a core while the ring polls. Within venus's 1 ms idle timeout every sleep
+`vkr_ring_relax` asks for is below the timer's finest period, so after each command the ring
+thread now polls the performance counter for up to the whole timeout, giving its core up only to
+a thread waiting for it (`SwitchToThread`), where `Sleep(1)` let the core go. The waitable timer
+is not reached at that timeout; it is there for a guest that asks a longer one.
 
 The guest kernel needs nothing: `config-libkrunfw-windows_x86_64` already sets
 `CONFIG_DRM_VIRTIO_GPU=y` and `CONFIG_DRM_VIRTIO_GPU_KMS=y`.
@@ -229,9 +241,9 @@ Parts of it stand alone and go when upstream has them: the null resource_map cal
  src/virgl_util.c                    |   4 +
  src/virglrenderer.c                 |  61 ++-
  src/virglrenderer.h                 |  16 +-
- src/win32_compat.c                  |  78 ++++
+ src/win32_compat.c                  | 127 ++++++
  src/win32_compat.h                  |  61 +++
- 31 files changed, 1263 insertions(+), 18 deletions(-)
+ 31 files changed, 1312 insertions(+), 18 deletions(-)
  create mode 100644 src/venus_context.c
  create mode 100644 src/venus_context.h
  create mode 100644 src/win32_compat.c
@@ -1985,15 +1997,16 @@ index 0bcafef4..ce3aa70d 100644
  virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd);
 diff --git a/src/win32_compat.c b/src/win32_compat.c
 new file mode 100644
-index 00000000..c23b0e81
+index 00000000..89570443
 --- /dev/null
 +++ b/src/win32_compat.c
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,127 @@
 +/**************************************************************************
 + *
 + * The POSIX calls from win32_compat.h that are more than a rename.
 + *
 + **************************************************************************/
++#include <stdint.h>
 +#include <windows.h>
 +
 +#include "win32_compat.h"
@@ -2046,18 +2059,66 @@ index 00000000..c23b0e81
 +   return GetThreadId((HANDLE)thread_handle) == GetCurrentThreadId();
 +}
 +
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#endif
++
++/* The shortest wait a timer can time on this machine, in ns: the finest period the system timer
++ * takes, from NtQueryTimerResolution; 1ms where that cannot be asked.
++ */
++static uint64_t
++timer_floor_ns(void)
++{
++   static volatile LONG64 floor_ns;
++   if (!floor_ns) {
++      typedef LONG(NTAPI * query_fn)(PULONG, PULONG, PULONG);
++      query_fn query = (query_fn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"),
++                                                         "NtQueryTimerResolution");
++      ULONG coarsest, finest, current;
++      LONG64 ns = 1000000;
++      if (query && query(&coarsest, &finest, &current) == 0 && finest)
++         ns = (LONG64)finest * 100;
++      InterlockedExchange64(&floor_ns, ns);
++   }
++   return (uint64_t)floor_ns;
++}
++
 +int
 +nanosleep(const struct timespec *req, struct timespec *rem)
 +{
-+   /* Sleep() has millisecond resolution and rounds down, so a sub-millisecond
-+    * request would not sleep at all. Callers here use this to yield, so round
-+    * any non-zero request up to 1ms rather than spin. */
-+   DWORD ms = (DWORD)(req->tv_sec * 1000 + req->tv_nsec / 1000000);
++   const uint64_t ns = (uint64_t)req->tv_sec * NSEC_PER_SEC + (uint64_t)req->tv_nsec;
 +
-+   if (!ms && (req->tv_sec || req->tv_nsec))
-+      ms = 1;
-+
-+   Sleep(ms);
++   /* Sleep() wakes on the system timer's next tick, 15.6ms apart where nothing has raised its
++    * resolution. A wait shorter than any timer can time -- venus's ring thread polls for the
++    * guest's commands with sleeps from 10us up (vkr_ring_relax) -- is waited on the performance
++    * counter instead, handing the core to any thread waiting for it between reads, so the waiting
++    * thread keeps its core busy where Sleep() let it go. A longer one sleeps on a high-resolution
++    * waitable timer, which keeps to the timer's finest period whatever resolution the system runs
++    * at.
++    */
++   if (!ns) {
++      /* nothing */
++   } else if (ns < timer_floor_ns()) {
++      LARGE_INTEGER freq, start, now;
++      QueryPerformanceFrequency(&freq);
++      QueryPerformanceCounter(&start);
++      const int64_t ticks = (int64_t)(ns * (uint64_t)freq.QuadPart / NSEC_PER_SEC);
++      do {
++         SwitchToThread();
++         QueryPerformanceCounter(&now);
++      } while (now.QuadPart - start.QuadPart < ticks);
++   } else {
++      HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++                                            TIMER_ALL_ACCESS);
++      LARGE_INTEGER due;
++      due.QuadPart = -(LONGLONG)(ns / 100);
++      if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
++         WaitForSingleObject(timer, INFINITE);
++      else
++         Sleep((DWORD)((ns + 999999) / 1000000));
++      if (timer)
++         CloseHandle(timer);
++   }
 +
 +   /* Sleep is not interruptible by a signal, so nothing ever remains. */
 +   if (rem) {

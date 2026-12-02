@@ -336,7 +336,8 @@ fn a_sandbox_without_a_gpu_has_alib_and_is_given_none_of_it() {
 /// In a sandbox with a GPU, a command finds `/alib`'s libraries for the image's C library on
 /// `LD_LIBRARY_PATH`, and Vulkan reaches the host's through their venus, in an image with no
 /// driver of its own: Alpine's `vulkan-tools` brings the loader alone, and Debian bookworm's
-/// Mesa has no venus.
+/// Mesa has no venus. On x86_64 glibc's 32-bit libraries follow, and a 64-bit program still
+/// sees venus once.
 #[test]
 #[ignore = "needs alib/ beside the server and a GPU on the host"]
 fn a_gpu_sandbox_runs_vulkan_with_no_driver_in_the_image() {
@@ -354,19 +355,56 @@ fn a_gpu_sandbox_runs_vulkan_with_no_driver_in_the_image() {
             .create_sandbox(&SandboxCreateArgs::new(image).gpu(true))
             .wait()
             .unwrap();
+        let path = if libc == "glibc" && cfg!(target_arch = "x86_64") {
+            "/alib/glibc:/alib/glibc32".to_string()
+        } else {
+            format!("/alib/{libc}")
+        };
         assert_eq!(
             run(&sandbox, &["sh", "-c", "echo $LD_LIBRARY_PATH"]),
-            (vec![format!("/alib/{libc}")], 0),
+            (vec![path], 0),
             "{image}"
         );
         let (lines, code) = run(&sandbox, &["sh", "-c", install]);
         assert_eq!(code, 0, "{image}: {lines:?}");
         let (lines, code) = run(&sandbox, &["vulkaninfo", "--summary"]);
         assert_eq!(code, 0, "{image}: {lines:?}");
-        assert!(
-            lines.iter().any(|line| line.contains("Venus")),
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("Venus")).count(),
+            1,
             "{image}: {lines:?}"
         );
         sandbox.remove().wait().unwrap();
     }
+}
+
+/// A 32-bit program in a GPU sandbox on x86_64 reaches the host's GPU through `/alib`'s 32-bit
+/// venus, once. Debian's i386 `vulkaninfo` has no driver of its own: it takes `/alib/glibc32`'s
+/// loader, passing over the 64-bit one before it on `LD_LIBRARY_PATH`, and of the two manifests
+/// named that loader opens the 32-bit one alone. It needs a guest kernel that runs i386 ELF.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore = "needs alib/ beside the server and a GPU on the host"]
+fn a_32_bit_program_in_a_gpu_sandbox_runs_vulkan() {
+    let client = common::client();
+    pulled(&client, DEBIAN);
+    let sandbox = client
+        .create_sandbox(&SandboxCreateArgs::new(DEBIAN).gpu(true))
+        .wait()
+        .unwrap();
+    let install = "dpkg --add-architecture i386 && apt-get update -qq && \
+        apt-get install -y -qq vulkan-tools:i386 >/dev/null";
+    let (lines, code) = run(&sandbox, &["sh", "-c", install]);
+    assert_eq!(code, 0, "{lines:?}");
+    // The ELF class, `01` for 32-bit: the program run is the i386 one.
+    let class = "od -An -tx1 -j4 -N1 /usr/bin/vulkaninfo | tr -d ' '";
+    assert_eq!(run(&sandbox, &["sh", "-c", class]), (vec!["01".into()], 0));
+    let (lines, code) = run(&sandbox, &["vulkaninfo", "--summary"]);
+    assert_eq!(code, 0, "{lines:?}");
+    assert_eq!(
+        lines.iter().filter(|line| line.contains("Venus")).count(),
+        1,
+        "{lines:?}"
+    );
+    sandbox.remove().wait().unwrap();
 }

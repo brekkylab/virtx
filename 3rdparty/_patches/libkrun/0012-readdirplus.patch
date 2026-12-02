@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: khj809 <onsealeatang@gmail.com>
-Date: Tue, 1 Dec 2026 20:35:30 +0900
+Date: Wed, 2 Dec 2026 16:56:28 +0900
 Subject: readdirplus: readdirplus on Linux gives back the reference of each entry the guest is not sent
 
 ## Why virtx needs it
@@ -11,20 +11,23 @@ A guest listing large directories again and again, as a package manager does ove
 
 ## What it changes
 
-The Linux readdirplus does what upstream's macOS one does since 050e7ccc: an entry that does not fit, or that the reply fails to take, gives back the reference its lookup took, and a name removed since the directory was read lists without attributes (inode 0, which FUSE allows) instead of failing the reply and the entries already in it.
+The commit of libkrun#1050 as it is, which fixes libkrun#1049: an entry that is not added to the reply gives back the reference its lookup took, and a name removed since the directory was read lists without attributes, as upstream's macOS readdirplus does since libkrun#943. It brings libkrun's own test of it, virtiofs-readdirplus-refs, which virtx does not run.
 
 ## When it can go
 
-When upstream's Linux passthrough gives back the reference of an entry readdirplus does not send.
+When libkrun#1050 is merged.
 ---
- .../src/virtio/fs/linux/passthrough.rs        | 25 ++++++++++++++++---
- 1 file changed, 22 insertions(+), 3 deletions(-)
+ .../src/virtio/fs/linux/passthrough.rs        | 16 ++++-
+ tests/test_cases/src/lib.rs                   | 10 +++
+ .../src/test_virtiofs_readdirplus_refs.rs     | 72 +++++++++++++++++++
+ 3 files changed, 95 insertions(+), 3 deletions(-)
+ create mode 100644 tests/test_cases/src/test_virtiofs_readdirplus_refs.rs
 
 diff --git a/src/devices/src/virtio/fs/linux/passthrough.rs b/src/devices/src/virtio/fs/linux/passthrough.rs
-index dc1fdbdc..1942a9a2 100644
+index dc1fdbdc..2669fe2d 100644
 --- a/src/devices/src/virtio/fs/linux/passthrough.rs
 +++ b/src/devices/src/virtio/fs/linux/passthrough.rs
-@@ -1070,9 +1070,28 @@ impl FileSystem for PassthroughFs {
+@@ -1070,9 +1070,19 @@ impl FileSystem for PassthroughFs {
              // interior '\0' bytes. We trust the kernel to provide us with properly formatted data
              // so we'll just skip the checks here.
              let name = unsafe { CStr::from_bytes_with_nul_unchecked(dir_entry.name) };
@@ -32,27 +35,124 @@ index dc1fdbdc..1942a9a2 100644
 -
 -            add_entry(dir_entry, entry)
 +            let entry = match self.lookup(ctx, inode, name) {
-+                Ok(entry) => entry,
-+                // A name removed since the directory was read still lists, without attributes,
-+                // instead of failing the reply and the entries already in it.
 +                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
 +                    return add_entry(dir_entry, Entry::without_attributes());
 +                }
-+                Err(e) => return Err(e),
++                entry => entry?,
 +            };
 +            let looked_up = entry.inode;
-+            match add_entry(dir_entry, entry) {
-+                // The entry did not fit, so the kernel never saw the reference this lookup took.
-+                Ok(0) => {
-+                    forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
-+                    Ok(0)
-+                }
-+                Err(e) => {
-+                    forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
-+                    Err(e)
-+                }
-+                added => added,
++            let added = add_entry(dir_entry, entry);
++            // The kernel never sees an entry that is not added, so it never forgets it.
++            if !matches!(added, Ok(n) if n > 0) {
++                forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
 +            }
++            added
          })
      }
  
+diff --git a/tests/test_cases/src/lib.rs b/tests/test_cases/src/lib.rs
+index 7239bb44..e42909ae 100644
+--- a/tests/test_cases/src/lib.rs
++++ b/tests/test_cases/src/lib.rs
+@@ -111,6 +111,11 @@ mod test_virtiofs_misc;
+ #[cfg(any(feature = "host", target_os = "linux"))]
+ use test_virtiofs_misc::TestVirtioFsMisc;
+ 
++#[cfg(target_os = "linux")]
++mod test_virtiofs_readdirplus_refs;
++#[cfg(target_os = "linux")]
++use test_virtiofs_readdirplus_refs::TestVirtiofsReaddirplusRefs;
++
+ #[cfg(any(feature = "host", target_os = "linux"))]
+ mod test_virtiofs_fixed_owner;
+ #[cfg(any(feature = "host", target_os = "linux"))]
+@@ -276,6 +281,11 @@ pub fn test_cases() -> Vec<TestCase> {
+         TestCase::new("root-disk-remount", Box::new(TestRootDiskRemount)),
+         #[cfg(any(feature = "host", target_os = "linux"))]
+         TestCase::new("virtiofs-misc", Box::new(TestVirtioFsMisc)),
++        #[cfg(target_os = "linux")]
++        TestCase::new(
++            "virtiofs-readdirplus-refs",
++            Box::new(TestVirtiofsReaddirplusRefs),
++        ),
+         #[cfg(any(feature = "host", target_os = "linux"))]
+         TestCase::new("virtiofs-fixed-owner", Box::new(TestVirtiofsFixedOwner)),
+         #[cfg(any(feature = "host", target_os = "linux"))]
+diff --git a/tests/test_cases/src/test_virtiofs_readdirplus_refs.rs b/tests/test_cases/src/test_virtiofs_readdirplus_refs.rs
+new file mode 100644
+index 00000000..1b18265b
+--- /dev/null
++++ b/tests/test_cases/src/test_virtiofs_readdirplus_refs.rs
+@@ -0,0 +1,72 @@
++#![cfg(target_os = "linux")]
++
++use macros::{guest, host};
++
++pub struct TestVirtiofsReaddirplusRefs;
++
++/// Written by the guest once it has listed, then by the host with how many fds the VMM holds.
++const LISTED: &str = "listed";
++const FDS: &str = "fds";
++
++#[host]
++mod host {
++    use super::*;
++
++    use std::{fs, thread, time::Duration};
++
++    use crate::common::setup_and_run;
++    use crate::{Test, TestSetup};
++
++    impl Test for TestVirtiofsReaddirplusRefs {
++        fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
++            let root = test_setup.tmp_dir.join("rootfs");
++            thread::spawn(move || {
++                while !root.join(LISTED).exists() {
++                    thread::sleep(Duration::from_millis(100));
++                }
++                let fds = fs::read_dir("/proc/self/fd").unwrap().count();
++                fs::write(root.join(FDS), fds.to_string()).unwrap();
++            });
++            setup_and_run(1, 1024, test_setup)
++        }
++
++        fn timeout_secs(&self) -> u64 {
++            60
++        }
++    }
++}
++
++#[guest]
++mod guest {
++    use super::*;
++    use crate::Test;
++    use std::{fs, thread, time::Duration};
++
++    impl Test for TestVirtiofsReaddirplusRefs {
++        fn in_guest(self: Box<Self>) {
++            let dir = "/readdirplus";
++            fs::create_dir(dir).unwrap();
++            for i in 0..20000 {
++                fs::write(format!("{dir}/{i}"), b"").unwrap();
++            }
++            // Each pass starts with no dentries cached, so the guest forgets every inode it
++            // was given, and only references it was never given keep the VMM's fds open.
++            for _ in 0..3 {
++                fs::write("/proc/sys/vm/drop_caches", "2").unwrap();
++                for entry in fs::read_dir(dir).unwrap() {
++                    entry.unwrap().metadata().unwrap();
++                }
++            }
++            fs::write("/proc/sys/vm/drop_caches", "2").unwrap();
++            fs::write(format!("/{LISTED}"), b"").unwrap();
++            let fds = loop {
++                match fs::read_to_string(format!("/{FDS}")) {
++                    Ok(fds) if !fds.is_empty() => break fds.parse::<usize>().unwrap(),
++                    _ => thread::sleep(Duration::from_millis(100)),
++                }
++            };
++            assert!(fds < 400, "the VMM holds {fds} fds after the listings");
++            println!("OK");
++        }
++    }
++}

@@ -4,7 +4,8 @@
 //!
 //! The issuer's keys are found through its discovery document, or at the config's `jwks_uri`,
 //! and kept; a token signed with a key not among them has them fetched again, at most once in
-//! [`REFETCH_AFTER`], or in [`RETRY_AFTER`] after a fetch failed.
+//! [`REFETCH_AFTER`], or in [`RETRY_AFTER`] after a fetch failed. A token with no `kid` is
+//! checked against every key of its `alg`.
 //!
 //! The config's issuer is reached wherever it is. One a package names is reached where
 //! [`PublicAddresses`] lets it alone, since a member says where it is.
@@ -12,7 +13,8 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::jwk::{JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::Url;
 use serde::Deserialize;
@@ -28,6 +30,10 @@ const REFETCH_AFTER: Duration = Duration::from_secs(60);
 /// How long after a failed fetch a key unknown has them fetched again: a provider briefly
 /// down leaves every token refused no longer than this.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+/// The most of a discovery document or a key set read: an issuer a member names sends no more
+/// for the server to keep.
+const LONGEST_DOCUMENT: usize = 1 << 20;
 
 /// The config's `oidc`.
 #[derive(Clone, Deserialize)]
@@ -64,9 +70,47 @@ struct Keys {
 }
 
 impl Keys {
-    fn key(&self, kid: &str) -> Option<DecodingKey> {
-        DecodingKey::from_jwk(self.set.find(kid)?).ok()
+    /// The keys a token of `kid` and `alg` may be signed with: the one of its `kid`, or with
+    /// none, each of its `alg` or of no `alg`.
+    fn of(&self, kid: Option<&str>, alg: Algorithm) -> Vec<DecodingKey> {
+        let alg = KeyAlgorithm::from(alg);
+        self.set
+            .keys
+            .iter()
+            .filter(|jwk| match kid {
+                Some(kid) => jwk.common.key_id.as_deref() == Some(kid),
+                None => jwk.common.key_algorithm.is_none_or(|of| of == alg),
+            })
+            .filter_map(|jwk| DecodingKey::from_jwk(jwk).ok())
+            .collect()
     }
+}
+
+/// The claims of `token`, if one of `keys` signed it and `validation` takes it: `Ok(None)` if
+/// none of them signed it, `Err` if one did but it is refused.
+fn verified(
+    token: &str,
+    keys: &[DecodingKey],
+    validation: &Validation,
+) -> Result<Option<Value>, ()> {
+    for key in keys {
+        match jsonwebtoken::decode::<Value>(token, key, validation) {
+            Ok(data) => return Ok(Some(data.claims)),
+            // The signature is checked before the claims: these say this key did not sign it.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::InvalidSignature
+                        | ErrorKind::InvalidAlgorithm
+                        | ErrorKind::InvalidKeyFormat
+                        | ErrorKind::InvalidEcdsaKey
+                        | ErrorKind::InvalidEddsaKey
+                        | ErrorKind::InvalidRsaKey(_)
+                ) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(None)
 }
 
 /// An issuer of JSON Web Tokens, and the keys it signs them with, fetched as a token needs
@@ -108,32 +152,32 @@ impl Issuer {
         ) {
             return None;
         }
-        let key = self.key(&header.kid?).await?;
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[audience]);
-        match jsonwebtoken::decode::<Value>(token, &key, &validation)
-            .ok()?
-            .claims
-        {
+        // Each is checked only where the token has it, unless it is required.
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.validate_nbf = true;
+        let (kid, alg) = (header.kid.as_deref(), header.alg);
+        let known = self.keys.read().await.of(kid, alg);
+        let claims = match verified(token, &known, &validation).ok()? {
+            Some(claims) => claims,
+            None => verified(token, &self.fetched(kid, alg).await, &validation).ok()??,
+        };
+        match claims {
             Value::Object(claims) => Some(claims),
             _ => None,
         }
     }
 
-    async fn key(&self, kid: &str) -> Option<DecodingKey> {
-        if let Some(key) = self.keys.read().await.key(kid) {
-            return Some(key);
-        }
+    /// The keys a token of `kid` and `alg` may be signed with, fetched again if they are due.
+    async fn fetched(&self, kid: Option<&str>, alg: Algorithm) -> Vec<DecodingKey> {
         // Fetched outside `keys`, so tokens of keys known are checked meanwhile.
         let _fetching = self.fetching.lock().await;
         {
             let keys = self.keys.read().await;
-            if let Some(key) = keys.key(kid) {
-                return Some(key);
-            }
             if Instant::now() < keys.due {
-                return None;
+                return keys.of(kid, alg);
             }
         }
         let fetched = self.fetch().await;
@@ -148,7 +192,7 @@ impl Issuer {
                 keys.due = Instant::now() + RETRY_AFTER;
             }
         }
-        keys.key(kid)
+        keys.of(kid, alg)
     }
 
     async fn fetch(&self) -> anyhow::Result<JwkSet> {
@@ -181,8 +225,21 @@ impl Issuer {
                 .redirect(reqwest::redirect::Policy::none())
                 .resolve_to_addrs(host, &addresses);
         }
-        let response = http.build()?.get(url).send().await?.error_for_status()?;
-        Ok(response.json().await?)
+        let mut response = http.build()?.get(url).send().await?.error_for_status()?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > LONGEST_DOCUMENT as u64)
+        {
+            bail!("it is longer than {LONGEST_DOCUMENT} bytes");
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > LONGEST_DOCUMENT {
+                bail!("it is longer than {LONGEST_DOCUMENT} bytes");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&body)?)
     }
 }
 
@@ -452,6 +509,109 @@ rABUOPQZw+SIzclThn/7Vcn7i0rAcmmlVj8sdMeJsFeMZ3CehtnTDGVK
             signed(issuer.into(), "node".into(), Some("exp")),
         ] {
             assert!(oidc.principal(&token).await.is_none(), "{token}");
+        }
+        task.abort();
+    }
+
+    /// A token the provider signed for the client is refused if it has no `exp`, `iss`, `aud`
+    /// or `sub`, or its `nbf` is to come; one with no `kid` is checked against the keys of its
+    /// `alg`.
+    #[tokio::test]
+    async fn a_token_without_a_claim_or_not_yet_valid_is_refused_and_one_without_kid_taken() {
+        let keys = json!({"keys": [{
+            "kty": "EC", "crv": "P-256", "kid": "k1", "alg": "ES256", "use": "sig", "x": X, "y": Y,
+        }]});
+        let served = axum::Router::new().route(
+            "/keys",
+            axum::routing::get(move || async move { keys.to_string() }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/keys", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, served).await });
+
+        let issuer = "https://gateway.example";
+        let oidc = Oidc::new(Config {
+            issuer: issuer.into(),
+            client_id: "node".into(),
+            username_claim: "sub".into(),
+            jwks_uri: Some(url),
+        });
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let key = EncodingKey::from_ec_pem(KEY.as_bytes()).unwrap();
+        let claims = json!({"iss": issuer, "aud": "node", "exp": now + 600, "sub": "agent"});
+        let signed = |kid: Option<&str>, claims: &Value| {
+            let mut header = Header::new(Algorithm::ES256);
+            header.kid = kid.map(str::to_owned);
+            jsonwebtoken::encode(&header, claims, &key).unwrap()
+        };
+
+        assert!(oidc.principal(&signed(Some("k1"), &claims)).await.is_some());
+        assert!(oidc.principal(&signed(None, &claims)).await.is_some());
+        for claim in ["exp", "iss", "aud", "sub"] {
+            let mut without = claims.clone();
+            without.as_object_mut().unwrap().remove(claim);
+            assert!(
+                oidc.principal(&signed(Some("k1"), &without))
+                    .await
+                    .is_none(),
+                "without {claim}"
+            );
+        }
+        let mut to_come = claims.clone();
+        to_come["nbf"] = json!(now + 600);
+        assert!(
+            oidc.principal(&signed(Some("k1"), &to_come))
+                .await
+                .is_none()
+        );
+        task.abort();
+    }
+
+    /// A key set longer than [`LONGEST_DOCUMENT`] is not read, whether it says its length or
+    /// not.
+    #[tokio::test]
+    async fn a_key_set_too_long_is_not_read() {
+        let long = format!(
+            r#"{{"keys": [], "padding": "{}"}}"#,
+            "x".repeat(LONGEST_DOCUMENT)
+        );
+        let streamed = long.clone();
+        let served = axum::Router::new()
+            .route(
+                "/said",
+                axum::routing::get(move || async move { long.clone() }),
+            )
+            .route(
+                "/streamed",
+                axum::routing::get(move || async move {
+                    let chunks = streamed
+                        .into_bytes()
+                        .chunks(4096)
+                        .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+                        .collect::<Vec<_>>();
+                    axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, served).await });
+
+        for path in ["said", "streamed"] {
+            let refused = Issuer::new(
+                "https://idp.example".into(),
+                Some(format!("{at}/{path}")),
+                None,
+            )
+            .fetch()
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("longer than"),
+                "{refused:#}"
+            );
         }
         task.abort();
     }

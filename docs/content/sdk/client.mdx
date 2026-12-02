@@ -248,6 +248,6 @@ A call that fails raises a [`VirtxError`](/docs/sdk/errors/) in Python, throws o
 | The client refuses to send a token in the clear | `connect` | The URL is `http://` to another machine. Put TLS in front of the server and use `https://`. |
 | `source` `transport` | Any call | The request or its response didn't get through: the connection failed, or the session ended. |
 | `no virtx-stdio release v… is published for …` | `spawn`, `ensure_virtx` | No server is published for this platform, such as an Intel Mac. Use VirtX cloud or a server of your own. |
-| `fetching …/virtx/releases/…` | `spawn`, `ensure_virtx` | Downloading the server failed. Check the network or proxy, set `VIRTX_DIST_URL` to a mirror, or point `VIRTX_STDIO` at a server you downloaded. |
+| `fetching …/virtx/releases/…` | `spawn`, `ensure_virtx` | Downloading the server failed, after a few tries if the failure looked brief. Check the network or proxy, set `VIRTX_DIST_URL` to a mirror, or point `VIRTX_STDIO` at a server you downloaded. |
 | `… does not match its SHA256SUMS` | `spawn`, `ensure_virtx` | The download came back changed, as a proxy may do. Try again, or set `VIRTX_STDIO`. |
 | `another fetch of virtx-stdio v… has held …` | `spawn`, `ensure_virtx` | Another program on this machine has been downloading the same server for five minutes. Wait for it, or stop it. |

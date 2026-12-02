@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khj809 <onsealeatang@gmail.com>
+Date: Wed, 2 Dec 2026 14:51:17 +0900
+Subject: unixstream: a frame the socket holds only part of is finished by a later read, not waited for
+
+## Why virtx needs it
+
+virtx hands the guest's virtio-net device one end of a socket pair and keeps the other, non-blocking, for its network stack (virtx-uvm/src/machine/net/link.rs), both with the host's default buffers.
+On a macOS host, a sandbox downloading fast lost its network for good within seconds to minutes: DNS, new connections and the downloads themselves stopped, and never came back.
+
+## What it changes
+
+The backend read a frame's first bytes without waiting, then the rest with a blocking recv(MSG_WAITALL).
+On macOS that recv takes nothing until the whole rest is buffered, when the rest fits the receive buffer (8 KiB for a Unix socket), and the peer may write only while 2 KiB of it is free.
+So once most of the buffer holds part of a frame's rest, less than 2 KiB is free and the rest is not all there, neither side moves again: the stack's writes fail with EAGAIN and it is never told the socket is writable, and the device's worker waits in recv.
+That one thread serves both of the device's queues, so the guest's own frames stop too.
+Linux hosts are not affected: there MSG_WAITALL frees the buffer as it copies, and the peer writes on.
+
+read_frame now keeps how much of a frame's length and of the frame it has read, reads only what the socket has, and returns NothingRead until the frame is whole, as the Windows backend does; the worker reads on at the socket's next readable event.
+The write path already never waits: it sends with MSG_DONTWAIT and finishes a partial write on a writable event.
+
+Four parallel downloads in a node:22 sandbox for 150 s, on an M-series Mac, with DNS and TCP probed every second:
+
+| | downloaded | network |
+| --- | --- | --- |
+| before | 115 MB | stopped 9 s in, for good |
+| after | 2.36 GB | answering throughout |
+
+## When it can go
+
+When upstream's unixstream backend reads a frame without blocking on the socket.
+---
+ src/devices/src/virtio/net/unixstream/mod.rs  | 86 +++++++++++++++++--
+ src/devices/src/virtio/net/unixstream/unix.rs | 42 +++------
+ 2 files changed, 89 insertions(+), 39 deletions(-)
+
+diff --git a/src/devices/src/virtio/net/unixstream/mod.rs b/src/devices/src/virtio/net/unixstream/mod.rs
+index 009710bf..1d265927 100644
+--- a/src/devices/src/virtio/net/unixstream/mod.rs
++++ b/src/devices/src/virtio/net/unixstream/mod.rs
+@@ -29,8 +29,13 @@ const FRAME_HEADER_LEN: usize = 4;
+ #[cfg(unix)]
+ pub struct Unixstream {
+     fd: OwnedFd,
++    // The frame length, as far as it has been read
++    frame_length_buf: [u8; FRAME_HEADER_LEN],
++    frame_length_read: usize,
+     // 0 when a frame length has not been read
+     expecting_frame_length: u32,
++    // How much of the expected frame has been read into the caller's buffer
++    frame_read: usize,
+     // 0 if last write is fully complete, otherwise the length that was written
+     last_partial_write_length: usize,
+ }
+@@ -45,9 +50,9 @@ impl Unixstream {
+     pub fn open(path: PathBuf) -> Result<Self, ConnectError> {
+         sys::open(path)
+     }
+-    /// Try to read until filling the whole slice.
+-    fn read_loop(&self, buf: &mut [u8], block_until_has_data: bool) -> Result<(), ReadError> {
+-        sys::read_loop(&self.fd, buf, block_until_has_data)
++    /// Read what the socket has, up to filling the slice, without blocking.
++    fn read_loop(fd: &OwnedFd, buf: &mut [u8]) -> Result<usize, ReadError> {
++        sys::read_loop(fd, buf)
+     }
+     fn write_loop(&mut self, buf: &[u8]) -> Result<(), WriteError> {
+         sys::write_loop(self, buf)
+@@ -56,18 +61,28 @@ impl Unixstream {
+ 
+ #[cfg(unix)]
+ impl NetBackend for Unixstream {
++    // A frame the socket holds only part of is kept, in the caller's buffer and in self, and
++    // finished by a later call: NothingRead until then. The worker never blocks on the socket.
+     fn read_frame(&mut self, buf: &mut [u8]) -> Result<usize, ReadError> {
+         if self.expecting_frame_length == 0 {
+-            self.expecting_frame_length = {
+-                let mut frame_length_buf = [0u8; FRAME_HEADER_LEN];
+-                self.read_loop(&mut frame_length_buf, false)?;
+-                u32::from_be_bytes(frame_length_buf)
+-            };
++            self.frame_length_read += Self::read_loop(
++                &self.fd,
++                &mut self.frame_length_buf[self.frame_length_read..],
++            )?;
++            if self.frame_length_read < FRAME_HEADER_LEN {
++                return Err(ReadError::NothingRead);
++            }
++            self.frame_length_read = 0;
++            self.expecting_frame_length = u32::from_be_bytes(self.frame_length_buf);
+         }
+         let hdr_len = write_virtio_net_hdr(buf);
+         let buf = &mut buf[hdr_len..];
+         let frame_length = self.expecting_frame_length as usize;
+-        self.read_loop(&mut buf[..frame_length], false)?;
++        self.frame_read += Self::read_loop(&self.fd, &mut buf[self.frame_read..frame_length])?;
++        if self.frame_read < frame_length {
++            return Err(ReadError::NothingRead);
++        }
++        self.frame_read = 0;
+         self.expecting_frame_length = 0;
+         log::trace!("Read eth frame from network proxy: {frame_length} bytes");
+         Ok(hdr_len + frame_length)
+@@ -159,3 +174,56 @@ impl NetBackend for Unixstream {
+         sys::read_frames_to_guest(self, mem, rx_queue)
+     }
+ }
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use crate::virtio::net::{MAX_BUFFER_SIZE, VNET_HDR_LEN};
++    use std::io::{ErrorKind, Write};
++    use std::os::unix::net::UnixStream;
++    use std::sync::mpsc;
++    use std::time::Duration;
++
++    // The peer writes as much as the socket takes between reads, in the same thread: a read
++    // that waits for the rest of a frame waits for good.
++    #[test]
++    fn a_frame_the_socket_holds_part_of_is_finished_by_a_later_read() {
++        let (done, finished) = mpsc::channel();
++        std::thread::spawn(move || {
++            let (ours, mut peer) = UnixStream::pair().unwrap();
++            peer.set_nonblocking(true).unwrap();
++            let mut stream = Unixstream::new(ours.into());
++
++            let lengths = [7000, 60, 65520, 1514, 6200, 8000];
++            let mut wire = Vec::new();
++            let mut frames = Vec::new();
++            for i in 0..64 {
++                let frame = vec![i as u8; lengths[i % lengths.len()]];
++                wire.extend_from_slice(&(frame.len() as u32).to_be_bytes());
++                wire.extend_from_slice(&frame);
++                frames.push(frame);
++            }
++
++            let mut written = 0;
++            let mut read = Vec::new();
++            let mut buf = vec![0u8; MAX_BUFFER_SIZE];
++            while read.len() < frames.len() {
++                match peer.write(&wire[written..]) {
++                    Ok(n) => written += n,
++                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
++                    Err(e) => panic!("{e}"),
++                }
++                match stream.read_frame(&mut buf) {
++                    Ok(len) => read.push(buf[VNET_HDR_LEN..len].to_vec()),
++                    Err(ReadError::NothingRead) => {}
++                    Err(e) => panic!("{e:?}"),
++                }
++            }
++            done.send(read == frames).unwrap();
++        });
++        let whole = finished
++            .recv_timeout(Duration::from_secs(60))
++            .expect("read_frame blocked on the socket");
++        assert!(whole, "the frames read are not the frames written");
++    }
++}
+diff --git a/src/devices/src/virtio/net/unixstream/unix.rs b/src/devices/src/virtio/net/unixstream/unix.rs
+index 7f36576f..856548de 100644
+--- a/src/devices/src/virtio/net/unixstream/unix.rs
++++ b/src/devices/src/virtio/net/unixstream/unix.rs
+@@ -24,7 +24,10 @@ pub(crate) fn create(fd: OwnedFd) -> Unixstream {
+ 
+     Unixstream {
+         fd,
++        frame_length_buf: [0; super::FRAME_HEADER_LEN],
++        frame_length_read: 0,
+         expecting_frame_length: 0,
++        frame_read: 0,
+         last_partial_write_length: 0,
+     }
+ }
+@@ -52,54 +55,33 @@ pub(crate) fn open(path: PathBuf) -> Result<Unixstream, ConnectError> {
+ 
+     Ok(Unixstream {
+         fd,
++        frame_length_buf: [0; super::FRAME_HEADER_LEN],
++        frame_length_read: 0,
+         expecting_frame_length: 0,
++        frame_read: 0,
+         last_partial_write_length: 0,
+     })
+ }
+ 
+-pub(crate) fn read_loop(
+-    fd: &OwnedFd,
+-    buf: &mut [u8],
+-    block_until_has_data: bool,
+-) -> Result<(), ReadError> {
++pub(crate) fn read_loop(fd: &OwnedFd, buf: &mut [u8]) -> Result<usize, ReadError> {
+     let mut bytes_read = 0;
+     #[cfg(target_os = "linux")]
+     let flags = MsgFlags::MSG_DONTWAIT | MsgFlags::MSG_NOSIGNAL;
+     #[cfg(target_os = "macos")]
+     let flags = MsgFlags::MSG_DONTWAIT;
+ 
+-    if !block_until_has_data {
+-        match recv(fd.as_raw_fd(), buf, flags) {
+-            Ok(size) => bytes_read += size,
+-            #[allow(unreachable_patterns)]
+-            Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
+-                return Err(ReadError::NothingRead);
+-            }
+-            Err(e) => return Err(ReadError::Internal(e)),
+-        }
+-    }
+-
+-    #[cfg(target_os = "linux")]
+-    let flags = MsgFlags::MSG_WAITALL | MsgFlags::MSG_NOSIGNAL;
+-    #[cfg(target_os = "macos")]
+-    let flags = MsgFlags::MSG_WAITALL;
+-
+     while bytes_read < buf.len() {
+         match recv(fd.as_raw_fd(), &mut buf[bytes_read..], flags) {
++            // The peer closed its end: the worker hears it as a hang-up.
++            Ok(0) => break,
++            Ok(size) => bytes_read += size,
+             #[allow(unreachable_patterns)]
+-            Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
+-                log::warn!("read_loop: unexpected EAGAIN/EWOULDBLOCK on blocking socket");
+-                continue;
+-            }
++            Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => break,
+             Err(e) => return Err(ReadError::Internal(e)),
+-            Ok(size) => {
+-                bytes_read += size;
+-                //log::trace!("proxy recv {}/{}", bytes_read, buf.len());
+-            }
+         }
+     }
+ 
+-    Ok(())
++    Ok(bytes_read)
+ }
+ 
+ pub(crate) fn write_loop(stream: &mut Unixstream, buf: &[u8]) -> Result<(), WriteError> {

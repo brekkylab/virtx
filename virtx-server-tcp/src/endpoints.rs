@@ -2065,9 +2065,14 @@ fn unread_path(rejection: &axum::extract::rejection::PathRejection) -> String {
     }
 }
 
-/// `request` read as a `T`; refused naming the member that does not read and what it takes.
+/// `request` read as a `T`; refused naming the member that does not read and what it takes, or
+/// one it does not know.
 fn body<T: DeserializeOwned>(request: &Bytes) -> Result<T, Refused> {
-    from_body(request).map_err(invalid)
+    let args = from_body(request).map_err(invalid)?;
+    match virtx_core::unknown_member::<T>(request) {
+        Some(member) => Err(invalid(format!("{member}: not a member"))),
+        None => Ok(args),
+    }
 }
 
 /// `value` as a JSON body.

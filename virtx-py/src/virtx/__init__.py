@@ -62,6 +62,7 @@ from .job import LogEntry, StartedJob, Truncated
 from .package import (
     AppClient,
     JwtAccess,
+    OtherAccess,
     Package,
     PackageAccess,
     PackageLimits,
@@ -124,6 +125,7 @@ __all__ = [
     "MountType",
     "NotionSource",
     "OnedriveSource",
+    "OtherAccess",
     "Output",
     "Package",
     "PackageAccess",

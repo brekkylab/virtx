@@ -453,6 +453,11 @@ export type PackageAccess = {
   claims?: Record<string, unknown>
 }
 
+/** A way in of a type this client does not know, by its type alone: one a newer server answers. */
+export interface OtherAccess {
+  type: string
+}
+
 /** How many sandboxes made of a package by those its access lets in may live at once: all of theirs, and each subject's. */
 export interface PackageLimits {
   sandboxes?: number
@@ -478,7 +483,7 @@ export interface PackageInfo {
   /** What each sandbox made of it is made with, as the wire has it. */
   sandbox: Record<string, unknown>
   max?: SandboxResizeOptions
-  access: PackageAccess[]
+  access: (PackageAccess | OtherAccess)[]
   origins: string[]
   limits?: PackageLimits
 }
@@ -490,7 +495,7 @@ export class Package implements PackageInfo {
   name: string
   sandbox: Record<string, unknown>
   max?: SandboxResizeOptions
-  access: PackageAccess[]
+  access: (PackageAccess | OtherAccess)[]
   origins: string[]
   limits?: PackageLimits
   /** A sandbox made of it, named `name` where one is given. */

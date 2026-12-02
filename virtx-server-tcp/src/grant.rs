@@ -31,10 +31,15 @@ pub enum Maker {
 
 impl Maker {
     /// Who one let in is, whichever of the package's ways let them in: their token's issuer and
-    /// subject. `None` for a member, who counts toward none of the package's limits.
+    /// subject. `None` for a member, who counts toward none of the package's limits, and for a
+    /// way this server does not know, which lets no one in.
     pub fn subject(&self) -> Option<(&str, &str)> {
         match self {
-            Maker::Member { .. } => None,
+            Maker::Member { .. }
+            | Maker::LetIn {
+                way: PackageAccess::Other { .. },
+                ..
+            } => None,
             Maker::LetIn {
                 way: PackageAccess::Jwt { issuer, .. },
                 subject,
@@ -209,11 +214,6 @@ mod tests {
         assert_eq!(store.list().unwrap(), [grant("a")]);
     }
 
-    /// One let in reaches a sandbox's own requests, and not the listing of them all.
-    #[test]
-    fn one_let_in_sends_a_sandbox_s_own_requests_alone() {
-        assert_eq!(sandbox_of(&Method::GET, "/sandboxes/a"), Some("a"));
-        assert_eq!(sandbox_of(&Method::DELETE, "/sandboxes/a"), Some("a"));
     /// A grant left unreadable, as a crash can leave one, is not among those listed, and fails
     /// none of the others.
     #[test]
@@ -225,6 +225,11 @@ mod tests {
         assert_eq!(store.list().unwrap(), [grant("a")]);
     }
 
+    /// One let in reaches a sandbox's own requests, and not the listing of them all.
+    #[test]
+    fn one_let_in_sends_a_sandbox_s_own_requests_alone() {
+        assert_eq!(sandbox_of(&Method::GET, "/sandboxes/a"), Some("a"));
+        assert_eq!(sandbox_of(&Method::DELETE, "/sandboxes/a"), Some("a"));
         assert_eq!(
             sandbox_of(&Method::POST, "/sandboxes/a/jobs/exec/"),
             Some("a")

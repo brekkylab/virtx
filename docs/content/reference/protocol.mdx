@@ -536,7 +536,7 @@ A server that takes no [credentials](#authentication), such as one over [stdio](
 
 #### Access
 
-Each way in is an object with a `type`, of which there is one:
+Each way in is an object with a `type`, of which there is one. A later version of this protocol may add a type; a client keeps one it does not know by its `type` alone, and a server refuses one it does not take with `400`, `invalid`.
 
 - `{"type": "jwt", "issuer", "audience", "jwks"?, "claims"?}` lets in a request whose `Authorization: Bearer` is a JSON Web Token (RFC 7519) `issuer` signed: its `iss` is `issuer`, its `aud` is or holds `audience`, it has a `sub`, its `exp` has not passed and its `nbf`, where it has one, has, and each member `claims` names, an object of claims, equals the value given there. Its subject is the token's `sub`, of that issuer: two issuers' tokens of the same `sub` are two subjects.
 

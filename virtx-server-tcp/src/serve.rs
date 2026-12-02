@@ -1480,6 +1480,7 @@ mod tests {
         let served = Served::spawn("unread").await;
         let image = r#""image": {"type": "tag", "tag": "alpine"}"#;
         let ports = format!(r#"{{{image}, "ports": ["5900"]}}"#);
+        let limits = format!(r#"{{"sandbox": {{{image}}}, "limits": {{"per_subjet": 1}}}}"#);
         for (method, path, body, said) in [
             (
                 "POST",
@@ -1515,7 +1516,7 @@ mod tests {
                 "PATCH",
                 "sandboxes/nobody",
                 r#"{"cpus": 2}"#,
-                "cpus: not a member; the members are `vcpus`, `memory_mib`, `disk_gib`",
+                "cpus: not a member",
             ),
             (
                 "POST",
@@ -1528,6 +1529,12 @@ mod tests {
                 "sandboxes/",
                 &ports,
                 r#"ports[0]: a whole number from 0 to 65535, or {"port", "on"?, "label"?}, not "5900""#,
+            ),
+            (
+                "PUT",
+                "packages/app",
+                &limits,
+                "limits.per_subjet: not a member",
             ),
             (
                 "GET",

@@ -1,7 +1,9 @@
 //! Packages: what one is, as the server answers it, what keeping one takes, and what making a
 //! sandbox of one takes.
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::sandbox::{PortSpec, SandboxCreateArgs, SandboxResizeArgs};
@@ -119,8 +121,10 @@ impl PackagePutArgs {
 
 /// A way in to make a sandbox of a package, and reach it after, for one who is no member of its
 /// project. Each request they send carries the token it takes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+///
+/// As JSON, an object of its `type` and its members, read past a member it does not know, as
+/// [`unknown_member`](crate::unknown_member) says.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackageAccess {
     /// A request whose bearer token is a JSON Web Token `issuer` signed for `audience`: its
     /// subject is the token's `sub`, of that issuer.
@@ -133,18 +137,105 @@ pub enum PackageAccess {
 
         /// Where the issuer's keys are, as a JWK Set, for an issuer with no OpenID Connect
         /// discovery document.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         jwks: Option<String>,
 
         /// Claims the token carries, each equal to the value here.
-        #[serde(default, skip_serializing_if = "Map::is_empty")]
         claims: Map<String, Value>,
+    },
+
+    /// A way in of a type this client does not know, by its type alone: one a newer server
+    /// answers. A server refuses one it is sent.
+    Other {
+        /// Its `type`.
+        kind: String,
     },
 }
 
+impl Serialize for PackageAccess {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        match self {
+            PackageAccess::Jwt {
+                issuer,
+                audience,
+                jwks,
+                claims,
+            } => {
+                map.serialize_entry("type", "jwt")?;
+                map.serialize_entry("issuer", issuer)?;
+                map.serialize_entry("audience", audience)?;
+                if let Some(jwks) = jwks {
+                    map.serialize_entry("jwks", jwks)?;
+                }
+                if !claims.is_empty() {
+                    map.serialize_entry("claims", claims)?;
+                }
+            }
+            PackageAccess::Other { kind } => map.serialize_entry("type", kind)?,
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for PackageAccess {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Read member by member, not whole before its `type` as a tagged enum is, so a member
+        // passed over is passed over where `unknown_member` sees it.
+        struct Way;
+
+        impl<'de> Visitor<'de> for Way {
+            type Value = PackageAccess;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(r#"{"type", ...}"#)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PackageAccess, A::Error> {
+                fn once<'de, A: MapAccess<'de>, T: Deserialize<'de>>(
+                    map: &mut A,
+                    slot: &mut Option<T>,
+                    name: &'static str,
+                ) -> Result<(), A::Error> {
+                    if slot.is_some() {
+                        return Err(de::Error::duplicate_field(name));
+                    }
+                    *slot = Some(map.next_value()?);
+                    Ok(())
+                }
+                let mut kind: Option<String> = None;
+                let mut issuer: Option<String> = None;
+                let mut audience: Option<String> = None;
+                let mut jwks: Option<Option<String>> = None;
+                let mut claims: Option<Map<String, Value>> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => once(&mut map, &mut kind, "type")?,
+                        "issuer" => once(&mut map, &mut issuer, "issuer")?,
+                        "audience" => once(&mut map, &mut audience, "audience")?,
+                        "jwks" => once(&mut map, &mut jwks, "jwks")?,
+                        "claims" => once(&mut map, &mut claims, "claims")?,
+                        _ => drop(map.next_value::<IgnoredAny>()?),
+                    }
+                }
+                match kind.ok_or_else(|| de::Error::missing_field("type"))? {
+                    kind if kind == "jwt" => Ok(PackageAccess::Jwt {
+                        issuer: issuer.ok_or_else(|| de::Error::missing_field("issuer"))?,
+                        audience: audience.ok_or_else(|| de::Error::missing_field("audience"))?,
+                        jwks: jwks.flatten(),
+                        claims: claims.unwrap_or_default(),
+                    }),
+                    kind => Ok(PackageAccess::Other { kind }),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(Way)
+    }
+}
+
 /// How many sandboxes made of a package by those its access lets in may live at once.
+/// Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PackageLimits {
     /// All of theirs together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,12 +299,35 @@ mod tests {
             "claims": {"repository": "owner/app"},
         }))
         .unwrap();
-        let PackageAccess::Jwt { jwks, claims, .. } = &jwt;
+        let PackageAccess::Jwt { jwks, claims, .. } = &jwt else {
+            panic!("{jwt:?}");
+        };
         assert_eq!((jwks, &claims["repository"]), (&None, &json!("owner/app")));
-        assert!(serde_json::from_value::<PackageAccess>(json!({"type": "public"})).is_err());
-        let unknown = json!({"type": "jwt", "issuer": "https://idp.example", "audience": "app",
-            "subject": "alice"});
-        assert!(serde_json::from_value::<PackageAccess>(unknown).is_err());
+        assert_eq!(
+            serde_json::to_value(&jwt).unwrap(),
+            json!({"type": "jwt", "issuer": "https://idp.example", "audience": "app",
+                "claims": {"repository": "owner/app"}})
+        );
+        let missing = json!({"type": "jwt", "issuer": "https://idp.example"});
+        assert!(serde_json::from_value::<PackageAccess>(missing).is_err());
+        assert!(serde_json::from_value::<PackageAccess>(json!({"issuer": "i"})).is_err());
+    }
+
+    /// A way in of a type a newer server takes is read by its type alone, and written so.
+    #[test]
+    fn a_way_in_of_a_type_unknown_is_read_by_its_type() {
+        let public: PackageAccess =
+            serde_json::from_value(json!({"type": "public", "realm": "r"})).unwrap();
+        assert_eq!(
+            public,
+            PackageAccess::Other {
+                kind: "public".into()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&public).unwrap(),
+            json!({"type": "public"})
+        );
     }
 
     #[test]
@@ -224,5 +338,30 @@ mod tests {
         });
         let package: Package = serde_json::from_value(value).unwrap();
         assert_eq!(package.sandbox, SandboxCreateArgs::new("app:1"));
+    }
+
+    /// So is a member inside it: of its sandbox, a volume, a port, its `max`, a way in or its
+    /// `limits`.
+    #[test]
+    fn a_package_is_read_past_members_it_does_not_know_inside_it() {
+        let value = json!({
+            "id": "p", "name": "app",
+            "sandbox": {"image": {"type": "tag", "tag": "app:1"}, "cell": "c1",
+                "volumes": [{"volume": "v", "path": "/v", "readonly": true, "cache": "on"}],
+                "ports": [{"port": 8000, "scheme": "h2"}]},
+            "max": {"vcpus": 4, "gpus": 1},
+            "access": [{"type": "jwt", "issuer": "https://idp.example", "audience": "app",
+                "leeway": 30}],
+            "origins": [],
+            "limits": {"sandboxes": 10, "per_ip": 2},
+        });
+        let package: Package = serde_json::from_value(value).unwrap();
+        let sandbox = SandboxCreateArgs::new("app:1")
+            .readonly_volume("v", "/v")
+            .port(8000);
+        assert_eq!(package.sandbox, sandbox);
+        assert_eq!(package.max, Some(SandboxResizeArgs::default().vcpus(4)));
+        assert_eq!(package.limits.unwrap().sandboxes, Some(10));
+        assert!(matches!(package.access[0], PackageAccess::Jwt { .. }));
     }
 }

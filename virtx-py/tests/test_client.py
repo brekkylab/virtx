@@ -24,6 +24,20 @@ def test_a_second_library_is_refused() -> None:
     assert virtx.library_path() is not None
 
 
+def test_a_package_is_read_past_a_way_in_or_a_limit_it_does_not_know() -> None:
+    answered = {
+        "id": "p",
+        "name": "app",
+        "sandbox": {"image": {"type": "tag", "tag": ALPINE}},
+        "access": [{"type": "public"}],
+        "origins": [],
+        "limits": {"sandboxes": 2, "per_ip": 1},
+    }
+    package = virtx.Package.from_dict(None, answered)  # type: ignore[arg-type]
+    assert package.access == [virtx.OtherAccess("public")]
+    assert package.limits == virtx.PackageLimits(sandboxes=2)
+
+
 def test_an_image_is_named_by_its_spelling() -> None:
     digest = "sha256:" + "0" * 64
     assert virtx.image_name(digest) == virtx.ImageDigest(digest)

@@ -37,12 +37,26 @@ class JwtAccess:
         return value
 
 
-PackageAccess = JwtAccess
+@dataclass(frozen=True)
+class OtherAccess:
+    """A way in of a type this client does not know, by its type alone: one a newer server
+    answers. A server refuses one it is sent."""
+
+    type: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """As the wire has it."""
+        return {"type": self.type}
+
+
+PackageAccess = JwtAccess | OtherAccess
 """A way in to make a sandbox of a package, and reach it after, for one who is no member of its
 project."""
 
 
 def _access(value: Mapping[str, Any]) -> PackageAccess:
+    if value["type"] != "jwt":
+        return OtherAccess(value["type"])
     return JwtAccess(value["issuer"], value["audience"], value.get("jwks"), value.get("claims", {}))
 
 
@@ -92,7 +106,9 @@ class Package:
             value.get("max"),
             [_access(way) for way in value.get("access", ())],
             list(value.get("origins", ())),
-            PackageLimits(**limits) if limits is not None else None,
+            PackageLimits(limits.get("sandboxes"), limits.get("per_subject"))
+            if limits is not None
+            else None,
         )
 
     async def create_sandbox(

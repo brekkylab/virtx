@@ -1012,6 +1012,10 @@ async fn package_sandbox_create(
 ) -> Answer {
     let by_id = (named.split_once('.')).and_then(|(project, _)| project.parse::<ProjectId>().ok());
     let home = match by_id {
+        // A project not here is given no home.
+        Some(project) if host.store().read(&project).map_err(internal)?.is_none() => {
+            return Err(not_found(format!("no package here is {named}")));
+        }
         Some(project) => host
             .home_of(&project)
             .map_err(|e| internal(format!("making project {project}'s home: {e:#}")))?
@@ -1020,10 +1024,6 @@ async fn package_sandbox_create(
     };
     let package = home.packages.get(&named)?;
     let package = package.ok_or_else(|| not_found(format!("no package here is {named}")))?;
-        // A project not here is given no home.
-        Some(project) if host.store().read(&project).map_err(internal)?.is_none() => {
-            return Err(not_found(format!("no package here is {named}")));
-        }
     let args: PackageSandboxCreateArgs = body(&request)?;
     let made = virtx_uvm::package_sandbox_args(&package, args)?;
     let sandbox = home.create(made).await?;
@@ -1304,9 +1304,14 @@ fn unread_path(rejection: &axum::extract::rejection::PathRejection) -> String {
     }
 }
 
-/// `request` read as a `T`; refused naming the member that does not read and what it takes.
+/// `request` read as a `T`; refused naming the member that does not read and what it takes, or
+/// one it does not know.
 fn body<T: DeserializeOwned>(request: &Bytes) -> Result<T, Refused> {
-    from_body(request).map_err(invalid)
+    let args = from_body(request).map_err(invalid)?;
+    match virtx_core::unknown_member::<T>(request) {
+        Some(member) => Err(invalid(format!("{member}: not a member"))),
+        None => Ok(args),
+    }
 }
 
 /// `value` as a JSON body.

@@ -30,6 +30,7 @@ mod package;
 mod port_forward;
 mod project;
 mod sandbox;
+mod unknown;
 mod volume;
 #[cfg(feature = "client")]
 mod warning;
@@ -50,4 +51,5 @@ pub use package::*;
 pub use port_forward::{ForwardError, PortForwarder, PortForwarderArgs};
 pub use project::*;
 pub use sandbox::*;
+pub use unknown::unknown_member;
 pub use volume::*;

@@ -261,7 +261,15 @@ fn check(args: &PackagePutArgs, vm: &[OsString]) -> Result<(), SandboxError> {
             mount.volume
         ));
     }
-    for PackageAccess::Jwt { issuer, jwks, .. } in &args.access {
+    for way in &args.access {
+        let (issuer, jwks) = match way {
+            PackageAccess::Jwt { issuer, jwks, .. } => (issuer, jwks),
+            PackageAccess::Other { kind } => {
+                return invalid(format!(
+                    "access: type {kind:?} is no way in here; one is \"jwt\""
+                ));
+            }
+        };
         for (name, url) in [("issuer", Some(issuer)), ("jwks", jwks.as_ref())] {
             if let Some(url) = url
                 && !is_https(url)
@@ -404,6 +412,10 @@ mod tests {
             claims: Default::default(),
         };
         assert!(refused("app", args("app:1").access(plain)).starts_with("access: issuer"));
+        let public = PackageAccess::Other {
+            kind: "public".into(),
+        };
+        assert!(refused("app", args("app:1").access(public)).starts_with("access: type"));
         let local = PackageAccess::Jwt {
             issuer: "https://idp.example".into(),
             audience: "app".into(),
@@ -435,6 +447,9 @@ mod tests {
         assert!(
             refused("app", args("app:1").origin("https://app.example/")).starts_with("origins:")
         );
+        assert!(
+            refused("app", args("app:1").origin("https://App.example")).starts_with("origins:")
+        );
     }
 
     /// A sandbox of a package is made of its sandbox, named as asked, with the ports on local
@@ -447,9 +462,6 @@ mod tests {
         let store = Store::new(root.path()).unwrap();
         let args = PackagePutArgs::new(SandboxCreateArgs::new("app:1").port(8000));
         let (package, _) = store.steady().put("app", args, &[], || "p".into()).unwrap();
-        assert!(
-            refused("app", args("app:1").origin("https://App.example")).starts_with("origins:")
-        );
         let asked = PackageSandboxCreateArgs::default()
             .name("dev")
             .port(PortSpec::new(5037).on(PortSide::Local));

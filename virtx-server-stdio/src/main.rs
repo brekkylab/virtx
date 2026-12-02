@@ -1641,7 +1641,7 @@ mod tests {
                 "PATCH",
                 "/sandboxes/nobody",
                 r#"{"cpus": 2}"#,
-                "cpus: not a member; the members are `vcpus`, `memory_mib`, `disk_gib`",
+                "cpus: not a member",
             ),
             (
                 "POST",

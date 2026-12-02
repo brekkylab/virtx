@@ -356,7 +356,10 @@ impl Access {
                     audience,
                     jwks,
                     ..
-                } = way;
+                } = way
+                else {
+                    continue;
+                };
                 let issuer = self.issuer(issuer, jwks.as_deref());
                 let Some(carried) = issuer.claims(token, audience).await else {
                     continue;
@@ -381,7 +384,10 @@ impl Access {
             audience,
             jwks,
             ..
-        } = way;
+        } = way
+        else {
+            return None;
+        };
         let issuer = self.issuer(issuer, jwks.as_deref());
         subject_of(way, &issuer.claims(token, audience).await?)
     }
@@ -538,7 +544,9 @@ fn subject_of(
     way: &PackageAccess,
     carried: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<String> {
-    let PackageAccess::Jwt { claims, .. } = way;
+    let PackageAccess::Jwt { claims, .. } = way else {
+        return None;
+    };
     let theirs = claims
         .iter()
         .all(|(name, value)| carried.get(name) == Some(value));

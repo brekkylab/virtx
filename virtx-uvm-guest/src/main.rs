@@ -1448,6 +1448,11 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_directory_behind_empty_parts_is_not_found() {
+        assert_eq!(shown("//proc/1"), Err(IoFailure::NotFound));
+    }
+
+    #[test]
     fn a_hidden_name_below_the_top_level_is_shown() {
         assert_eq!(shown("/data/proc").unwrap(), PathBuf::from("/data/proc"));
     }

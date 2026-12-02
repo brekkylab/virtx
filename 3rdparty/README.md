@@ -4,6 +4,7 @@ The projects virtx's server is built on that virtx changes.
 None is a fork: each is upstream's own repository, a submodule pinned to a commit, and each change of ours is a patch in [`_patches/`](_patches/), under the project's name, applied in order to that commit.
 A project virtx comes to change is taken the same way.
 The guest kernel, libkrunfw, is the one with no submodule: [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) clones upstream's tag, which it pins, and applies the patches to that clone.
+Its patches are made and taken out as below, with a clone of the pinned tag in place of the submodule and `cargo xtask build kernel` in place of `init`; with its last patch gone it is still built from that tag, since it ships no DLL for Windows.
 
 | Project | Its patches | Where they are applied |
 | --- | --- | --- |

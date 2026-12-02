@@ -6,7 +6,7 @@ Subject: unixstream: a frame the socket holds only part of is finished by a late
 ## Why virtx needs it
 
 virtx hands the guest's virtio-net device one end of a socket pair and keeps the other, non-blocking, for its network stack (virtx-uvm/src/machine/net/link.rs), both with the host's default buffers.
-On a macOS host, a sandbox downloading fast lost its network for good within seconds to minutes: DNS, new connections and the downloads themselves stopped, and never came back.
+On a macOS host, a sandbox downloading fast lost its network for good: DNS, new connections and the downloads themselves stopped, and never came back.
 
 ## What it changes
 
@@ -18,13 +18,6 @@ Linux hosts are not affected: there MSG_WAITALL frees the buffer as it copies, a
 
 read_frame now keeps how much of a frame's length and of the frame it has read, reads only what the socket has, and returns NothingRead until the frame is whole, as the Windows backend does; the worker reads on at the socket's next readable event.
 The write path already never waits: it sends with MSG_DONTWAIT and finishes a partial write on a writable event.
-
-Four parallel downloads in a node:22 sandbox for 150 s, on an M-series Mac, with DNS and TCP probed every second:
-
-| | downloaded | network |
-| --- | --- | --- |
-| before | 115 MB | stopped 9 s in, for good |
-| after | 2.36 GB | answering throughout |
 
 ## When it can go
 

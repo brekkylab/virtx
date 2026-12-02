@@ -120,7 +120,8 @@ impl Grants {
         }
     }
 
-    /// Every grant here, by its sandbox's id. One taken away as they are read is not among them.
+    /// Every grant here, by its sandbox's id. One taken away as they are read, or left
+    /// unreadable, is not among them.
     pub fn list(&self) -> io::Result<Vec<Grant>> {
         let mut grants: Vec<Grant> = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
@@ -133,7 +134,10 @@ impl Grants {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     read => read?,
                 };
-                grants.push(serde_json::from_slice(&json).map_err(io::Error::other)?);
+                match serde_json::from_slice(&json) {
+                    Ok(grant) => grants.push(grant),
+                    Err(e) => eprintln!("reading grant {}: {e}", path.display()),
+                }
             }
         }
         grants.sort_by(|a, b| a.sandbox.cmp(&b.sandbox));
@@ -210,6 +214,17 @@ mod tests {
     fn one_let_in_sends_a_sandbox_s_own_requests_alone() {
         assert_eq!(sandbox_of(&Method::GET, "/sandboxes/a"), Some("a"));
         assert_eq!(sandbox_of(&Method::DELETE, "/sandboxes/a"), Some("a"));
+    /// A grant left unreadable, as a crash can leave one, is not among those listed, and fails
+    /// none of the others.
+    #[test]
+    fn a_grant_left_unreadable_is_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Grants::new(root.path()).unwrap();
+        store.keep(&grant("a")).unwrap();
+        fs::write(store.dir.join("b.json"), "").unwrap();
+        assert_eq!(store.list().unwrap(), [grant("a")]);
+    }
+
         assert_eq!(
             sandbox_of(&Method::POST, "/sandboxes/a/jobs/exec/"),
             Some("a")

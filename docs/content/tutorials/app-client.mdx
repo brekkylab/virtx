@@ -281,9 +281,9 @@ A member of the project finds every sandbox made of the package with `Package.li
 
 2. **`404`, `not_found`, from `create`**
 
-   **Cause:** No package has that `id`.
+   **Cause:** The project has no package of that name, or no project has that id.
 
-   **Fix:** Check the `id` `put_package` answered. It stays the same when the package is replaced, but not when it is removed and kept again.
+   **Fix:** Check the project's id and the name the package was kept under with `put_package`.
 
 3. **`429`, `quota`, from `create`**
 

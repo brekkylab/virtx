@@ -510,7 +510,7 @@ A package is `{id, name, sandbox, max?, access, origins, limits?}`:
 - `max` is `{vcpus?, memory_mib?, disk_gib?}`: how large one `access` lets in may [resize](#resizing) a sandbox they made of it, each no less than what `sandbox` makes it, or `400`, `invalid`. One left out, or no `max`, holds them to the size the sandbox was made with.
 - `access` is who beside the project's members may make a sandbox of it, as [Access](#access) says: a list of ways in, any of which lets a request in. Without it, or empty, its members alone may.
   With any, a volume `sandbox` mounts writable is refused with `400`, `invalid`: each sandbox made of it would write the one volume, whoever made it.
-- `origins` are the [origins](#origin) a web page may make a sandbox of it from, and reach that sandbox from, beside those the server allows itself: each a scheme, host and port, as `https://app.example`.
+- `origins` are the [origins](#origin) a web page may make a sandbox of it from, and reach that sandbox from, beside those the server allows itself: each a scheme, host and port in lower case, as a browser sends them, such as `https://app.example`.
 - `limits` is `{sandboxes?, per_subject?}`: how many sandboxes made of it by those `access` lets in may live at once, all of them and each subject's. A `POST` past either is refused with `429`, `quota`, its `reason` `sandboxes`, as [Refused for now](#refused-for-now) says. Without one, that is the server's to limit.
 
 `PUT` makes a package, answered `201`, or replaces one in whole, `200`, and is refused for an image or a volume the project has none of, as a sandbox's `POST` is.

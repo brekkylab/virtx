@@ -272,7 +272,7 @@ fn check(args: &PackagePutArgs, vm: &[OsString]) -> Result<(), SandboxError> {
     }
     if let Some(origin) = args.origins.iter().find(|origin| !is_origin(origin)) {
         return invalid(format!(
-            "origins: {origin:?} is no origin: a scheme, a host and a port, as https://app.example"
+            "origins: {origin:?} is no origin: a scheme, a host and a port in lower case, as https://app.example"
         ));
     }
     Ok(())
@@ -300,8 +300,8 @@ fn is_https(url: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
-/// Whether `origin` is one as `Origin` sends it: `http` or `https`, a host, and a port where it
-/// says one, with nothing after.
+/// Whether `origin` is one as `Origin` sends it: `http` or `https`, a host in lower case, and a
+/// port where it says one, with nothing after.
 fn is_origin(origin: &str) -> bool {
     let Some(host) = origin
         .strip_prefix("https://")
@@ -312,7 +312,7 @@ fn is_origin(origin: &str) -> bool {
     !host.is_empty()
         && host
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-:[]".contains(&b))
 }
 
 fn read(path: &Path) -> Result<Package, SandboxError> {
@@ -447,6 +447,9 @@ mod tests {
         let store = Store::new(root.path()).unwrap();
         let args = PackagePutArgs::new(SandboxCreateArgs::new("app:1").port(8000));
         let (package, _) = store.steady().put("app", args, &[], || "p".into()).unwrap();
+        assert!(
+            refused("app", args("app:1").origin("https://App.example")).starts_with("origins:")
+        );
         let asked = PackageSandboxCreateArgs::default()
             .name("dev")
             .port(PortSpec::new(5037).on(PortSide::Local));

@@ -168,8 +168,13 @@ test('a package is kept, makes a sandbox, and is removed', async () => {
     assert.equal((await client.getPackage(pkg.id)).name, name)
     assert.ok((await client.listPackage()).some((kept) => kept.id === pkg.id))
 
-    const made = await pkg.createSandbox({ name: unique('of-package') })
+    const adb = { port: 5037, on: 'local' }
+    const made = await pkg.createSandbox({ name: unique('of-package'), ports: [adb] })
     assert.ok(made instanceof virtx.Sandbox)
+    assert.deepEqual(
+      made.ports.map(({ port, on }) => [port, on]),
+      [[5037, 'local']],
+    )
     await made.remove()
     await pkg.remove()
     await assert.rejects(client.getPackage(pkg.id), { status: 404 })
@@ -186,7 +191,9 @@ test('an app client reaches the sandbox a package lets it make', async () => {
     const members = await client.putPackage(unique('members'), ALPINE)
     // An app names its package's project by the project's id.
     const { id: projectId } = await client.getProject(project)
-    await assert.rejects(virtx.AppClient.create(url, projectId, members.name), { status: 401 })
+    await assert.rejects(virtx.AppClient.create(url, projectId, members.name, null), {
+      status: 401,
+    })
     await members.remove()
 
     // The fixture's own issuer lets bob in, a member of another project.
@@ -197,9 +204,15 @@ test('an app client reaches the sandbox a package lets it make', async () => {
       ],
     })
     const bob = { type: 'bearer', token: JSON.parse(users).bob }
-    const app = await virtx.AppClient.create(url, projectId, pkg.name, bob)
+    const app = await virtx.AppClient.create(url, projectId, pkg.name, bob, {
+      ports: [{ port: 5037, on: 'local' }],
+    })
     const { id } = app.sandbox
     try {
+      assert.deepEqual(
+        app.sandbox.ports.map(({ port, on }) => [port, on]),
+        [[5037, 'local']],
+      )
       assert.equal(await app.sandbox.exec(['true']).complete(), 0)
     } finally {
       await app.close()

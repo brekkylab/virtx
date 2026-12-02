@@ -147,7 +147,7 @@ class AppClient:
         url: str,
         project: str,
         package: str,
-        auth: Auth | None = None,
+        auth: Auth | None,
         *,
         ports: Iterable[PortSpec] = (),
     ) -> AppClient:

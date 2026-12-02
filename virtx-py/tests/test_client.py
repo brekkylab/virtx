@@ -194,8 +194,10 @@ async def test_a_package_is_kept_makes_a_sandbox_and_is_removed(client: Client) 
     assert (await client.get_package(package.id)).name == name
     assert package.id in [kept.id for kept in await client.list_package()]
 
-    made = await package.create_sandbox(name=unique("of-package"))
+    adb = virtx.PortSpec(5037, on="local")
+    made = await package.create_sandbox(name=unique("of-package"), ports=[adb])
     assert isinstance(made, virtx.Sandbox)
+    assert [(port.port, port.on) for port in made.ports] == [(5037, "local")]
     await made.remove()
     await package.remove()
     with pytest.raises(VirtxError) as refused:
@@ -210,7 +212,7 @@ async def test_an_app_client_reaches_the_sandbox_a_package_lets_it_make(tcp_clie
     # An app names its package's project by the project's id.
     project = (await tcp_client.get_project(fixture("VIRTX_TEST_PROJECT"))).id
     with pytest.raises(VirtxError) as refused:
-        await virtx.AppClient.create(url, project, package.name)
+        await virtx.AppClient.create(url, project, package.name, None)
     assert refused.value.status == 401
     await package.remove()
 
@@ -221,7 +223,9 @@ async def test_an_app_client_reaches_the_sandbox_a_package_lets_it_make(tcp_clie
     access = virtx.JwtAccess(issuer, oidc["client_id"], jwks=f"{issuer}/keys")
     package = await tcp_client.put_package(unique("jwt"), ALPINE, access=[access])
     bob = BearerAuth(json.loads(fixture("VIRTX_TEST_USERS"))["bob"])
-    async with await virtx.AppClient.create(url, project, package.name, bob) as app:
+    adb = virtx.PortSpec(5037, on="local")
+    async with await virtx.AppClient.create(url, project, package.name, bob, ports=[adb]) as app:
+        assert [(port.port, port.on) for port in app.sandbox.ports] == [(5037, "local")]
         assert await app.sandbox.exec(["true"]).complete() == 0
         id = app.sandbox.id
     assert (await tcp_client.get_sandbox(id)).id == id, "closed, it stays"

@@ -1182,7 +1182,7 @@ class AppClient {
   // Make a sandbox of the package named `pkg` in the project `project`, by the project's id, on
   // the server at `url`, as `auth` lets in -- `{ type: 'bearer', token }` of the issuer its
   // access names, sent with every request from then on.
-  static create(url, project, pkg, auth = null, { ports } = {}) {
+  static create(url, project, pkg, auth, { ports } = {}) {
     const args = { package: pkg, ports }
     return AppClient._open(url, project, auth, 'virtx_client_create_package_sandbox', args)
   }

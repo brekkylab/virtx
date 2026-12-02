@@ -480,7 +480,7 @@ export interface PackageInfo {
   /** The id the server gave it, which names its project with it: what an app names it by. */
   id: string
   name: string
-  /** What each sandbox made of it is made with, as the wire has it. */
+  /** What each sandbox made of it is made with, its keys camelCased as `SandboxCreateOptions` has them. */
   sandbox: Record<string, unknown>
   max?: SandboxResizeOptions
   access: (PackageAccess | OtherAccess)[]
@@ -491,6 +491,8 @@ export interface PackageInfo {
 /** A package the server keeps, and the client that reaches it: what makes sandboxes of it. Dropping it leaves the package; `remove` removes it. */
 export class Package implements PackageInfo {
   private constructor()
+  /** The client its requests go through. */
+  readonly client: Client
   id: string
   name: string
   sandbox: Record<string, unknown>
@@ -536,7 +538,7 @@ export class AppClient {
     url: string,
     project: string,
     pkg: string,
-    auth?: Auth | null,
+    auth: Auth | null,
     options?: { ports?: PortSpec[] },
   ): Promise<AppClient>
   /**

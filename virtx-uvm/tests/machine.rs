@@ -2278,13 +2278,14 @@ async fn a_sandbox_s_port_on_local_is_reached_while_it_is_taken(home: Home) {
     close(sandbox).await;
 }
 
-/// A container engine in a sandbox adds its rules with the image's iptables, over nf_tables or
-/// legacy: Docker's masquerade, and its `addrtype` and `conntrack` matches.
+/// A container engine in a sandbox adds its rules with the image's iptables and ip6tables, over
+/// nf_tables or legacy: Docker's masquerade, and its `addrtype` and `conntrack` matches.
 async fn a_sandbox_s_iptables_adds_the_rules_a_container_engine_does(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let rules = "apk add --no-cache -q iptables iptables-legacy >/dev/null || exit 9
-        for t in iptables-nft iptables-legacy; do
-            $t -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE || exit 1
+        for t in iptables-nft iptables-legacy ip6tables-nft ip6tables-legacy; do
+            case $t in ip6*) net=fd00:dead::/64 ;; *) net=172.17.0.0/16 ;; esac
+            $t -t nat -A POSTROUTING -s $net ! -o docker0 -j MASQUERADE || exit 1
             $t -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j RETURN || exit 1
             $t -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
             echo $t
@@ -2292,7 +2293,15 @@ async fn a_sandbox_s_iptables_adds_the_rules_a_container_engine_does(home: Home)
     let (lines, code) = run(&sandbox, &["sh", "-c", rules], None).await.unwrap();
     assert_eq!(
         (lines, code),
-        (vec!["iptables-nft".into(), "iptables-legacy".into()], 0)
+        (
+            vec![
+                "iptables-nft".into(),
+                "iptables-legacy".into(),
+                "ip6tables-nft".into(),
+                "ip6tables-legacy".into(),
+            ],
+            0
+        )
     );
     close(sandbox).await;
 }

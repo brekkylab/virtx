@@ -62,7 +62,7 @@ WORK=/build/$LIBC
 # What the libraries are built into, and what of it goes to /alib.
 STAGE=$WORK/stage
 OUT=$WORK/out
-rm -rf "$WORK/src" "$STAGE" "$OUT"
+rm -rf "$WORK/src" "$WORK/x11" "$STAGE" "$OUT"
 mkdir -p "$WORK/sources" "$WORK/src" "$STAGE" "$OUT"
 
 # The X libraries are installed for their headers, and for the symbols Implib.so reads off them.
@@ -242,6 +242,18 @@ for lib in "$OUT"/*.so*; do
         echo "$lib needs $needed, which an image may not have" >&2
         exit 1
     fi
+done
+
+# Every window system's entry points, which a program linked against them looks up in this
+# loader before it starts, whichever window system it then runs on.
+exported=$(readelf --dyn-syms -W "$OUT/libvulkan.so.1" | awk '$7 != "UND" { sub(/@.*/, "", $8); print $8 }')
+for platform in Xcb Xlib Wayland; do
+    for sym in "vkCreate${platform}SurfaceKHR" "vkGetPhysicalDevice${platform}PresentationSupportKHR"; do
+        if ! printf '%s\n' "$exported" | grep -qx "$sym"; then
+            echo "$OUT/libvulkan.so.1 does not export $sym" >&2
+            exit 1
+        fi
+    done
 done
 
 rm -rf "/alib/$LIBC"

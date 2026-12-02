@@ -10,19 +10,19 @@ A trampoline that cannot load its library aborts, so a program presenting to X11
 
 ## What it changes
 
-The X11 WSI asks `alib_x11_load()`, which build-alib.sh links in beside the trampolines, to load them all before it first touches a connection: in wsi_x11_get_connection(), which every xcb path takes, and before XGetXCBConnection() in the two Xlib entry points.
-When one cannot be loaded, presentation support is refused and an Xlib surface is not made, and alib_x11_load() has said which library was missing.
+The X11 WSI asks `alib_x11_load()`, which build-alib.sh links in beside the trampolines, to load them all before it first calls into one: in vkCreateXcbSurfaceKHR() and vkCreateXlibSurfaceKHR(), in wsi_x11_get_connection(), which the presentation-support queries take, and before XGetXCBConnection() in the Xlib one.
+When one cannot be loaded, no X11 surface is made and presentation support is refused, and alib_x11_load() has said which library was missing. Its answer holds for the life of the process, so every path that needs a surface stops at the surface, and none meets a connection wsi_x11_get_connection() refused.
 So this patch goes only with those trampolines: without them nothing defines alib_x11_load().
 
 ## When it can go
 
-When /alib links its X libraries some other way.
+When /alib links its X libraries some other way. Nothing upstream replaces it: Mesa links its X libraries.
 ---
- src/vulkan/wsi/wsi_common_x11.c | 16 ++++++++++++++++
- 1 file changed, 16 insertions(+)
+ src/vulkan/wsi/wsi_common_x11.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
 
 diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
-index 0e53d9d..490167d 100644
+index 207d50c9..cad56c03 100644
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
 @@ -419,6 +419,13 @@ wsi_x11_check_for_dri3(struct wsi_x11_connection *wsi_conn)
@@ -59,7 +59,17 @@ index 0e53d9d..490167d 100644
     return wsi_GetPhysicalDeviceXcbPresentationSupportKHR(physicalDevice,
                                                           queueFamilyIndex,
                                                           XGetXCBConnection(dpy),
-@@ -1173,6 +1186,9 @@ wsi_CreateXlibSurfaceKHR(VkInstance _instance,
+@@ -1141,6 +1154,9 @@ wsi_CreateXcbSurfaceKHR(VkInstance _instance,
+ 
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR);
+ 
++   if (!alib_x11_load())
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
+    unsigned visual_depth;
+    xcb_visualtype_t *visual =
+       get_visualtype_for_window(pCreateInfo->connection, pCreateInfo->window, &visual_depth, NULL);
+@@ -1173,6 +1189,9 @@ wsi_CreateXlibSurfaceKHR(VkInstance _instance,
  
     assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR);
  

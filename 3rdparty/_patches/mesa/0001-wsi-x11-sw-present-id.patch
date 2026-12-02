@@ -5,7 +5,7 @@ Subject: wsi-x11-sw-present-id: vkWaitForPresentKHR returns for an image the X11
 
 ## Why virtx needs it
 
-`/alib`'s venus presents to X11 by the software path, which sends an image with PutImage requests: virtx's display has no DRI3, and venus takes that path anyway where the host's driver exports no dma_buf, as on Windows.
+`/alib`'s venus (xtask/scripts/build-alib.sh) presents to X11 by the software path, which sends an image with PutImage requests: venus is a software WSI device where the host's driver exports no dma_buf, as on Windows, and virtx's display, having no DRI3, leaves such a device no other path.
 That path never signals present IDs, so a program that waits for its presents -- DXVK presenting with FIFO, Unity's Vulkan renderer -- stops after its first frame.
 
 ## What it changes
@@ -16,26 +16,29 @@ that image: only x11_present_complete() does, on the DRI3 path.
 vkWaitForPresentKHR then waits until its timeout, which applications
 commonly pass as UINT64_MAX.
 
-The software path is taken when the X server has no DRI3, and so no
-MIT-SHM is used either, as with Xvfb or the X server in a VM, or when
-MESA_VK_WSI_DEBUG=sw forces it. A driver that advertises
-VK_KHR_present_wait whatever the surface, such as venus, then stalls
-every application that waits for presents.
+The software path is taken by a software WSI device, which venus is
+where the host exports no dma_buf and any driver is when
+MESA_VK_WSI_DEBUG=sw forces it, whenever it does not use MIT-SHM, which
+needs DRI3: with Xvfb or the X server in a VM, for one. A driver that
+advertises VK_KHR_present_wait whatever the surface, such as venus,
+then stalls every application that waits for presents.
 
-Signal the image's present ID once the X server has answered the
-geometry request sent after the PutImage requests. The X server handles
-a client's requests in order, so it has processed the image by then,
-which is the latest point this path can observe.
+Signal the image's present ID once its PutImage requests are sent, if
+the window still has the swapchain's size. That is when the image is
+sent, not when it is drawn: the geometry request whose reply decides it
+went before the image, and nothing this path gets back says more. A
+present that fails is left to x11_swapchain_notify_error(), which wakes
+the waiters with its error.
 
 ## When it can go
 
-When Mesa signals present IDs on the software path itself.
+When Mesa signals present IDs on the software path itself. No merge request upstream does yet: x11_present_to_x11_sw() on Mesa's main still signals none.
 ---
- src/vulkan/wsi/wsi_common_x11.c | 34 ++++++++++++++++++++++++---------
- 1 file changed, 25 insertions(+), 9 deletions(-)
+ src/vulkan/wsi/wsi_common_x11.c | 36 ++++++++++++++++++++++++---------
+ 1 file changed, 27 insertions(+), 9 deletions(-)
 
 diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
-index bb03c04..0e53d9d 100644
+index bb03c04a..207d50c9 100644
 --- a/src/vulkan/wsi/wsi_common_x11.c
 +++ b/src/vulkan/wsi/wsi_common_x11.c
 @@ -1401,6 +1401,21 @@ static void x11_present_update_refresh_cycle_estimate(struct x11_swapchain *swap
@@ -78,17 +81,19 @@ index bb03c04..0e53d9d 100644
  
     image->present_queued_count--;
     if (image->present_queued_count) {
-@@ -1930,6 +1938,14 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
+@@ -1930,6 +1938,16 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
     free(err);
     free(geom);
  
 +   /* No Present event completes an image sent this way, so nothing else
 +    * signals its present ID, and vkWaitForPresentKHR would wait forever.
-+    * The X server answers the geometry request only after the PutImage
-+    * requests sent before it, so the image is as presented as this path
-+    * can tell.
++    * It is signalled once the image is sent: the geometry request went
++    * before the PutImage requests, so its reply does not say the X server
++    * has drawn the image. A present that failed wakes its waiters with
++    * the error instead, in x11_swapchain_notify_error().
 +    */
-+   x11_signal_present_id(chain, image->present_id);
++   if (result == VK_SUCCESS)
++      x11_signal_present_id(chain, image->present_id);
 +
     wsi_queue_push(&chain->acquire_queue, image_index);
     return result;

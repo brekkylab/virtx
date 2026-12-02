@@ -279,12 +279,12 @@ jobs:
 
       - run: ls -la target/release/abin
 
-      # alib is only its script, which pins what it builds.
+      # alib is only its script, which pins what it builds, and Mesa's patches.
       - uses: runs-on/cache@3c223729b4fda74ee12f4976048dd69b420fdd26 # v5
         id: alib
         with:
           path: alib
-          key: alib-${{ matrix.arch }}-${{ hashFiles('xtask/scripts/build-alib.sh') }}
+          key: alib-${{ matrix.arch }}-${{ hashFiles('xtask/scripts/build-alib.sh', '3rdparty/_patches/mesa/**') }}
 
       - name: alib
         if: steps.alib.outputs.cache-hit != 'true'

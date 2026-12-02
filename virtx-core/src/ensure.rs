@@ -209,8 +209,8 @@ async fn lock(
 ///
 /// Nothing there, a `404`, is [`Error::Client`] at once, starting with what `missing` says. Any
 /// other failure is [`Error::Transport`]: at once for one a next try would only repeat, another
-/// `4xx` or `whole` run out, and after the last try otherwise. Every error names `url`, and a
-/// transport error how many tries were made.
+/// `4xx`, `whole` run out or a `url` that does not parse, and after the last try otherwise. Every
+/// error names `url`, and a transport error how many tries were made.
 async fn fetch(
     client: &reqwest::Client,
     url: &str,
@@ -261,9 +261,10 @@ async fn fetch_once(
 ) -> Result<Vec<u8>, Failure> {
     let since = Instant::now();
     let failure = |doing: &str, e: reqwest::Error| {
-        let whole_spent = e.is_timeout() && since.elapsed() >= whole;
+        // A builder error is a request that could not be made, such as a URL that does not parse.
+        let lasting = e.is_builder() || (e.is_timeout() && since.elapsed() >= whole);
         let why = format!("{doing} {url}: {}", reason(e));
-        if whole_spent {
+        if lasting {
             Failure::Lasting(why)
         } else {
             Failure::Passing {
@@ -635,6 +636,42 @@ mod tests {
         backoff: Duration::from_millis(10),
         longest_wait: Duration::from_millis(200),
     };
+
+    #[test]
+    fn the_wait_doubles_with_jitter_up_to_the_longest() {
+        for (attempts, backoff) in [(1, 1), (2, 2), (3, 4)] {
+            let backoff = Duration::from_secs(backoff);
+            let waits: Vec<_> = (0..100).map(|_| wait(PATIENCE, attempts, None)).collect();
+            assert!(
+                waits.iter().all(|w| *w >= backoff && *w <= backoff * 3 / 2),
+                "after {attempts}: {waits:?}"
+            );
+            assert!(
+                waits.iter().any(|w| *w != waits[0]),
+                "jittered after {attempts}: {waits:?}"
+            );
+        }
+        // Doubled past `longest_wait`, the backoff is cut to it.
+        assert_eq!(wait(PATIENCE, 10, None), PATIENCE.longest_wait);
+
+        let asked = |seconds| Some(Duration::from_secs(seconds));
+        assert_eq!(wait(PATIENCE, 1, asked(5)), Duration::from_secs(5));
+        assert_eq!(wait(PATIENCE, 1, asked(3600)), PATIENCE.longest_wait);
+    }
+
+    #[tokio::test]
+    async fn a_base_that_is_no_url_is_not_tried_again() {
+        let root = fresh_root();
+
+        let error = ensure_in(&root, "not-a-url", "1.2.3", SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.source_kind(), Source::Transport, "{error}");
+        let error = error.to_string();
+        assert!(error.contains("not-a-url/v1.2.3/SHA256SUMS"), "{error}");
+        assert!(error.contains("after 1 attempt"), "{error}");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[tokio::test]
     async fn a_release_server_that_fails_for_a_while_is_tried_again() {

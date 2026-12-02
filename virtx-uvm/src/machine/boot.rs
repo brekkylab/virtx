@@ -345,6 +345,12 @@ pub(super) fn boot(
     #[cfg(target_arch = "x86_64")]
     {
         payload.append_cmdline("tsc=reliable no_timer_check");
+        // An idle vCPU polls a little before it halts. A halt is an exit to the hypervisor and
+        // waking it an IPI that exits too: under nested virtualization each is a trip to the
+        // outer hypervisor, paid on every wakeup between processes on two vCPUs, such as a
+        // pipe's. The kernel loads haltpoll only when its host hints it owns the vCPUs; it
+        // adapts the poll to how soon each vCPU is woken.
+        payload.append_cmdline("cpuidle_haltpoll.force=1");
         if !machine.spec.gpu {
             payload.append_cmdline("pci=off");
         }

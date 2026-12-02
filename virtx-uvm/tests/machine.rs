@@ -3394,18 +3394,13 @@ fn main() -> ExitCode {
     } else {
         &[ALPINE, DEBIAN]
     };
+    // Through Docker Hub's mirror, as a server with `registry_mirror` pulls: Docker Hub's own
+    // limit on anonymous pulls is per address, which a runner shares with its whole network.
     runtime.block_on(async {
-        let registry = RegistryClient::new(images.clone(), None);
+        let registry = RegistryClient::new(images.clone(), None).with_mirror(Some("mirror.gcr.io"));
         for name in pulled {
             let reference = name.parse().unwrap();
-            let (_, _, manifest) = registry.pull_manifest(&reference).await.unwrap();
-            let (_, config) = registry.pull_config(&reference, &manifest).await.unwrap();
-            let mut layers = Vec::new();
-            for descriptor in manifest.layers() {
-                let tree = registry.pull_layer(&reference, descriptor).await.unwrap();
-                layers.push(images.insert_layer(&tree).unwrap());
-            }
-            let image = images.insert_image(&config, &layers).unwrap();
+            let (_, image) = registry.pull(&reference, |_| {}).await.unwrap();
             images.insert_tag(&reference, &image).unwrap();
         }
     });

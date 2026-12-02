@@ -29,6 +29,15 @@ struct Patience {
     whole: Duration,
     /// For the lock another caller holds while it fetches the same version.
     lock: Duration,
+    /// How many times a fetch is tried, the first included, while it fails for a reason that
+    /// may pass.
+    attempts: u32,
+    /// The wait before the second try, doubled before each next one and each with up to half
+    /// as much again at random.
+    backoff: Duration,
+    /// The longest any one wait between tries is, a server's `Retry-After` included, so the
+    /// waits alone stay well within `lock`, which callers in other processes wait on meanwhile.
+    longest_wait: Duration,
 }
 
 const PATIENCE: Patience = Patience {
@@ -37,6 +46,10 @@ const PATIENCE: Patience = Patience {
     // Enough for `virtx-stdio`'s linux-x86_64 archive, 31 MiB on 2026-11-17, at 150 kbit/s.
     whole: Duration::from_secs(30 * 60),
     lock: Duration::from_secs(300),
+    // Waits of about 1 s, 2 s and 4 s; 90 s at most if the server asks for longer.
+    attempts: 4,
+    backoff: Duration::from_secs(1),
+    longest_wait: Duration::from_secs(30),
 };
 
 /// The server's file name on this host.
@@ -95,6 +108,9 @@ pub async fn ensure_virtx() -> Result<PathBuf, Error> {
 /// server placed. A fetch unpacks into a staging directory of its own in `root` and moves
 /// each entry into `bin/` by rename, the server last: a reader of `bin/` sees whole files
 /// only, and one that finds the server finds the rest.
+///
+/// Each file is fetched as [`fetch`] does, tried again while the release server fails in a way
+/// that may pass: a short outage of its CDN costs the call seconds, not the call.
 async fn ensure_in(
     root: &Path,
     base: &str,
@@ -128,12 +144,18 @@ async fn ensure_in(
     let asset = format!("virtx-stdio-{platform}.tar.gz");
     let release = format!("{}/v{version}", base.trim_end_matches('/'));
     let unpublished = || format!("no virtx-stdio release v{version} is published for {platform}");
-    let sums = fetch(&client, &format!("{release}/SHA256SUMS"), || {
+    let sums = fetch(&client, &format!("{release}/SHA256SUMS"), patience, || {
         format!("no virtx-stdio release v{version} is published")
     })
     .await?;
     let expected = checksum_for(&sums, &asset)?.ok_or_else(|| Error::Client(unpublished()))?;
-    let archive = fetch(&client, &format!("{release}/{asset}"), unpublished).await?;
+    let archive = fetch(
+        &client,
+        &format!("{release}/{asset}"),
+        patience,
+        unpublished,
+    )
+    .await?;
     let actual = format!("{:x}", Sha256::digest(&archive));
     if actual != expected {
         return Err(Error::Client(format!(
@@ -178,34 +200,126 @@ async fn lock(
     }
 }
 
-/// GET `url` with `client`, whole. Nothing there, a `404`, is [`Error::Client`], starting with
-/// what `missing` says; any other answer than a success is one that did not get through. Every
-/// error names `url`.
+/// GET `url` with `client`, whole, tried up to `patience.attempts` times while it fails in a way
+/// that may pass: the request not sent or the answer not read, short of `whole` running out;
+/// `408`, `429`, a `5xx`, or a status past the registered ones, such as the `618` GitHub's
+/// release CDN has answered. Between tries it waits `patience.backoff`, doubled each time and
+/// jittered, or what the answer's `Retry-After` says in seconds, either at most
+/// `patience.longest_wait`.
+///
+/// Nothing there, a `404`, is [`Error::Client`] at once, starting with what `missing` says. Any
+/// other failure is [`Error::Transport`]: at once for one a next try would only repeat, another
+/// `4xx` or `whole` run out, and after the last try otherwise. Every error names `url`, and a
+/// transport error how many tries were made.
 async fn fetch(
     client: &reqwest::Client,
     url: &str,
+    patience: Patience,
     missing: impl FnOnce() -> String,
 ) -> Result<Vec<u8>, Error> {
+    let mut attempts = 0;
+    let why = loop {
+        attempts += 1;
+        match fetch_once(client, url, patience.whole).await {
+            Ok(body) => return Ok(body),
+            Err(Failure::Missing(status)) => {
+                return Err(Error::Client(format!(
+                    "{}: fetching {url}: {status}",
+                    missing()
+                )));
+            }
+            Err(Failure::Passing { retry_after, .. }) if attempts < patience.attempts => {
+                tokio::time::sleep(wait(patience, attempts, retry_after)).await;
+            }
+            Err(Failure::Passing { why, .. } | Failure::Lasting(why)) => break why,
+        }
+    };
+    let s = if attempts == 1 { "" } else { "s" };
+    Err(Error::Transport(format!(
+        "{why}, after {attempts} attempt{s}"
+    )))
+}
+
+/// Why one try of [`fetch`] failed.
+enum Failure {
+    /// The server has nothing at the URL.
+    Missing(reqwest::StatusCode),
+    /// A failure that may pass, and how long the server asked to be left before the next try.
+    Passing {
+        why: String,
+        retry_after: Option<Duration>,
+    },
+    /// A failure a next try would only repeat.
+    Lasting(String),
+}
+
+/// One GET of `url` with `client`, whole, which `client` gives up on once `whole` is spent.
+async fn fetch_once(
+    client: &reqwest::Client,
+    url: &str,
+    whole: Duration,
+) -> Result<Vec<u8>, Failure> {
+    let since = Instant::now();
+    let failure = |doing: &str, e: reqwest::Error| {
+        let whole_spent = e.is_timeout() && since.elapsed() >= whole;
+        let why = format!("{doing} {url}: {}", reason(e));
+        if whole_spent {
+            Failure::Lasting(why)
+        } else {
+            Failure::Passing {
+                why,
+                retry_after: None,
+            }
+        }
+    };
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(|e| Error::Transport(format!("fetching {url}: {}", reason(e))))?;
+        .map_err(|e| failure("fetching", e))?;
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(Error::Client(format!(
-            "{}: fetching {url}: {status}",
-            missing()
-        )));
+        return Err(Failure::Missing(status));
     }
     if !status.is_success() {
-        return Err(Error::Transport(format!("fetching {url}: {status}")));
+        let why = format!("fetching {url}: {status}");
+        // `500..` takes in every status past the registered ones, which end at 599.
+        return Err(match status.as_u16() {
+            408 | 429 | 500.. => Failure::Passing {
+                why,
+                retry_after: retry_after(&response),
+            },
+            _ => Failure::Lasting(why),
+        });
     }
-    let body = response
-        .bytes()
-        .await
-        .map_err(|e| Error::Transport(format!("reading {url}: {}", reason(e))))?;
+    let body = response.bytes().await.map_err(|e| failure("reading", e))?;
     Ok(body.to_vec())
+}
+
+/// The wait `response`'s `Retry-After` asks for, if it gives one in seconds.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    let seconds = value.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
+/// The wait after `attempts` failed tries: `retry_after` if the server gave one, else
+/// `patience.backoff` doubled for each try after the first, plus up to half of it again at
+/// random, so callers that failed together do not try again together; either at most
+/// `patience.longest_wait`.
+fn wait(patience: Patience, attempts: u32, retry_after: Option<Duration>) -> Duration {
+    use std::hash::BuildHasher as _;
+
+    let wait = retry_after.unwrap_or_else(|| {
+        let backoff = patience
+            .backoff
+            .saturating_mul(1 << attempts.saturating_sub(1).min(16));
+        // A fresh `RandomState` is keyed apart from every other, which is random enough here.
+        let random = std::collections::hash_map::RandomState::new().hash_one(attempts);
+        let fraction = (random >> 11) as f64 / (1u64 << 53) as f64;
+        backoff + backoff.mul_f64(fraction / 2.0)
+    });
+    wait.min(patience.longest_wait)
 }
 
 /// `error` and each error under it, joined by `: `. reqwest's own text says what it was doing,
@@ -319,19 +433,38 @@ mod tests {
         },
     };
 
-    use axum::{Router, extract::State, routing::get};
+    use axum::{
+        Router,
+        extract::State,
+        http::StatusCode,
+        response::{IntoResponse as _, Response},
+        routing::get,
+    };
 
     use super::*;
     use crate::Source;
 
     /// A release at `v1.2.3` of an archive holding `virtx-stdio`, `libkrunfw` and `abin/`, served
-    /// over HTTP with its `SHA256SUMS`, counting the archive's fetches.
+    /// over HTTP with its `SHA256SUMS`, counting the fetches of each.
     struct Release {
         base: String,
         fetches: Arc<AtomicUsize>,
+        sums_fetches: Arc<AtomicUsize>,
+    }
+
+    /// What the release's `SHA256SUMS` answers its first `times` fetches in place of the sums:
+    /// `status`, with `retry_after` as its `Retry-After` if any.
+    struct Failing {
+        status: StatusCode,
+        times: usize,
+        retry_after: Option<&'static str>,
     }
 
     async fn release(sums: Option<Vec<u8>>) -> Release {
+        failing_release(sums, None).await
+    }
+
+    async fn failing_release(sums: Option<Vec<u8>>, failing: Option<Failing>) -> Release {
         let server = server_file();
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -357,9 +490,29 @@ mod tests {
             .unwrap_or_else(|| format!("{:x}  {asset}\n", Sha256::digest(&archive)).into_bytes());
 
         let fetches = Arc::new(AtomicUsize::new(0));
+        let sums_fetches = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&fetches);
+        let sums_counted = Arc::clone(&sums_fetches);
+        let failing = Arc::new(failing);
         let app = Router::new()
-            .route("/v1.2.3/SHA256SUMS", get(async move || sums.clone()))
+            .route(
+                "/v1.2.3/SHA256SUMS",
+                get(async move || -> Response {
+                    let fetched = sums_counted.fetch_add(1, SeqCst);
+                    match &*failing {
+                        Some(failing) if fetched < failing.times => {
+                            let mut response = failing.status.into_response();
+                            if let Some(after) = failing.retry_after {
+                                response
+                                    .headers_mut()
+                                    .insert("retry-after", after.parse().unwrap());
+                            }
+                            response
+                        }
+                        _ => sums.clone().into_response(),
+                    }
+                }),
+            )
             .route(
                 &format!("/v1.2.3/{asset}"),
                 get(async move |State(fetches): State<Arc<AtomicUsize>>| {
@@ -374,6 +527,7 @@ mod tests {
         Release {
             base: format!("http://{address}"),
             fetches,
+            sums_fetches,
         }
     }
 
@@ -477,7 +631,176 @@ mod tests {
         read: Duration::from_millis(300),
         whole: Duration::from_secs(2),
         lock: Duration::from_millis(300),
+        attempts: 3,
+        backoff: Duration::from_millis(10),
+        longest_wait: Duration::from_millis(200),
     };
+
+    #[tokio::test]
+    async fn a_release_server_that_fails_for_a_while_is_tried_again() {
+        // 618 is what GitHub's release CDN answered during an outage.
+        for status in [618, 503, 429, 408] {
+            let release = failing_release(
+                None,
+                Some(Failing {
+                    status: StatusCode::from_u16(status).unwrap(),
+                    times: 2,
+                    retry_after: None,
+                }),
+            )
+            .await;
+            let root = fresh_root();
+
+            let placed = ensure_in(&root, &release.base, "1.2.3", SHORT)
+                .await
+                .unwrap_or_else(|e| panic!("{status}: {e}"));
+            assert_eq!(placed, root.join("bin").join(server_file()));
+            assert!(placed.is_file());
+            assert_eq!(release.sums_fetches.load(SeqCst), 3, "{status}");
+            assert_eq!(release.fetches.load(SeqCst), 1, "{status}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_release_server_that_keeps_failing_fails_the_fetch_after_every_attempt() {
+        let release = failing_release(
+            None,
+            Some(Failing {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                times: usize::MAX,
+                retry_after: None,
+            }),
+        )
+        .await;
+        let root = fresh_root();
+
+        let error = ensure_in(&root, &release.base, "1.2.3", SHORT)
+            .await
+            .unwrap_err();
+        assert_eq!(error.source_kind(), Source::Transport, "{error}");
+        let error = error.to_string();
+        let url = format!("{}/v1.2.3/SHA256SUMS", release.base);
+        assert!(
+            error.contains(&format!("fetching {url}: 503 Service Unavailable")),
+            "{error}"
+        );
+        assert!(error.contains("after 3 attempts"), "{error}");
+        assert_eq!(release.sums_fetches.load(SeqCst), 3);
+        assert_eq!(release.fetches.load(SeqCst), 0);
+        assert!(!root.join("bin").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_file_or_a_refusal_is_not_tried_again() {
+        for (status, source) in [
+            (StatusCode::NOT_FOUND, Source::Client),
+            (StatusCode::FORBIDDEN, Source::Transport),
+            (StatusCode::BAD_REQUEST, Source::Transport),
+        ] {
+            let release = failing_release(
+                None,
+                Some(Failing {
+                    status,
+                    times: usize::MAX,
+                    retry_after: None,
+                }),
+            )
+            .await;
+            let root = fresh_root();
+
+            let error = ensure_in(&root, &release.base, "1.2.3", SHORT)
+                .await
+                .unwrap_err();
+            assert_eq!(error.source_kind(), source, "{error}");
+            let error = error.to_string();
+            let url = format!("{}/v1.2.3/SHA256SUMS", release.base);
+            assert!(error.contains(&url), "{error}");
+            assert_eq!(
+                error.contains("no virtx-stdio release v1.2.3 is published"),
+                status == StatusCode::NOT_FOUND,
+                "{error}"
+            );
+            assert_eq!(release.sums_fetches.load(SeqCst), 1, "{status}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_sets_the_wait_up_to_the_longest() {
+        let failing = |after| {
+            Some(Failing {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                times: 1,
+                retry_after: Some(after),
+            })
+        };
+
+        let release = failing_release(None, failing("1")).await;
+        let root = fresh_root();
+        let patience = Patience {
+            longest_wait: Duration::from_secs(5),
+            ..SHORT
+        };
+        let since = Instant::now();
+        ensure_in(&root, &release.base, "1.2.3", patience)
+            .await
+            .unwrap();
+        assert!(since.elapsed() >= Duration::from_secs(1), "waited as asked");
+        assert_eq!(release.sums_fetches.load(SeqCst), 2);
+        fs::remove_dir_all(&root).unwrap();
+
+        // An hour asked for is `longest_wait`, 200 ms.
+        let release = failing_release(None, failing("3600")).await;
+        let root = fresh_root();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            ensure_in(&root, &release.base, "1.2.3", SHORT),
+        )
+        .await
+        .expect("the wait is cut to the longest")
+        .unwrap();
+        assert_eq!(release.sums_fetches.load(SeqCst), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_short_is_tried_again() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // The first connection's answer ends a byte into its body; every later one is a 404.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let first = counted.fetch_add(1, SeqCst) == 0;
+                tokio::spawn(async move {
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let answer: &[u8] = if first {
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n0"
+                    } else {
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+                    };
+                    let _ = stream.write_all(answer).await;
+                });
+            }
+        });
+        let root = fresh_root();
+
+        let error = ensure_in(&root, &base, "1.2.3", SHORT).await.unwrap_err();
+        assert_eq!(error.source_kind(), Source::Client, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("no virtx-stdio release v1.2.3 is published"),
+            "{error}"
+        );
+        assert_eq!(connections.load(SeqCst), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[tokio::test]
     async fn a_release_server_that_never_answers_fails_the_fetch_naming_its_url() {
@@ -506,6 +829,7 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("after 3 attempts"), "{error}");
         assert!(!error.contains("is published"), "{error}");
         fs::remove_dir_all(&root).unwrap();
     }
@@ -517,8 +841,11 @@ mod tests {
         // Answers every connection with a long body, a byte every 50 ms, each well within `read`.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, SeqCst);
                 tokio::spawn(async move {
                     let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1000000\r\n\r\n";
                     if stream.write_all(head).await.is_err() {
@@ -546,6 +873,9 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("timed out"), "{error}");
+        // `whole` spent, a next try would only spend it again.
+        assert!(error.contains("after 1 attempt"), "{error}");
+        assert_eq!(connections.load(SeqCst), 1);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -556,10 +886,9 @@ mod tests {
         drop(listener);
         let root = fresh_root();
 
-        let error = ensure_in(&root, &closed, "1.2.3", PATIENCE)
-            .await
-            .unwrap_err();
+        let error = ensure_in(&root, &closed, "1.2.3", SHORT).await.unwrap_err();
         assert_eq!(error.source_kind(), Source::Transport, "{error}");
+        assert!(error.to_string().contains("after 3 attempts"), "{error}");
         fs::remove_dir_all(&root).unwrap();
     }
 

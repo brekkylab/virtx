@@ -25,14 +25,19 @@ runs:
       env:
         ARCH: ${{ inputs.arch }}
         GH_TOKEN: ${{ inputs.token }}
+      # A read of the run's jobs that fails, as GitHub's API answers 5xx now and then, is tried
+      # again: only `guest`'s end ends the wait, or the job's timeout.
       run: |
         while :; do
-          guest=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
-            --paginate --jq ".jobs[] | select(.name | endswith(\"guest ($ARCH)\")) | .conclusion")
-          case "$guest" in
-            success) break ;;
-            failure | cancelled | skipped) echo "::error::guest ($ARCH) ended $guest"; exit 1 ;;
-          esac
+          if guest=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --paginate --jq ".jobs[] | select(.name | endswith(\"guest ($ARCH)\")) | .conclusion"); then
+            case "$guest" in
+              success) break ;;
+              failure | cancelled | skipped) echo "::error::guest ($ARCH) ended $guest"; exit 1 ;;
+            esac
+          else
+            echo "reading this run's jobs failed; trying again"
+          fi
           sleep 5
         done
 

@@ -19,7 +19,7 @@
 # aarch64 has neither register set: memory types there come from the page tables' MAIR,
 # and write-combining works without any of this.
 #
-#     3rdparty/_scripts/build-libkrunfw.sh        # build if build/krunfw is empty
+#     3rdparty/_scripts/build-libkrunfw.sh        # build unless build/krunfw has this kernel
 #     LIBKRUNFW_REBUILD=1 3rdparty/_scripts/...   # build again over what is there
 #
 # # Where the kernel is built
@@ -58,7 +58,7 @@ PREFIX="$ROOT/build/krunfw"
 PATCHES="$ROOT/3rdparty/_patches/libkrunfw"
 
 # What a kernel is built from: the tag and the patches, which `.virtx-tree` records in the
-# clone, the container's copy of it and beside the library.
+# clone and the container's copy of it, and `.virtx-tree-$TARGET` beside each target's library.
 TREE="$LIBKRUNFW_TAG $(cat "$PATCHES"/*.patch 2>/dev/null | cksum | cut -d' ' -f1)"
 
 case "$(uname -s)" in
@@ -89,9 +89,8 @@ case "$TARGET" in
     *) VOLUME="${LIBKRUNFW_VOLUME:-virtx-uvm-libkrunfw}" ;;
 esac
 
-# What the library is called, which is also how this tells a build it already has from
-# one it does not. The Linux name carries the ABI version (`libkrunfw.so.5`, renamed so
-# below), so it is matched rather than named.
+# What the library is called. The Linux name carries the ABI version (`libkrunfw.so.5`,
+# renamed so below), so it is matched rather than named.
 case "$TARGET" in
     linux) PATTERN="libkrunfw.so.*" ;;
     macos) if [ "$HOST" = macos ]; then PATTERN="libkrunfw.*.dylib"; else PATTERN="kernel.c"; fi ;;
@@ -99,15 +98,18 @@ case "$TARGET" in
     *) echo "unsupported LIBKRUNFW_TARGET: $TARGET (linux, macos or windows)" >&2 && exit 1 ;;
 esac
 
+# A target's library is kept while its own record names this tree: one Linux machine builds
+# several targets into `build/krunfw`, each from a tree of its own time.
+RECORD="$PREFIX/.virtx-tree-$TARGET"
 # shellcheck disable=SC2086
 if [ -z "${LIBKRUNFW_REBUILD:-}" ] && [ -n "$(find "$PREFIX" -maxdepth 1 -name "$PATTERN" 2>/dev/null)" ] \
-    && [ "$(cat "$PREFIX/.virtx-tree" 2>/dev/null)" = "$TREE" ]; then
+    && [ "$(cat "$RECORD" 2>/dev/null)" = "$TREE" ]; then
     echo "libkrunfw already built in $PREFIX (LIBKRUNFW_REBUILD=1 to build it again)"
     exit 0
 fi
 
 mkdir -p "$BUILD" "$PREFIX"
-rm -f "$PREFIX/.virtx-tree"
+rm -f "$RECORD"
 
 # A tree from another tag or other patches is cloned again rather than moved: the Makefile
 # unpacks the kernel and copies the config in once, so an old tree would keep the old kernel.
@@ -207,5 +209,5 @@ case "$TARGET" in
         ;;
 esac
 
-echo "$TREE" > "$PREFIX/.virtx-tree"
+echo "$TREE" > "$RECORD"
 echo "built libkrunfw ($LIBKRUNFW_TAG) into $PREFIX"

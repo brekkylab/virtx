@@ -122,7 +122,8 @@ rm -f "$RECORD"
 # unpacks the kernel and copies the config in once, so an old tree would keep the old kernel.
 if [ "$(cat "$BUILD/libkrunfw/.virtx-tree" 2>/dev/null)" != "$TREE" ]; then
     rm -rf "$BUILD/libkrunfw"
-    git clone --depth 1 --branch "$LIBKRUNFW_TAG" \
+    # LF on every host: Git for Windows checks out CRLF by default, which no patch applies to.
+    git clone -c core.autocrlf=false --depth 1 --branch "$LIBKRUNFW_TAG" \
         https://github.com/libkrun/libkrunfw.git "$BUILD/libkrunfw"
     for patch in "$PATCHES"/*.patch; do
         [ -e "$patch" ] || continue

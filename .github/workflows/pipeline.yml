@@ -62,8 +62,9 @@
 # own runners answer, whichever is free first:
 #
 # - a spot EC2 instance in ap-northeast-2 with nested virtualization (brekkylab/aws-ci-runners'
-#   m8i-2xlarge), launched for the job and gone after it, its image with what the job would
-#   install otherwise: the MSVC build tools, LLVM, Git's bash, rustup, sccache;
+#   `whp` kind, of any type with 8 vCPUs and 32 GiB or more that has it), launched for the job and
+#   gone after it, its image with what the job would install otherwise: the MSVC build tools,
+#   LLVM, Git's bash, rustup, sccache;
 # - brekkylab0-windows, a machine of brekkylab's with a GPU (also labelled `gpu`), in a runner
 #   group of virtx's alone, its tools under C:\ci. The job finds the GPU there itself and runs
 #   the GPU's tests too.

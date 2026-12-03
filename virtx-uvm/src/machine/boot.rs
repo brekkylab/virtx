@@ -110,6 +110,7 @@ const ROOT_DIRS: [&str; 6] = ["dev", "proc", "sys", "newroot", "lower", "upper"]
 const MOUNT_TAG: &str = "mnt";
 
 /// How long the guest may cache a volume's file's attributes: libkrun's default.
+#[cfg(target_os = "linux")]
 const VOLUME_ATTR_TIMEOUT_MS: u32 = 5000;
 
 /// `S_IFDIR | 0755`, as [`FsOverlay::add_dir`] wants a mode.
@@ -260,18 +261,23 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
         let host = utf8(&files, &shared)?;
         info.shares.push((tag.clone(), at.clone()));
         // Read-only at the device, which is the whole of what `read_only` promises.
-        let mut share = match asked.read_only {
+        let share = match asked.read_only {
             true => FsDevice::new_read_only(&tag, host),
             false => FsDevice::new(&tag, host),
         }
         .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
         // No lookup kept past its use: the guest lets go of a file it is done with at once,
-        // not when its memory runs short, and on Linux the server holds a descriptor for each
-        // file the guest holds, so a guest holding every file it touched runs this process
-        // out of them. Attributes are cached as long as libkrun's default.
-        share
-            .set_cache_timeouts(0, VOLUME_ATTR_TIMEOUT_MS)
-            .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
+        // not when its memory runs short. Linux's server holds a descriptor for each file the
+        // guest holds, so a guest holding every file it touched runs this process out of them;
+        // the other hosts' hold none, and keep libkrun's default.
+        #[cfg(target_os = "linux")]
+        let share = {
+            let mut share = share;
+            share
+                .set_cache_timeouts(0, VOLUME_ATTR_TIMEOUT_MS)
+                .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
+            share
+        };
         shares.push(share);
         for mount in volume.mounts() {
             let served =

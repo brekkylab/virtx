@@ -53,7 +53,10 @@ fn main() {
         if let Some(sockets) = sockets {
             command.env("AGENT_BROWSER_SOCKET_DIR", &sockets);
             let args: Vec<OsString> = env::args_os().skip(1).collect();
-            if let Some(session) = session(&args, env::var("AGENT_BROWSER_SESSION").ok())
+            // A namespace's `.pid` is in `namespaces/<namespace>/run/`, not looked in here: with
+            // one, no warning, rather than one about a session the command does not use.
+            if !namespaced(&args, env::var("AGENT_BROWSER_NAMESPACE").ok())
+                && let Some(session) = session(&args, env::var("AGENT_BROWSER_SESSION").ok())
                 && gone(&sockets.join(format!("{session}.pid")))
             {
                 eprintln!(
@@ -75,8 +78,10 @@ fn main() {
 /// The session agent-browser runs for `args`, with `variable` as `AGENT_BROWSER_SESSION`: the
 /// last `--session <name>` before any `--`, else the variable, else `default`; none for a name
 /// agent-browser refuses, as it then runs no session. A `session` in its config file is not read,
-/// nor are its other flags: one that takes a value, such as `--profile`, takes a `--session`
-/// right after it as that value, where this reads it as the flag.
+/// nor are its other flags: one that takes a value, such as `--profile`, takes the argument after
+/// it as that value, where this reads a `--session` there as the flag and a `--` as the end. A
+/// command agent-browser answers with no session, such as `skills` or `--version`, still gets
+/// one here.
 fn session(args: &[OsString], variable: Option<String>) -> Option<String> {
     let mut named = None;
     let mut args = args.iter().map(|arg| arg.to_string_lossy());
@@ -93,6 +98,22 @@ fn session(args: &[OsString], variable: Option<String>) -> Option<String> {
             .chars()
             .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
     valid.then_some(name)
+}
+
+/// Whether agent-browser runs `args` in a namespace, with `variable` as `AGENT_BROWSER_NAMESPACE`:
+/// the last `--namespace <name>` before any `--`, else the variable, not empty. A `namespace` in
+/// its config file is not read.
+fn namespaced(args: &[OsString], variable: Option<String>) -> bool {
+    let mut named = None;
+    let mut args = args.iter().map(|arg| arg.to_string_lossy());
+    while let Some(arg) = args.next() {
+        match arg.as_ref() {
+            "--" => break,
+            "--namespace" => named = args.next().map(|name| name.into_owned()).or(named),
+            _ => {}
+        }
+    }
+    named.or(variable).is_some_and(|name| !name.is_empty())
 }
 
 /// Whether the daemon `pid` names is gone, though the file is still there: written before the
@@ -131,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn the_session_flag_names_the_next_argument_wherever_it_is() {
+    fn the_session_flag_names_the_next_argument_before_or_after_the_command() {
         assert_eq!(
             session(&args(&["--session", "work", "open"]), None).as_deref(),
             Some("work")
@@ -210,5 +231,32 @@ mod tests {
             session(&args(&["--session", "café-東京_7", "open"]), None).as_deref(),
             Some("café-東京_7")
         );
+    }
+
+    #[test]
+    fn a_namespace_flag_or_variable_is_a_namespace() {
+        assert!(!namespaced(&args(&["open"]), None));
+        assert!(namespaced(&args(&["--namespace", "ns", "open"]), None));
+        assert!(namespaced(&args(&["open", "--namespace", "ns"]), None));
+        assert!(namespaced(&args(&["open"]), Some("ns".to_owned())));
+        assert!(namespaced(
+            &args(&["--namespace", "ns", "open", "--namespace"]),
+            None
+        ));
+    }
+
+    #[test]
+    fn an_empty_name_a_flag_with_no_name_or_one_after_a_double_dash_is_no_namespace() {
+        assert!(!namespaced(&args(&["open"]), Some(String::new())));
+        assert!(!namespaced(&args(&["--namespace", "", "open"]), None));
+        assert!(!namespaced(
+            &args(&["--namespace", "", "open"]),
+            Some("ns".to_owned())
+        ));
+        assert!(!namespaced(&args(&["open", "--namespace"]), None));
+        assert!(!namespaced(
+            &args(&["eval", "--", "--namespace", "ns"]),
+            None
+        ));
     }
 }

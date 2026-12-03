@@ -74,7 +74,9 @@ fn main() {
 
 /// The session agent-browser runs for `args`, with `variable` as `AGENT_BROWSER_SESSION`: the
 /// last `--session <name>` before any `--`, else the variable, else `default`; none for a name
-/// agent-browser refuses, as it then runs no session. A `session` in its config file is not read.
+/// agent-browser refuses, as it then runs no session. A `session` in its config file is not read,
+/// nor are its other flags: one that takes a value, such as `--profile`, takes a `--session`
+/// right after it as that value, where this reads it as the flag.
 fn session(args: &[OsString], variable: Option<String>) -> Option<String> {
     let mut named = None;
     let mut args = args.iter().map(|arg| arg.to_string_lossy());
@@ -194,6 +196,13 @@ mod tests {
         assert_eq!(session(&args(&["open"]), Some(String::new())), None);
         assert_eq!(
             session(&args(&["--session", "../work", "open"]), None),
+            None
+        );
+        assert_eq!(
+            session(
+                &args(&["--session", "../work", "open"]),
+                Some("from-variable".to_owned())
+            ),
             None
         );
         assert_eq!(session(&args(&["--session", "a b", "open"]), None), None);

@@ -2074,6 +2074,7 @@ impl Fixture {
         let config = serde_json::json!({
             "listen": "127.0.0.1:0",
             "oidc": { "issuer": provider.issuer, "client_id": FIXTURE_CLIENT },
+            "private_issuers": [provider.issuer.trim_start_matches("http://")],
         });
         let config_path = scratch.join("config.json");
         fs::write(&config_path, config.to_string())

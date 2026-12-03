@@ -23,6 +23,7 @@ use crate::{
         ImageListOutputItem, ImagePruneOutput, ImagePullArgs, ImagePushArgs, ImageUploadOutput,
         Recipe, RegistryAuth, oci,
     },
+    package::{self, Package, PackagePutArgs, PackageSandboxCreateArgs},
     project::{
         self, ProjectCreateArgs, ProjectListOutputItem, ProjectMemberListOutputItem,
         ProjectMemberSetArgs, Role,
@@ -480,6 +481,51 @@ impl Client {
         Ok(self.files(root).copy(from, to, overwrite).await?)
     }
 
+    /// Every package in the project.
+    pub async fn list_package(&self) -> Result<Vec<Package>, Error> {
+        package::client::list(self).await
+    }
+
+    /// Keep `args` as the package `name`, made or replaced in whole; see [`PackagePutArgs::new`].
+    /// Its image and volumes have to be on the server already.
+    pub async fn put_package(
+        &self,
+        name: impl AsRef<str>,
+        args: &PackagePutArgs,
+    ) -> Result<Package, Error> {
+        package::client::put(self, name.as_ref(), args).await
+    }
+
+    /// The package `package` names: by its id, or its name in the project.
+    pub async fn get_package(&self, package: impl AsRef<str>) -> Result<Package, Error> {
+        package::client::get(self, package.as_ref()).await
+    }
+
+    /// Remove the package `package` names. The sandboxes made of it stay, each reached by who
+    /// made it.
+    pub async fn remove_package(&self, package: impl AsRef<str>) -> Result<(), Error> {
+        package::client::remove(self, package.as_ref()).await
+    }
+
+    /// Make a sandbox of the package `package` names, by its id or its name, as `args` says.
+    pub async fn create_package_sandbox(
+        &self,
+        package: impl AsRef<str>,
+        args: &PackageSandboxCreateArgs,
+    ) -> Result<Sandbox, Error> {
+        package::client::create_sandbox(self, package.as_ref(), args).await
+    }
+
+    /// The sandboxes made of the package `package` names that this client's credentials made:
+    /// a member's, every one; one its access let in, those of the same issuer and subject. A
+    /// server over stdio answers none of this.
+    pub async fn list_package_sandbox(
+        &self,
+        package: impl AsRef<str>,
+    ) -> Result<Vec<Sandbox>, Error> {
+        package::client::list_sandbox(self, package.as_ref()).await
+    }
+
     /// Every sandbox the server holds.
     pub async fn list_sandbox(&self) -> Result<Vec<Sandbox>, Error> {
         sandbox::client::list(self).await
@@ -662,6 +708,7 @@ pub(crate) mod ffi {
             ImageBuildArgs, ImageDownloadArgs, ImagePullArgs, ImagePushArgs, ImageRemoveArgs,
             ImageTagArgs, ImageUntagArgs, ImageUploadArgs,
         },
+        package::{PackagePutArgs, PackageSandboxCreateArgs},
         project::{ProjectCreateArgs, Role},
         sandbox::{SandboxCreateArgs, SandboxExecArgs, SandboxResizeArgs},
         volume::{MountSource, VolumeCreateArgs},
@@ -689,6 +736,32 @@ pub(crate) mod ffi {
     #[serde(deny_unknown_fields)]
     struct Id {
         id: String,
+    }
+
+    /// A package, by its id or its name: `{"package": "..."}`.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PackageNamed {
+        package: String,
+    }
+
+    /// What keeping a package takes: `{"name": "...", "args": {...}}`.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PackagePut {
+        name: String,
+        args: PackagePutArgs,
+    }
+
+    /// What making a sandbox of a package takes: `{"package": "...", "name": "...", "ports":
+    /// [...]}`.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PackageSandboxCreate {
+        package: String,
+        name: Option<String>,
+        #[serde(default)]
+        ports: Vec<crate::PortSpec>,
     }
 
     /// What resizing a sandbox takes: `{"id": "...", "vcpus": n, "memory_mib": n,
@@ -1821,6 +1894,121 @@ pub(crate) mod ffi {
     ) -> *mut VirtxFuture {
         let args = unsafe { json::<SandboxCreateArgs>(args, args_len) };
         unsafe { &(*client).0 }.future(|client| async move { client.create_sandbox(&args?).await })
+    }
+
+    /// Answers with each package in the project, as `[{"id": "...", "name": "...", "sandbox":
+    /// {...}, "max": {...}, "access": [...], "origins": ["..."], "limits": {...}}, ...]`,
+    /// `sandbox` as `virtx_client_create_sandbox` takes it and `max` and `limits` only where set.
+    ///
+    /// # Safety
+    ///
+    /// `client` is as in `virtx_client_list_volume`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn virtx_client_list_package(
+        client: *mut VirtxClient,
+    ) -> *mut VirtxFuture {
+        unsafe { &(*client).0 }.future(|client| async move { client.list_package().await })
+    }
+
+    /// Keeps the package `name`, made or replaced in whole, given `{"name": "...", "args":
+    /// {"sandbox": {...}, "max": {"vcpus": n, "memory_mib": n, "disk_gib": n}, "access":
+    /// [{"type": "jwt", "issuer": "...", "audience": "...", "jwks": "...", "claims": {...}}],
+    /// "origins": ["..."], "limits": {"sandboxes": n, "per_subject": n}}}`,
+    /// all of `args` but `sandbox` optional. Answers with the package, as
+    /// `virtx_client_list_package` answers each.
+    ///
+    /// # Safety
+    ///
+    /// As `virtx_client_build_image`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn virtx_client_put_package(
+        client: *mut VirtxClient,
+        args: *const u8,
+        args_len: usize,
+    ) -> *mut VirtxFuture {
+        let args = unsafe { json::<PackagePut>(args, args_len) };
+        unsafe { &(*client).0 }.future(|client| async move {
+            let PackagePut { name, args } = args?;
+            client.put_package(name, &args).await
+        })
+    }
+
+    /// Answers with the package `package` names, by its id or its name, given
+    /// `{"package": "..."}`, as `virtx_client_list_package` answers each.
+    ///
+    /// # Safety
+    ///
+    /// As `virtx_client_build_image`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn virtx_client_get_package(
+        client: *mut VirtxClient,
+        args: *const u8,
+        args_len: usize,
+    ) -> *mut VirtxFuture {
+        let args = unsafe { json::<PackageNamed>(args, args_len) };
+        unsafe { &(*client).0 }
+            .future(|client| async move { client.get_package(args?.package).await })
+    }
+
+    /// Removes the package `package` names, given `{"package": "..."}`. Answers with `null`.
+    ///
+    /// # Safety
+    ///
+    /// As `virtx_client_build_image`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn virtx_client_remove_package(
+        client: *mut VirtxClient,
+        args: *const u8,
+        args_len: usize,
+    ) -> *mut VirtxFuture {
+        let args = unsafe { json::<PackageNamed>(args, args_len) };
+        unsafe { &(*client).0 }
+            .future(|client| async move { client.remove_package(args?.package).await })
+    }
+
+    /// Makes a sandbox of the package `package` names, given `{"package": "...", "name": "...",
+    /// "ports": [{"port": n, "on": "local", "label": "..."}]}`, `name` optional and a member's
+    /// alone to give, and `ports` its ports on local beside the package's in the sandbox. Answers
+    /// with the sandbox, as `virtx_client_list_sandbox` answers each.
+    ///
+    /// # Safety
+    ///
+    /// As `virtx_client_build_image`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn virtx_client_create_package_sandbox(
+        client: *mut VirtxClient,
+        args: *const u8,
+        args_len: usize,
+    ) -> *mut VirtxFuture {
+        let args = unsafe { json::<PackageSandboxCreate>(args, args_len) };
+        unsafe { &(*client).0 }.future(|client| async move {
+            let PackageSandboxCreate {
+                package,
+                name,
+                ports,
+            } = args?;
+            client
+                .create_package_sandbox(package, &PackageSandboxCreateArgs { name, ports })
+                .await
+        })
+    }
+
+    /// Answers with the sandboxes made of the package `package` names that the client's
+    /// credentials made, given `{"package": "..."}`, as `virtx_client_list_sandbox` answers
+    /// each.
+    ///
+    /// # Safety
+    ///
+    /// As `virtx_client_build_image`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn virtx_client_list_package_sandbox(
+        client: *mut VirtxClient,
+        args: *const u8,
+        args_len: usize,
+    ) -> *mut VirtxFuture {
+        let args = unsafe { json::<PackageNamed>(args, args_len) };
+        unsafe { &(*client).0 }
+            .future(|client| async move { client.list_package_sandbox(args?.package).await })
     }
 
     /// Answers with the sandbox `id`, given `{"id": "..."}`, as `virtx_client_list_sandbox`

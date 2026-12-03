@@ -6,28 +6,37 @@ Subject: readdirplus: readdirplus on Linux gives back the reference of each entr
 ## Why virtx needs it
 
 A volume is a host directory shared over virtio-fs (virtx-uvm/src/machine/boot.rs), and on Linux the passthrough holds an O_PATH descriptor for each inode the guest holds a reference to, closed when the guest forgets the last one.
-readdirplus took a reference for every entry it looked up, including the one that did not fit in the reply and, when a later lookup failed, every one already in it: the guest never saw those, so it never forgot them, and their descriptors stayed open for as long as the machine ran.
+readdirplus took a reference for every entry it looked up, including the one that did not fit in the reply and, when a later lookup failed, every one already in it: the guest never saw those, so it never forgot them, and their descriptors stayed open for as long as the machine ran. It looked up each directory's "." and ".." too, which the guest skips without forgetting, so every directory listed kept its descriptor.
 A guest listing large directories again and again, as a package manager does over its node_modules, leaked descriptors without bound until the machine's process had none left: close() and open() in the guest then failed with EMFILE, and so did the machine's own disk.
 
 ## What it changes
 
-The commit of libkrun#1050 as it is, which fixes libkrun#1049: an entry that is not added to the reply gives back the reference its lookup took, a name removed since the directory was read lists without attributes, and a reply sends the entries already in it when a later one fails, as upstream's macOS backend does since libkrun#943. It brings libkrun's own test of it, virtiofs-readdirplus-refs, which virtx does not run.
+The commit of libkrun#1050 as it is, which fixes libkrun#1049: an entry that is not added to the reply gives back the reference its lookup took, a name removed since the directory was read lists without attributes, a reply sends the entries already in it when a later one fails, as upstream's macOS backend does since libkrun#943, and "." and ".." are skipped again, by comparing the name as the macOS backend does: the check compared it with its NUL, which libkrun 73d104c8 trims. It brings libkrun's own test of it, virtiofs-readdirplus-refs, which virtx does not run.
 
 ## When it can go
 
 When libkrun#1050 is merged.
 ---
- .../src/virtio/fs/linux/passthrough.rs        | 21 +++++-
+ .../src/virtio/fs/linux/passthrough.rs        | 25 ++++--
  tests/test_cases/src/lib.rs                   | 10 +++
- .../src/test_virtiofs_readdirplus_refs.rs     | 72 +++++++++++++++++++
- 3 files changed, 100 insertions(+), 3 deletions(-)
+ .../src/test_virtiofs_readdirplus_refs.rs     | 79 +++++++++++++++++++
+ 3 files changed, 108 insertions(+), 6 deletions(-)
  create mode 100644 tests/test_cases/src/test_virtiofs_readdirplus_refs.rs
 
 diff --git a/src/devices/src/virtio/fs/linux/passthrough.rs b/src/devices/src/virtio/fs/linux/passthrough.rs
-index dc1fdbdc..d3775116 100644
+index dc1fdbdc..fb2a3d66 100644
 --- a/src/devices/src/virtio/fs/linux/passthrough.rs
 +++ b/src/devices/src/virtio/fs/linux/passthrough.rs
-@@ -565,6 +565,7 @@ impl PassthroughFs {
+@@ -28,8 +28,6 @@ use super::super::inode_alloc::InodeAllocator;
+ use super::super::multikey::MultikeyBTreeMap;
+ pub use super::super::{CachePolicy, PermissionSemantics};
+ 
+-const CURRENT_DIR_CSTR: &[u8] = b".\0";
+-const PARENT_DIR_CSTR: &[u8] = b"..\0";
+ const EMPTY_CSTR: &[u8] = b"\0";
+ const PROC_CSTR: &[u8] = b"/proc/self/fd\0";
+ 
+@@ -565,6 +563,7 @@ impl PassthroughFs {
          }
  
          let mut rem = &buf[..];
@@ -35,7 +44,16 @@ index dc1fdbdc..d3775116 100644
          while !rem.is_empty() {
              // We only use debug asserts here because these values are coming from the kernel and we
              // trust them implicitly.
-@@ -598,6 +599,7 @@ impl PassthroughFs {
+@@ -587,7 +586,7 @@ impl PassthroughFs {
+                 .position(|&a| a == 0)
+                 .expect("LinuxDirent64 name not NUL-terminated");
+             let name = &name[..term];
+-            let res = if name.starts_with(CURRENT_DIR_CSTR) || name.starts_with(PARENT_DIR_CSTR) {
++            let res = if name == b"." || name == b".." {
+                 // We don't want to report the "." and ".." entries. However, returning `Ok(0)` will
+                 // break the loop so return `Ok` with a non-zero value instead.
+                 Ok(1)
+@@ -598,6 +597,7 @@ impl PassthroughFs {
                      type_: u32::from(dirent64.d_ty),
                      name,
                  })
@@ -43,7 +61,7 @@ index dc1fdbdc..d3775116 100644
              };
  
              debug_assert!(
-@@ -608,6 +610,9 @@ impl PassthroughFs {
+@@ -608,6 +608,9 @@ impl PassthroughFs {
              match res {
                  Ok(0) => break,
                  Ok(_) => rem = &rem[dirent64.d_reclen as usize..],
@@ -53,7 +71,7 @@ index dc1fdbdc..d3775116 100644
                  Err(e) => return Err(e),
              }
          }
-@@ -1070,9 +1075,19 @@ impl FileSystem for PassthroughFs {
+@@ -1070,9 +1073,19 @@ impl FileSystem for PassthroughFs {
              // interior '\0' bytes. We trust the kernel to provide us with properly formatted data
              // so we'll just skip the checks here.
              let name = unsafe { CStr::from_bytes_with_nul_unchecked(dir_entry.name) };
@@ -106,10 +124,10 @@ index 7239bb44..e42909ae 100644
          #[cfg(any(feature = "host", target_os = "linux"))]
 diff --git a/tests/test_cases/src/test_virtiofs_readdirplus_refs.rs b/tests/test_cases/src/test_virtiofs_readdirplus_refs.rs
 new file mode 100644
-index 00000000..1b18265b
+index 00000000..0cf8cb7b
 --- /dev/null
 +++ b/tests/test_cases/src/test_virtiofs_readdirplus_refs.rs
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,79 @@
 +#![cfg(target_os = "linux")]
 +
 +use macros::{guest, host};
@@ -161,12 +179,19 @@ index 00000000..1b18265b
 +            for i in 0..20000 {
 +                fs::write(format!("{dir}/{i}"), b"").unwrap();
 +            }
++            for i in 0..1000 {
++                fs::create_dir(format!("{dir}/d{i}")).unwrap();
++            }
 +            // Each pass starts with no dentries cached, so the guest forgets every inode it
-+            // was given, and only references it was never given keep the VMM's fds open.
++            // was given, and only references it was never given keep the VMM's fds open:
++            // those of the entries that did not fit, and of each directory's "." and "..".
 +            for _ in 0..3 {
 +                fs::write("/proc/sys/vm/drop_caches", "2").unwrap();
 +                for entry in fs::read_dir(dir).unwrap() {
-+                    entry.unwrap().metadata().unwrap();
++                    let entry = entry.unwrap();
++                    if entry.metadata().unwrap().is_dir() {
++                        fs::read_dir(entry.path()).unwrap().for_each(drop);
++                    }
 +                }
 +            }
 +            fs::write("/proc/sys/vm/drop_caches", "2").unwrap();

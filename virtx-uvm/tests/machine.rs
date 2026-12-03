@@ -1242,7 +1242,8 @@ fn machine() -> (String, String) {
 
 /// A machine's process holds a descriptor for none of a volume's files its guest is done
 /// with: not one for each file the guest has made or listed, of which a package manager makes
-/// tens of thousands, and not one for an entry of a listing the guest was never sent.
+/// tens of thousands, not one for an entry of a listing the guest was never sent, and not one
+/// for each directory it listed.
 #[cfg(unix)]
 async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with(home: Home) {
     home.volumes.create("data").unwrap();
@@ -1268,16 +1269,17 @@ async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_wit
         }
     };
     let before = open();
-    // `find` stats each entry as it reads the directory, so the kernel asks for each part of
-    // the listing with the entries' attributes.
+    // `find` stats each entry as it reads a directory, so the kernel asks for each part of
+    // the listing with the entries' attributes, and lists each directory it finds.
     let many = "mkdir /data/many && cd /data/many && seq 20000 | xargs touch \
-        && for i in 1 2 3; do find /data/many -type f > /dev/null; done";
+        && seq 2000 | sed s/^/d/ | xargs mkdir \
+        && for i in 1 2 3; do find /data/many > /dev/null; done";
     assert_eq!(run(&sandbox, &["sh", "-c", many], None).await.unwrap().1, 0);
     let after = open();
     close(sandbox).await;
     assert!(
         after < before + 100,
-        "{before} open before 20000 files were made and listed, {after} after"
+        "{before} open before 20000 files and 2000 directories were made and listed, {after} after"
     );
 }
 

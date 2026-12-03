@@ -11,23 +11,49 @@ A guest listing large directories again and again, as a package manager does ove
 
 ## What it changes
 
-The commit of libkrun#1050 as it is, which fixes libkrun#1049: an entry that is not added to the reply gives back the reference its lookup took, and a name removed since the directory was read lists without attributes, as upstream's macOS readdirplus does since libkrun#943. It brings libkrun's own test of it, virtiofs-readdirplus-refs, which virtx does not run.
+The commit of libkrun#1050 as it is, which fixes libkrun#1049: an entry that is not added to the reply gives back the reference its lookup took, a name removed since the directory was read lists without attributes, and a reply sends the entries already in it when a later one fails, as upstream's macOS backend does since libkrun#943. It brings libkrun's own test of it, virtiofs-readdirplus-refs, which virtx does not run.
 
 ## When it can go
 
 When libkrun#1050 is merged.
 ---
- .../src/virtio/fs/linux/passthrough.rs        | 16 ++++-
+ .../src/virtio/fs/linux/passthrough.rs        | 21 +++++-
  tests/test_cases/src/lib.rs                   | 10 +++
  .../src/test_virtiofs_readdirplus_refs.rs     | 72 +++++++++++++++++++
- 3 files changed, 95 insertions(+), 3 deletions(-)
+ 3 files changed, 100 insertions(+), 3 deletions(-)
  create mode 100644 tests/test_cases/src/test_virtiofs_readdirplus_refs.rs
 
 diff --git a/src/devices/src/virtio/fs/linux/passthrough.rs b/src/devices/src/virtio/fs/linux/passthrough.rs
-index dc1fdbdc..2669fe2d 100644
+index dc1fdbdc..d3775116 100644
 --- a/src/devices/src/virtio/fs/linux/passthrough.rs
 +++ b/src/devices/src/virtio/fs/linux/passthrough.rs
-@@ -1070,9 +1070,19 @@ impl FileSystem for PassthroughFs {
+@@ -565,6 +565,7 @@ impl PassthroughFs {
+         }
+ 
+         let mut rem = &buf[..];
++        let mut added = false;
+         while !rem.is_empty() {
+             // We only use debug asserts here because these values are coming from the kernel and we
+             // trust them implicitly.
+@@ -598,6 +599,7 @@ impl PassthroughFs {
+                     type_: u32::from(dirent64.d_ty),
+                     name,
+                 })
++                .inspect(|&n| added |= n > 0)
+             };
+ 
+             debug_assert!(
+@@ -608,6 +610,9 @@ impl PassthroughFs {
+             match res {
+                 Ok(0) => break,
+                 Ok(_) => rem = &rem[dirent64.d_reclen as usize..],
++                // Failing the reply would drop the entries already in it, and the kernel
++                // would never forget them: send those instead, as the macOS backend does.
++                Err(_) if added => break,
+                 Err(e) => return Err(e),
+             }
+         }
+@@ -1070,9 +1075,19 @@ impl FileSystem for PassthroughFs {
              // interior '\0' bytes. We trust the kernel to provide us with properly formatted data
              // so we'll just skip the checks here.
              let name = unsafe { CStr::from_bytes_with_nul_unchecked(dir_entry.name) };

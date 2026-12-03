@@ -266,10 +266,11 @@ pub(super) fn boot(machine: MachineConfig, ctrlin: File, io: (File, File)) -> Re
             false => FsDevice::new(&tag, host),
         }
         .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
-        // No lookup kept past its use: the guest lets go of a file it is done with at once,
-        // not when its memory runs short. Linux's server holds a descriptor for each file the
-        // guest holds, so a guest holding every file it touched runs this process out of them;
-        // the other hosts' hold none, and keep libkrun's default.
+        // No lookup kept past its use: with an entry timeout of 0, and no other, virtio-fs has
+        // the guest let go of a file it is done with at once, not when its memory runs short.
+        // Linux's server holds a descriptor for each file the guest holds, so a guest holding
+        // every file it touched runs this process out of them; the other hosts' hold none, and
+        // keep libkrun's default.
         #[cfg(target_os = "linux")]
         let share = {
             let mut share = share;

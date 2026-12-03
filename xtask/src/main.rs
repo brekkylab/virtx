@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::{OnceLock, atomic::Ordering};
 use std::{
     env,
     ffi::OsString,
@@ -932,6 +932,12 @@ fn compile_servers(options: &Options) -> anyhow::Result<()> {
 /// puts it there, and the fixture before it serves.
 fn ready(exe: &Path) -> anyhow::Result<()> {
     let kernel = kernel_library()?;
+    // One from another tag or other patches would boot, and fail only what they change.
+    ensure!(
+        kernel_is_current()?,
+        "{} is not built from this checkout's libkrunfw tag and patches -- run `cargo xtask build kernel`",
+        kernel.display()
+    );
     let dir = exe
         .parent()
         .context("the server binary is in a directory")?;
@@ -1164,6 +1170,23 @@ fn build_kernel() -> anyhow::Result<()> {
     let status = sh.status().context("running build-libkrunfw.sh")?;
     ensure!(status.success(), "building the guest kernel failed");
     Ok(())
+}
+
+/// Whether `build/krunfw` holds this host's kernel built from the tag and the patches this
+/// checkout pins: the script's own answer, so that the two never judge a kernel apart. Asked
+/// once a run.
+fn kernel_is_current() -> anyhow::Result<bool> {
+    static CURRENT: OnceLock<bool> = OnceLock::new();
+    if let Some(current) = CURRENT.get() {
+        return Ok(*current);
+    }
+    let status = Command::new("sh")
+        .arg(root_path().join("3rdparty/_scripts/build-libkrunfw.sh"))
+        .env("LIBKRUNFW_CHECK", "1")
+        .env_remove("LIBKRUNFW_TARGET")
+        .status()
+        .context("running build-libkrunfw.sh")?;
+    Ok(*CURRENT.get_or_init(|| status.success()))
 }
 
 /// Build `/alib` into [`alib_dir`].

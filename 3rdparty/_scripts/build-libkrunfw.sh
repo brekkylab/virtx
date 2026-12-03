@@ -21,6 +21,7 @@
 #
 #     3rdparty/_scripts/build-libkrunfw.sh        # build unless build/krunfw has this kernel
 #     LIBKRUNFW_REBUILD=1 3rdparty/_scripts/...   # build again over what is there
+#     LIBKRUNFW_CHECK=1 3rdparty/_scripts/...     # build nothing; fail unless it has this kernel
 #
 # # Where the kernel is built
 #
@@ -102,8 +103,14 @@ esac
 # several targets into `build/krunfw`, each from a tree of its own time.
 RECORD="$PREFIX/.virtx-tree-$TARGET"
 # shellcheck disable=SC2086
-if [ -z "${LIBKRUNFW_REBUILD:-}" ] && [ -n "$(find "$PREFIX" -maxdepth 1 -name "$PATTERN" 2>/dev/null)" ] \
+if [ -n "$(find "$PREFIX" -maxdepth 1 -name "$PATTERN" 2>/dev/null)" ] \
     && [ "$(cat "$RECORD" 2>/dev/null)" = "$TREE" ]; then
+    CURRENT=1
+fi
+if [ -n "${LIBKRUNFW_CHECK:-}" ]; then
+    if [ -n "${CURRENT:-}" ]; then exit 0; else exit 1; fi
+fi
+if [ -z "${LIBKRUNFW_REBUILD:-}" ] && [ -n "${CURRENT:-}" ]; then
     echo "libkrunfw already built in $PREFIX (LIBKRUNFW_REBUILD=1 to build it again)"
     exit 0
 fi

@@ -2279,15 +2279,23 @@ async fn a_sandbox_s_port_on_local_is_reached_while_it_is_taken(home: Home) {
 }
 
 /// A container engine in a sandbox adds its rules with the image's iptables and ip6tables, over
-/// nf_tables or legacy: Docker's masquerade, and its `addrtype` and `conntrack` matches.
+/// nf_tables or legacy: Docker's masquerade, its `addrtype` and `conntrack` matches, a published
+/// port's DNAT, and rules in the raw, mangle and filter tables with `-j REJECT`.
 async fn a_sandbox_s_iptables_adds_the_rules_a_container_engine_does(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let rules = "apk add --no-cache -q iptables iptables-legacy >/dev/null || exit 9
         for t in iptables-nft iptables-legacy ip6tables-nft ip6tables-legacy; do
-            case $t in ip6*) net=fd00:dead::/64 ;; *) net=172.17.0.0/16 ;; esac
+            case $t in
+                ip6*) net=fd00:dead::/64 ip=fd00:dead::2 to=[fd00:dead::2]:80 ;;
+                *) net=172.17.0.0/16 ip=172.17.0.2 to=172.17.0.2:80 ;;
+            esac
             $t -t nat -A POSTROUTING -s $net ! -o docker0 -j MASQUERADE || exit 1
             $t -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j RETURN || exit 1
+            $t -t nat -A PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $to || exit 1
             $t -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
+            $t -A FORWARD -i docker0 -o docker0 -j REJECT || exit 1
+            $t -t raw -A PREROUTING -d $ip ! -i docker0 -j DROP || exit 1
+            $t -t mangle -A PREROUTING -i docker0 -j MARK --set-mark 1 || exit 1
             echo $t
         done";
     let (lines, code) = run(&sandbox, &["sh", "-c", rules], None).await.unwrap();

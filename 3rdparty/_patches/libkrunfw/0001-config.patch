@@ -13,7 +13,7 @@ The options are added at the end of the aarch64 and x86_64 configs, where they o
 
 ## When it can go
 
-When libkrunfw's own config has `CONFIG_NETFILTER_XTABLES` and `CONFIG_NFT_COMPAT` on, with the matches and targets above, and virtx builds that release.
+When libkrunfw's own config has every option this patch appends, and virtx builds that release. The two halves can go apart. `iptables-nft`'s half is `CONFIG_NETFILTER_XTABLES`, `CONFIG_NFT_COMPAT` and the `CONFIG_NETFILTER_XT_*` options; `iptables-legacy`'s is `CONFIG_NETFILTER_XTABLES_LEGACY` and the `CONFIG_IP_NF_*` and `CONFIG_IP6_NF_*` options. Upstream turned on nf_tables without xtables, so it may well turn on the first half alone: then those lines go, and the legacy half stays.
 ---
  config-libkrunfw_aarch64 | 38 ++++++++++++++++++++++++++++++++++++++
  config-libkrunfw_x86_64  | 38 ++++++++++++++++++++++++++++++++++++++

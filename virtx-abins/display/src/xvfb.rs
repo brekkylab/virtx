@@ -58,14 +58,13 @@ impl Server {
             .map_err(|e| format!("creating {}: {e}", log_path.display()))?;
 
         // The keymaps, where `-xkbdir` names them, and xkbcomp, which the server runs as
-        // `<-xkbbindir>/xkbcomp` by /bin/sh: a link to its memfd here, which the server's children
-        // reach through this process's fds.
+        // `./xkbcomp` by /bin/sh (build-xvfb.sh builds it so): a link to its memfd in the
+        // directory the server is started in, this display's, which the server's children reach
+        // through this process's fds.
         let keymaps = dir.join("xkb");
         unpack(KEYMAPS, &keymaps)?;
         let xkbcomp = memfd(c"xkbcomp", XKBCOMP)?;
-        let bin = dir.join("bin");
-        std::fs::create_dir_all(&bin).map_err(|e| format!("creating {}: {e}", bin.display()))?;
-        let link = bin.join("xkbcomp");
+        let link = dir.join("xkbcomp");
         let _ = std::fs::remove_file(&link);
         let target = format!("/proc/{}/fd/{}", std::process::id(), xkbcomp.as_raw_fd());
         std::os::unix::fs::symlink(&target, &link)
@@ -82,8 +81,8 @@ impl Server {
             .args(["-nolisten", "tcp"])
             .arg("-xkbdir")
             .arg(&keymaps)
-            .arg("-xkbbindir")
-            .arg(&bin)
+            // Where its `./xkbcomp` is, for as long as it runs: it never changes directory.
+            .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|e| e.to_string())?)
             .stderr(log);

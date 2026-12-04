@@ -12,8 +12,8 @@
 #               it, and the GL entry points the server's GLX links are Mesa's glapi with no GL
 #               behind them (xvfb-gl.c): the server calls GL only for an indirect context,
 #               which dril never makes.
-#     xkbcomp   the keymap compiler, static too, which the server runs for each keymap from
-#               the directory `-xkbbindir` names (3rdparty/_patches/xserver/0002).
+#     xkbcomp   the keymap compiler, static too, which the server runs for each keymap as
+#               `./xkbcomp`: from the directory it is started in.
 #     xkb/      xkeyboard-config's keymaps, the directory `-xkbdir` names.
 #
 # The server's fonts are its built-in ones, `fixed` and `cursor` (`-fp built-ins`): a program
@@ -203,8 +203,11 @@ Cflags: -I$WORK/src/mesa-26.2.6/include
 PC
 
 # The server: Xvfb alone, every extension it can have but those that need a GPU or the
-# system's services. Its keymaps' and xkbcomp's directories and its fonts are the system's
-# by default; display names its own.
+# system's services. Its keymaps' directory and its fonts are the system's by default, and
+# display names its own. xkbcomp's directory is `.`, which the server takes as it is and runs
+# `./xkbcomp` with, and it never changes its directory: display starts it in the screen's own
+# directory, with xkbcomp there. A fixed directory would be one link that every display on the
+# machine shared, and that a display run by a user other than root might not be able to write.
 cd "$WORK/src/xorg-server-21.1.24"
 for patch in /build/patches/xserver/*.patch; do
     patch -p1 -s <"$patch"
@@ -218,7 +221,7 @@ quiet env PKG_CONFIG_PATH="$GL/pkgconfig:$PKG_CONFIG_PATH" LIBRARY_PATH="$DEPS/l
     -Dglx=true -Dglamor=false -Ddri1=false -Ddri2=false -Ddri3=false \
     -Dudev=false -Dudev_kms=false -Dsystemd_logind=false -Dsecure-rpc=false \
     -Dxdmcp=false -Dxdm-auth-1=false -Dsha1=libmd \
-    -Dxkb_dir=/usr/share/X11/xkb -Dxkb_bin_dir=/usr/bin -Dxkb_output_dir=/tmp \
+    -Dxkb_dir=/usr/share/X11/xkb -Dxkb_bin_dir=. -Dxkb_output_dir=/tmp \
     -Ddefault_font_path=built-ins -Ddocs=false -Ddevel-docs=false
 quiet ninja -C build -j "$JOBS" hw/vfb/Xvfb
 cp build/hw/vfb/Xvfb "$OUT/Xvfb"
@@ -246,9 +249,10 @@ for program in "$OUT/Xvfb" "$OUT/xkbcomp"; do
 done
 
 # The server starts with its own keymaps, xkbcomp and fonts and nothing else, and has GLX.
+# Started in OUT, whose xkbcomp it runs: without a keymap, it would not start.
 rm -f /tmp/.X9-lock /tmp/.X11-unix/X9
-"$OUT/Xvfb" :9 -nolisten tcp -xkbdir "$OUT/xkb" -xkbbindir "$OUT" -fp built-ins \
-    +extension GLX >"$WORK/smoke.log" 2>&1 &
+cd "$OUT"
+./Xvfb :9 -nolisten tcp -xkbdir "$OUT/xkb" -fp built-ins +extension GLX >"$WORK/smoke.log" 2>&1 &
 server=$!
 for i in $(seq 50); do [ -e /tmp/.X11-unix/X9 ] && break; sleep 0.2; done
 if ! DISPLAY=:9 xdpyinfo -queryExtensions | grep -q GLX; then

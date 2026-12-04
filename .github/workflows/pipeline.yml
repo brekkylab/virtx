@@ -285,7 +285,23 @@ jobs:
         id: alib
         with:
           path: alib
-          key: alib-${{ matrix.arch }}-${{ hashFiles('xtask/scripts/build-alib.sh', '3rdparty/_patches/mesa/**') }}
+          key: alib-${{ matrix.arch }}-${{ hashFiles('xtask/scripts/build-alib.sh', '3rdparty/_patches/mesa/**', '3rdparty/_patches/Implib.so/**') }}
+
+      # ubuntu-26.04 pins Docker 29.4.2, whose seccomp profile refuses socketcall(2), the only way
+      # the i686 image's glibc opens a socket, so alib's 32-bit build has no network. 29.4.3 undid
+      # it (moby/moby#52537). To go once the image is past it (actions/runner-images#14790).
+      - name: Docker past 29.4.2
+        if: steps.alib.outputs.cache-hit != 'true' && matrix.arch == 'x86_64'
+        run: |
+          [ "$(docker version --format '{{.Server.Version}}')" = 29.4.2 ] || exit 0
+          sudo install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/docker.gpg
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" |
+            sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+          sudo apt-get update -qq
+          version=$(apt-cache madison docker-ce | awk '{ print $3 }' | grep '^5:29\.7\.2-' | head -1)
+          sudo apt-get install -y -qq "docker-ce=$version" "docker-ce-cli=$version"
+          docker version --format '{{.Server.Version}}'
 
       - name: alib
         if: steps.alib.outputs.cache-hit != 'true'

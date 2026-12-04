@@ -9,8 +9,11 @@
 # the C library of the program that loads it: once in Alpine for musl and once in
 # manylinux_2_28 for glibc, glibc at 2.28 so an image as old as that loads it. Each is built in
 # a container of that image for this host's architecture, docker's, as the guest kernel's is in
-# build-libkrunfw.sh, under `build/alib/<libc>/` of this repository. What lands in PREFIX/musl
-# or PREFIX/glibc is what `/alib/musl` or `/alib/glibc` holds, by the names the agent's
+# build-libkrunfw.sh, under `build/alib/<libc>/` of this repository. On x86_64 glibc is built
+# once more in manylinux_2_28's i686 image, for the 32-bit programs an x86_64 guest runs:
+# Wine's and Proton's 32-bit side, which a 32-bit Windows game's Direct3D reaches Vulkan
+# through, and 32-bit Linux games. What lands in PREFIX/musl, PREFIX/glibc or PREFIX/glibc32 is
+# what `/alib/musl`, `/alib/glibc` or `/alib/glibc32` holds, by the names the agent's
 # `alib_env` (virtx-uvm-guest/src/main.rs) gives the guest:
 #
 #     libvulkan.so.1        the loader, which a Vulkan program links or opens
@@ -23,7 +26,8 @@
 # of their functions it calls is a trampoline (Implib.so) that loads that library from the image
 # on the first call, so a program that never presents never needs one, and a headless image
 # runs venus as it would without. It is built with no shader cache, which would want more.
-# Mesa is patched with 3rdparty/_patches/mesa, in order.
+# Mesa is patched with 3rdparty/_patches/mesa, and Implib.so with 3rdparty/_patches/Implib.so,
+# each in order.
 # Mesa is MIT-licensed, libdrm MIT, the loader Apache-2.0, and Implib.so MIT. Their tarballs are
 # fetched into the build directory and checked against the sha256 pinned below.
 set -eu
@@ -48,10 +52,12 @@ fi
 mkdir -p "$BUILD" "$PREFIX"
 PREFIX="$(cd "$PREFIX" && pwd)"
 
-# Mesa's patches, where the containers see them.
+# Mesa's and Implib.so's patches, where the containers see them.
 rm -rf "$BUILD/patches"
-mkdir -p "$BUILD/patches/mesa"
-cp "$ROOT"/3rdparty/_patches/mesa/*.patch "$BUILD/patches/mesa/"
+for project in mesa Implib.so; do
+    mkdir -p "$BUILD/patches/$project"
+    cp "$ROOT/3rdparty/_patches/$project"/*.patch "$BUILD/patches/$project/"
+done
 
 # Written out rather than passed to `docker run sh -c`, so that the quoting survives a Windows
 # command line intact.
@@ -59,8 +65,12 @@ cat > "$BUILD/build.sh" <<'EOF'
 set -eu
 
 WORK=/build/$LIBC
-# What the libraries are built into, and what of it goes to /alib.
-STAGE=$WORK/stage
+# What the libraries are built into, and what of it goes to /alib. The stage, where the
+# pkg-config files are, is in the container's own filesystem: a host directory Docker Desktop
+# shares in can have inode numbers past 32 bits, and the i686 image's pkg-config, built
+# without large-file support, cannot stat a directory there and leaves it off its search path
+# without a word, so Mesa would link the image's X libraries in place of the trampolines.
+STAGE=/tmp/stage
 OUT=$WORK/out
 rm -rf "$WORK/src" "$WORK/x11" "$STAGE" "$OUT"
 mkdir -p "$WORK/sources" "$WORK/src" "$STAGE" "$OUT"
@@ -130,10 +140,14 @@ mkdir -p "$X11" "$STAGE/lib/pkgconfig"
 X11_LIBS="xcb:libxcb.so.1 x11-xcb:libX11-xcb.so.1 xcb-dri3:libxcb-dri3.so.0
     xcb-present:libxcb-present.so.0 xcb-randr:libxcb-randr.so.0 xcb-shm:libxcb-shm.so.0
     xcb-sync:libxcb-sync.so.1 xcb-xfixes:libxcb-xfixes.so.0 xshmfence:libxshmfence.so.1"
+IMPLIB=$WORK/src/Implib.so-a3e167cf978a5b8a38ec0f710d8c4331e8dcdd9a
+for patch in /build/patches/Implib.so/*.patch; do
+    patch -p1 -s -d "$IMPLIB" <"$patch"
+done
 for pair in $X11_LIBS; do
     name=${pair%%:*} soname=${pair#*:}
     libdir=$(PKG_CONFIG_PATH= pkg-config --variable=libdir "$name")
-    "$python" "$WORK/src/Implib.so-a3e167cf978a5b8a38ec0f710d8c4331e8dcdd9a/implib-gen.py" \
+    "$python" "$IMPLIB/implib-gen.py" \
         -q --target "$(uname -m)-linux-gnu" --outdir "$X11" "$libdir/$soname"
 done
 # Beside the trampolines, two things they cannot be:
@@ -252,10 +266,12 @@ done
 # The loader comes before the image's own on LD_LIBRARY_PATH, so it exports every window
 # system's entry point a distribution's loader does: a program linked against one, GTK 4 for
 # Wayland's, fails to start on any it lacks, whichever window system it runs on. None of them
-# links anything; the X ones want X's headers, Wayland's none.
+# links anything; the X ones want X's headers, Wayland's none. It looks for drivers, layers and
+# settings under /etc, as a distribution's does: left to itself it would look under the stage's
+# etc/ first, a path of this build's that is /tmp/stage in the guest.
 cd "$WORK/src/Vulkan-Loader-vulkan-sdk-1.4.363.0"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$STAGE" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_INSTALL_PREFIX="$STAGE" -DCMAKE_INSTALL_LIBDIR=lib -DSYSCONFDIR=/etc \
     -DCMAKE_PREFIX_PATH="$STAGE" \
     -DCMAKE_SHARED_LINKER_FLAGS="$LINK" \
     -DBUILD_WSI_XCB_SUPPORT=ON -DBUILD_WSI_XLIB_SUPPORT=ON -DBUILD_WSI_XLIB_XRANDR_SUPPORT=OFF \
@@ -326,15 +342,22 @@ du -sh "/alib/$LIBC"/*
 EOF
 
 # Docker Hub's images through mirror.gcr.io, which has no rate limit for an anonymous pull.
-for libc in musl glibc; do
+LIBCS="musl glibc"
+if [ "$ARCH" = x86_64 ]; then LIBCS="$LIBCS glibc32"; fi
+for libc in $LIBCS; do
+    platform=
     case "$libc" in
         musl) image=mirror.gcr.io/library/alpine:3.22 ;;
         glibc) image=quay.io/pypa/manylinux_2_28_$ARCH:2026.11.07-1 ;;
+        # Its entry point runs what it is given under linux32, so that `uname -m` says i686,
+        # as the build expects.
+        glibc32) image=quay.io/pypa/manylinux_2_28_i686:2026.11.07-1 platform=--platform=linux/386 ;;
     esac
     echo "alib: $libc in $image"
     # MSYS/Git Bash rewrites arguments that look like absolute paths; this stops it turning
     # the container-side ones into Windows paths.
-    MSYS_NO_PATHCONV=1 docker run --rm \
+    # shellcheck disable=SC2086
+    MSYS_NO_PATHCONV=1 docker run --rm $platform \
         -e LIBC="$libc" \
         -v "$BUILD:/build" \
         -v "$PREFIX:/alib" \

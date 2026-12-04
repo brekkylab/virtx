@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::{OnceLock, atomic::Ordering};
 use std::{
     env,
     ffi::OsString,
@@ -932,11 +932,18 @@ fn compile_servers(options: &Options) -> anyhow::Result<()> {
 /// puts it there, and the fixture before it serves.
 fn ready(exe: &Path) -> anyhow::Result<()> {
     let kernel = kernel_library()?;
+    // One from another tag or other patches would boot, and fail only what they change.
+    ensure!(
+        kernel_is_current()?,
+        "{} is not built from this checkout's libkrunfw tag and patches -- run `cargo xtask build kernel`",
+        kernel.display()
+    );
     let dir = exe
         .parent()
         .context("the server binary is in a directory")?;
     let beside = dir.join(kernel.file_name().expect("the kernel is a file"));
-    if !beside.is_file() {
+    // Replaced whenever it is not the one built, which a new kernel under the same name is not.
+    if !same_contents(&kernel, &beside) {
         place(&kernel, &beside)?;
     }
     let alib = alib_dir();
@@ -1165,6 +1172,23 @@ fn build_kernel() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `build/krunfw` holds this host's kernel built from the tag and the patches this
+/// checkout pins: the script's own answer, so that the two never judge a kernel apart. Asked
+/// once a run.
+fn kernel_is_current() -> anyhow::Result<bool> {
+    static CURRENT: OnceLock<bool> = OnceLock::new();
+    if let Some(current) = CURRENT.get() {
+        return Ok(*current);
+    }
+    let status = Command::new("sh")
+        .arg(root_path().join("3rdparty/_scripts/build-libkrunfw.sh"))
+        .env("LIBKRUNFW_CHECK", "1")
+        .env_remove("LIBKRUNFW_TARGET")
+        .status()
+        .context("running build-libkrunfw.sh")?;
+    Ok(*CURRENT.get_or_init(|| status.success()))
+}
+
 /// Build `/alib` into [`alib_dir`].
 ///
 /// The whole of it is in [`build-alib.sh`](../scripts/build-alib.sh), including why it is
@@ -1348,6 +1372,14 @@ fn place(from: &Path, to: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("copying {} to {}", from.display(), part.display()))?;
     fs::rename(&part, to)
         .with_context(|| format!("renaming {} to {}", part.display(), to.display()))
+}
+
+/// Whether `b` is a file with `a`'s bytes; false where either cannot be read.
+fn same_contents(a: &Path, b: &Path) -> bool {
+    let len = |path: &Path| fs::metadata(path).ok().map(|meta| meta.len());
+    len(a).is_some()
+        && len(a) == len(b)
+        && matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn place_dir(from: &Path, to: &Path) -> anyhow::Result<()> {

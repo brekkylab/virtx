@@ -23,6 +23,10 @@
   "bugs": {
     "url": "https://github.com/brekkylab/virtx/issues"
   },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
   "type": "module",
   "main": "index.js",
   "types": "index.d.ts",
@@ -36,8 +40,8 @@
   ],
   "scripts": {
     "build": "node build.cjs",
-    "prepare": "npm run build",
-    "pretest": "npm run build",
+    "prepare": "node build.cjs --release",
+    "pretest": "node build.cjs",
     "test": "cargo xtask fixture -- node --test --test-concurrency=1 '__test__/**/*.spec.mjs'"
   }
 }

@@ -1,5 +1,6 @@
 // Builds `virtx-web` for `wasm32-unknown-unknown` and writes the module and its bindings into
-// `pkg/`, which `index.js` imports (`npm install` runs this).
+// `pkg/`, which `index.js` imports: in `release` as `npm install` and `npm pack` run it, and
+// in `dev` as `npm test` does.
 //
 //   node build.cjs [--release]
 //

@@ -333,11 +333,26 @@ fn a_sandbox_without_a_gpu_has_alib_and_is_given_none_of_it() {
     }
 }
 
+/// Whether `vulkaninfo --summary` printed `lines` with venus among its devices and each device
+/// once. venus offers every device the host's Vulkan has, so a host can show several; a driver
+/// loaded twice shows one of them twice, by the same `deviceUUID`.
+fn venus_each_device_once(lines: &[String]) -> bool {
+    let uuids: Vec<&str> = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| line.starts_with("deviceUUID"))
+        .collect();
+    let distinct: std::collections::HashSet<&str> = uuids.iter().copied().collect();
+    !uuids.is_empty()
+        && distinct.len() == uuids.len()
+        && lines.iter().any(|line| line.contains("Venus"))
+}
+
 /// In a sandbox with a GPU, a command finds `/alib`'s libraries for the image's C library on
 /// `LD_LIBRARY_PATH`, and Vulkan reaches the host's through their venus, in an image with no
 /// driver of its own: Alpine's `vulkan-tools` brings the loader alone, and Debian bookworm's
 /// Mesa has no venus. On x86_64 glibc's 32-bit libraries follow, and a 64-bit program still
-/// sees venus once.
+/// sees each device once.
 #[test]
 #[ignore = "needs alib/ beside the server and a GPU on the host"]
 fn a_gpu_sandbox_runs_vulkan_with_no_driver_in_the_image() {
@@ -369,17 +384,13 @@ fn a_gpu_sandbox_runs_vulkan_with_no_driver_in_the_image() {
         assert_eq!(code, 0, "{image}: {lines:?}");
         let (lines, code) = run(&sandbox, &["vulkaninfo", "--summary"]);
         assert_eq!(code, 0, "{image}: {lines:?}");
-        assert_eq!(
-            lines.iter().filter(|line| line.contains("Venus")).count(),
-            1,
-            "{image}: {lines:?}"
-        );
+        assert!(venus_each_device_once(&lines), "{image}: {lines:?}");
         sandbox.remove().wait().unwrap();
     }
 }
 
 /// A 32-bit program in a GPU sandbox on x86_64 reaches the host's GPU through `/alib`'s 32-bit
-/// venus, once. Debian's i386 `vulkaninfo` has no driver of its own: it takes `/alib/glibc32`'s
+/// venus, each device once. Debian's i386 `vulkaninfo` has no driver of its own: it takes `/alib/glibc32`'s
 /// loader, passing over the 64-bit one before it on `LD_LIBRARY_PATH`, and of the two manifests
 /// named that loader opens the 32-bit one alone. It needs a guest kernel that runs i386 ELF.
 #[cfg(target_arch = "x86_64")]
@@ -401,10 +412,6 @@ fn a_32_bit_program_in_a_gpu_sandbox_runs_vulkan() {
     assert_eq!(run(&sandbox, &["sh", "-c", class]), (vec!["01".into()], 0));
     let (lines, code) = run(&sandbox, &["vulkaninfo", "--summary"]);
     assert_eq!(code, 0, "{lines:?}");
-    assert_eq!(
-        lines.iter().filter(|line| line.contains("Venus")).count(),
-        1,
-        "{lines:?}"
-    );
+    assert!(venus_each_device_once(&lines), "{lines:?}");
     sandbox.remove().wait().unwrap();
 }

@@ -127,7 +127,6 @@ pub(crate) fn extents(text: &str) -> io::Result<Vec<(PathBuf, u64)>> {
 
 #[cfg(test)]
 mod tests {
-    use PathBuf;
 
     use super::*;
 

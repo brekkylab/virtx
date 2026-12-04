@@ -42,7 +42,7 @@ pub use client::Client;
 pub use ensure::{cache_root, ensure_virtx};
 pub use error::Source;
 #[cfg(feature = "client")]
-pub use error::{Error, Members};
+pub use error::{Error, Failure, Members};
 pub use files::*;
 pub use image::*;
 pub use log_entry::{LogEntry, UnknownEntry};

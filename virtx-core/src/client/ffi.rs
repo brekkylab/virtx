@@ -6,140 +6,54 @@ use std::{
     slice,
 };
 
-use bytes::Bytes;
-use futures_util::StreamExt;
-
+use futures_util::{StreamExt, stream};
 use tokio::process::Command;
-
-use serde::Deserialize;
 
 use super::Client;
 use crate::{
-    Auth, Error, PortSpec,
+    Auth, Error,
     ffi::{
-        Runtime, VIRTX_OK, VirtxBytes, VirtxFuture, VirtxStream, done, encode, failure, json,
+        self, Runtime, VIRTX_OK, VirtxBytes, VirtxFuture, VirtxStream, done, encode, failure, json,
         release, retain, share, start_on_thread, write,
     },
-    files::{FileMoveArgs, FilePathArgs, FileReadArgs, FileRemoveArgs, FileWriteArgs},
-    image::{
-        ImageBuildArgs, ImageDownloadArgs, ImagePullArgs, ImagePushArgs, ImageRemoveArgs,
-        ImageTagArgs, ImageUntagArgs, ImageUploadArgs,
-    },
-    package::{PackagePutArgs, PackageSandboxCreateArgs},
-    project::{ProjectCreateArgs, Role},
-    sandbox::{SandboxCreateArgs, SandboxExecArgs, SandboxResizeArgs},
-    volume::{MountSource, VolumeCreateArgs},
 };
 
-/// What names a project or a volume: `{"name": "..."}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Name {
-    name: String,
+/// Start the call `name` on `client`, given the `args_len` bytes at `args` and `data`, and hand
+/// C its future, answered as [`Client::call`] answers.
+///
+/// # Safety
+///
+/// As `virtx_client_build_image`.
+unsafe fn call(
+    client: *mut VirtxClient,
+    name: &'static str,
+    args: *const u8,
+    args_len: usize,
+    data: &[u8],
+) -> *mut VirtxFuture {
+    let args = unsafe { ffi::args(args, args_len) }.map(<[u8]>::to_vec);
+    let data = data.to_vec();
+    unsafe { &(*client).0 }
+        .future_raw(|client| async move { client.call(name, &args?, &data).await })
 }
 
-/// What names a project's members, or one of them, and the role to give them:
-/// `{"project": "...", "user": "...", "role": "owner" or "member"}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Member {
-    project: String,
-    user: Option<String>,
-    role: Option<Role>,
-}
-
-/// What names a sandbox or an image job: `{"id": "..."}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Id {
-    id: String,
-}
-
-/// A package, by its id or its name: `{"package": "..."}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PackageNamed {
-    package: String,
-}
-
-/// What keeping a package takes: `{"name": "...", "args": {...}}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PackagePut {
-    name: String,
-    args: PackagePutArgs,
-}
-
-/// What making a sandbox of a package takes: `{"package": "...", "name": "...", "ports":
-/// [...]}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PackageSandboxCreate {
-    package: String,
-    name: Option<String>,
-    #[serde(default)]
-    ports: Vec<PortSpec>,
-}
-
-/// What resizing a sandbox takes: `{"id": "...", "vcpus": n, "memory_mib": n,
-/// "disk_gib": n}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SandboxResize {
-    id: String,
-    vcpus: Option<u8>,
-    memory_mib: Option<u32>,
-    disk_gib: Option<u32>,
-}
-
-/// What reading an image job's log takes: `{"id": "...", "after": n}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImageJobLogArgs {
-    id: String,
-    after: Option<u64>,
-}
-
-/// What names a volume's mounts, or one of them, and what mounting one takes:
-/// `{"volume": "...", "path": "...", "source": {...}}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Mount {
-    volume: String,
-    #[serde(default)]
-    path: String,
-    source: Option<MountSource>,
-}
-
-/// What starting a process takes: its sandbox beside what `SandboxExecArgs` holds.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Exec {
-    sandbox: String,
-    cmd: Vec<String>,
-    #[serde(default)]
-    stdin: bool,
-    timeout_ms: Option<u64>,
-}
-
-/// What names a sandbox's jobs, or one of them, and what each request to one takes beside:
-/// `{"sandbox": "...", "job": "...", "signal": "...", "data": "...", "eof": bool,
-/// "after": n}`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Job {
-    sandbox: String,
-    job: Option<String>,
-    signal: Option<String>,
-    data: Option<String>,
-    #[serde(default)]
-    eof: bool,
-    after: Option<u64>,
-}
-
-/// The argument that names no `field`, which the call takes.
-fn missing(field: &str) -> Error {
-    Error::Client(format!("missing field `{field}`"))
+/// Start the call `name` on `client` that answers item by item, given the `args_len` bytes at
+/// `args`, and hand C its stream, as [`Client::call_stream`] makes it.
+///
+/// # Safety
+///
+/// As `virtx_client_build_image`.
+unsafe fn call_stream(
+    client: *mut VirtxClient,
+    name: &'static str,
+    args: *const u8,
+    args_len: usize,
+) -> *mut VirtxStream {
+    let args = unsafe { ffi::args(args, args_len) }.map(<[u8]>::to_vec);
+    unsafe { &(*client).0 }.stream(|client| match args {
+        Ok(args) => client.call_stream(name, &args).left_stream(),
+        Err(error) => stream::once(async { Err(error) }).right_stream(),
+    })
 }
 
 /// A `Client`, as C holds it.
@@ -349,11 +263,7 @@ pub unsafe extern "C" fn virtx_client_build_image(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<ImageBuildArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let ImageBuildArgs { recipe, reference } = args?;
-        client.build_image(recipe, reference).await
-    })
+    unsafe { call(client, "build_image", args, args_len, &[]) }
 }
 
 /// Starts pulling `reference` from its registry, to point it at what it pulls, given
@@ -371,11 +281,7 @@ pub unsafe extern "C" fn virtx_client_pull_image(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<ImagePullArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let ImagePullArgs { reference, auth } = args?;
-        client.pull_image(reference, auth).await
-    })
+    unsafe { call(client, "pull_image", args, args_len, &[]) }
 }
 
 /// Starts pushing the image `reference` points at to the registry `reference` names, given
@@ -392,11 +298,7 @@ pub unsafe extern "C" fn virtx_client_push_image(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<ImagePushArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let ImagePushArgs { reference, auth } = args?;
-        client.push_image(reference, auth).await
-    })
+    unsafe { call(client, "push_image", args, args_len, &[]) }
 }
 
 /// Answers with every image job, each as `virtx_client_build_image` answers one.
@@ -406,7 +308,8 @@ pub unsafe extern "C" fn virtx_client_push_image(
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_client_list_image_job(client: *mut VirtxClient) -> *mut VirtxFuture {
-    unsafe { &(*client).0 }.future(|client| async move { client.list_image_job().await })
+    unsafe { &(*client).0 }
+        .future_raw(|client| async move { client.call("list_image_job", &[], &[]).await })
 }
 
 /// Answers with the image job `id`, given `{"id": "..."}`, as `virtx_client_build_image`
@@ -421,8 +324,7 @@ pub unsafe extern "C" fn virtx_client_get_image_job(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Id>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.get_image_job(args?.id).await })
+    unsafe { call(client, "get_image_job", args, args_len, &[]) }
 }
 
 /// Cancels the image job `id` if it runs, and forgets it, given `{"id": "..."}`. Answers
@@ -437,8 +339,7 @@ pub unsafe extern "C" fn virtx_client_remove_image_job(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Id>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.remove_image_job(args?.id).await })
+    unsafe { call(client, "remove_image_job", args, args_len, &[]) }
 }
 
 /// The log of the image job `id`, given `{"id": "...", "after": n}`, `after` optional: from
@@ -456,22 +357,7 @@ pub unsafe extern "C" fn virtx_client_image_job_log(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxStream {
-    let args = unsafe { json::<ImageJobLogArgs>(args, args_len) };
-    unsafe { &(*client).0 }.stream(|client| {
-        async_stream::stream! {
-            let ImageJobLogArgs { id, after } = match args {
-                Ok(args) => args,
-                Err(error) => {
-                    yield Err(error);
-                    return;
-                }
-            };
-            let mut log = client.image_job_log(&id, after);
-            while let Some(entry) = log.next().await {
-                yield entry;
-            }
-        }
-    })
+    unsafe { call_stream(client, "image_job_log", args, args_len) }
 }
 
 /// Answers with every tag on the server's images, as
@@ -482,7 +368,8 @@ pub unsafe extern "C" fn virtx_client_image_job_log(
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_client_list_image(client: *mut VirtxClient) -> *mut VirtxFuture {
-    unsafe { &(*client).0 }.future(|client| async move { client.list_image().await })
+    unsafe { &(*client).0 }
+        .future_raw(|client| async move { client.call("list_image", &[], &[]).await })
 }
 
 /// Points the tag `target` at the image `source` names, given
@@ -498,11 +385,7 @@ pub unsafe extern "C" fn virtx_client_tag_image(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<ImageTagArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let ImageTagArgs { source, target } = args?;
-        client.tag_image(source, target).await
-    })
+    unsafe { call(client, "tag_image", args, args_len, &[]) }
 }
 
 /// Removes the tag `reference`, leaving its image, given `{"reference": "name:tag"}`.
@@ -517,9 +400,7 @@ pub unsafe extern "C" fn virtx_client_untag_image(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<ImageUntagArgs>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.untag_image(args?.reference).await })
+    unsafe { call(client, "untag_image", args, args_len, &[]) }
 }
 
 /// Removes the image `reference` names and every tag on it in that name, given
@@ -534,9 +415,7 @@ pub unsafe extern "C" fn virtx_client_remove_image(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<ImageRemoveArgs>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.remove_image(args?.reference).await })
+    unsafe { call(client, "remove_image", args, args_len, &[]) }
 }
 
 /// Writes the image `reference` names to `path` as an OCI image layout in a tar archive,
@@ -554,22 +433,7 @@ pub unsafe extern "C" fn virtx_client_download_image(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxStream {
-    let args = unsafe { json::<ImageDownloadArgs>(args, args_len) };
-    unsafe { &(*client).0 }.stream(|client| {
-        async_stream::stream! {
-            let ImageDownloadArgs { reference, path } = match args {
-                Ok(args) => args,
-                Err(error) => {
-                    yield Err(error);
-                    return;
-                }
-            };
-            let mut download = client.download_image(reference, path);
-            while let Some(event) = download.next().await {
-                yield event;
-            }
-        }
-    })
+    unsafe { call_stream(client, "download_image", args, args_len) }
 }
 
 /// Uploads the image in the OCI image layout archive at `path` and points the tag
@@ -586,22 +450,7 @@ pub unsafe extern "C" fn virtx_client_upload_image(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxStream {
-    let args = unsafe { json::<ImageUploadArgs>(args, args_len) };
-    unsafe { &(*client).0 }.stream(|client| {
-        async_stream::stream! {
-            let ImageUploadArgs { path, reference } = match args {
-                Ok(args) => args,
-                Err(error) => {
-                    yield Err(error);
-                    return;
-                }
-            };
-            let mut upload = client.upload_image(path, reference);
-            while let Some(event) = upload.next().await {
-                yield event;
-            }
-        }
-    })
+    unsafe { call_stream(client, "upload_image", args, args_len) }
 }
 
 /// Deletes each image no tag points at and no sandbox uses, and what only such images held.
@@ -613,7 +462,8 @@ pub unsafe extern "C" fn virtx_client_upload_image(
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_client_prune_image(client: *mut VirtxClient) -> *mut VirtxFuture {
-    unsafe { &(*client).0 }.future(|client| async move { client.prune_image().await })
+    unsafe { &(*client).0 }
+        .future_raw(|client| async move { client.call("prune_image", &[], &[]).await })
 }
 
 /// Answers with each project the client has a role in, as
@@ -625,7 +475,8 @@ pub unsafe extern "C" fn virtx_client_prune_image(client: *mut VirtxClient) -> *
 /// `client` is as in `virtx_client_list_volume`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_client_list_project(client: *mut VirtxClient) -> *mut VirtxFuture {
-    unsafe { &(*client).0 }.future(|client| async move { client.list_project().await })
+    unsafe { &(*client).0 }
+        .future_raw(|client| async move { client.call("list_project", &[], &[]).await })
 }
 
 /// Makes the project `name`, the client its owner, given `{"name": "..."}`. Answers with
@@ -640,8 +491,7 @@ pub unsafe extern "C" fn virtx_client_create_project(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<ProjectCreateArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.create_project(args?.name).await })
+    unsafe { call(client, "create_project", args, args_len, &[]) }
 }
 
 /// Answers with the project `name` names, a project of the user's by name or any by its id,
@@ -656,8 +506,7 @@ pub unsafe extern "C" fn virtx_client_get_project(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Name>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.get_project(args?.name).await })
+    unsafe { call(client, "get_project", args, args_len, &[]) }
 }
 
 /// Deletes the project `name` and everything in it, given `{"name": "..."}`. Answers with
@@ -672,8 +521,7 @@ pub unsafe extern "C" fn virtx_client_remove_project(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Name>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.remove_project(args?.name).await })
+    unsafe { call(client, "remove_project", args, args_len, &[]) }
 }
 
 /// Given `{"project": "..."}`, answers with the project's members, as
@@ -688,9 +536,7 @@ pub unsafe extern "C" fn virtx_client_list_project_member(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Member>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.list_project_member(args?.project).await })
+    unsafe { call(client, "list_project_member", args, args_len, &[]) }
 }
 
 /// Given `{"project": "...", "user": "...", "role": "owner" or "member"}`, gives the user
@@ -706,17 +552,7 @@ pub unsafe extern "C" fn virtx_client_set_project_member(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Member>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Member {
-            project,
-            user,
-            role,
-        } = args?;
-        let user = user.ok_or_else(|| missing("user"))?;
-        let role = role.ok_or_else(|| missing("role"))?;
-        client.set_project_member(project, user, role).await
-    })
+    unsafe { call(client, "set_project_member", args, args_len, &[]) }
 }
 
 /// Given `{"project": "...", "user": "..."}`, takes the user's role in the project away.
@@ -731,12 +567,7 @@ pub unsafe extern "C" fn virtx_client_remove_project_member(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Member>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Member { project, user, .. } = args?;
-        let user = user.ok_or_else(|| missing("user"))?;
-        client.remove_project_member(project, user).await
-    })
+    unsafe { call(client, "remove_project_member", args, args_len, &[]) }
 }
 
 /// Answers with the volumes, as `[{"name": "...", "size": n}, ...]`.
@@ -749,7 +580,8 @@ pub unsafe extern "C" fn virtx_client_remove_project_member(
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_client_list_volume(client: *mut VirtxClient) -> *mut VirtxFuture {
-    unsafe { &(*client).0 }.future(|client| async move { client.list_volume().await })
+    unsafe { &(*client).0 }
+        .future_raw(|client| async move { client.call("list_volume", &[], &[]).await })
 }
 
 /// Keeps a new, empty volume under `name`, or a name the server picks if there is none,
@@ -765,8 +597,7 @@ pub unsafe extern "C" fn virtx_client_create_volume(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<VolumeCreateArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.create_volume(args?.name).await })
+    unsafe { call(client, "create_volume", args, args_len, &[]) }
 }
 
 /// Answers with the volume `name`, given `{"name": "..."}`, as `virtx_client_list_volume`
@@ -781,8 +612,7 @@ pub unsafe extern "C" fn virtx_client_get_volume(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Name>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.get_volume(args?.name).await })
+    unsafe { call(client, "get_volume", args, args_len, &[]) }
 }
 
 /// Deletes the volume `name` and everything in it, given `{"name": "..."}`. Answers with
@@ -797,8 +627,7 @@ pub unsafe extern "C" fn virtx_client_remove_volume(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Name>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.remove_volume(args?.name).await })
+    unsafe { call(client, "remove_volume", args, args_len, &[]) }
 }
 
 /// Given `{"volume": "..."}`, answers with the volume's mounts, as
@@ -813,9 +642,7 @@ pub unsafe extern "C" fn virtx_client_list_volume_mount(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Mount>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.list_volume_mount(args?.volume).await })
+    unsafe { call(client, "list_volume_mount", args, args_len, &[]) }
 }
 
 /// Given `{"volume": "...", "path": "...", "source": {...}}`, the source as
@@ -834,16 +661,7 @@ pub unsafe extern "C" fn virtx_client_create_volume_mount(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Mount>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Mount {
-            volume,
-            path,
-            source,
-        } = args?;
-        let source = source.ok_or_else(|| missing("source"))?;
-        client.create_volume_mount(volume, path, source).await
-    })
+    unsafe { call(client, "create_volume_mount", args, args_len, &[]) }
 }
 
 /// Given `{"volume": "...", "path": "..."}`, takes the mount away. Answers with `null`.
@@ -857,11 +675,7 @@ pub unsafe extern "C" fn virtx_client_remove_volume_mount(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Mount>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Mount { volume, path, .. } = args?;
-        client.remove_volume_mount(volume, path).await
-    })
+    unsafe { call(client, "remove_volume_mount", args, args_len, &[]) }
 }
 
 /// The files of a volume or a sandbox: what is at `path`, given
@@ -879,11 +693,7 @@ pub unsafe extern "C" fn virtx_client_stat_file(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FilePathArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FilePathArgs { root, path } = args?;
-        client.stat_file(&root, &path).await
-    })
+    unsafe { call(client, "stat_file", args, args_len, &[]) }
 }
 
 /// Whether anything is at `path`, given as `virtx_client_stat_file` takes it. Answers
@@ -898,11 +708,7 @@ pub unsafe extern "C" fn virtx_client_file_exists(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FilePathArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FilePathArgs { root, path } = args?;
-        client.exists(&root, &path).await
-    })
+    unsafe { call(client, "file_exists", args, args_len, &[]) }
 }
 
 /// Whether a file is at `path`, given as `virtx_client_stat_file` takes it. Answers with
@@ -917,11 +723,7 @@ pub unsafe extern "C" fn virtx_client_is_file(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FilePathArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FilePathArgs { root, path } = args?;
-        client.is_file(&root, &path).await
-    })
+    unsafe { call(client, "is_file", args, args_len, &[]) }
 }
 
 /// Whether a directory is at `path`, given as `virtx_client_stat_file` takes it. Answers
@@ -936,11 +738,7 @@ pub unsafe extern "C" fn virtx_client_is_dir(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FilePathArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FilePathArgs { root, path } = args?;
-        client.is_dir(&root, &path).await
-    })
+    unsafe { call(client, "is_dir", args, args_len, &[]) }
 }
 
 /// The entries of the directory at `path`, given as `virtx_client_stat_file` takes it.
@@ -956,11 +754,7 @@ pub unsafe extern "C" fn virtx_client_read_dir(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FilePathArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FilePathArgs { root, path } = args?;
-        client.read_dir(&root, &path).await
-    })
+    unsafe { call(client, "read_dir", args, args_len, &[]) }
 }
 
 /// The file at `path`, given `{"volume": "...", "path": "...", "offset": n, "length": n}`,
@@ -976,19 +770,7 @@ pub unsafe extern "C" fn virtx_client_read_file(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FileReadArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future_raw(|client| async move {
-        let FileReadArgs {
-            root,
-            path,
-            offset,
-            length,
-        } = args?;
-        client
-            .read_file(&root, &path, offset, length)
-            .await
-            .map(|bytes| bytes.to_vec())
-    })
+    unsafe { call(client, "read_file", args, args_len, &[]) }
 }
 
 /// The whole file at `path`, given as `virtx_client_stat_file` takes it, as text: refused
@@ -1003,11 +785,7 @@ pub unsafe extern "C" fn virtx_client_read_text(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FilePathArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FilePathArgs { root, path } = args?;
-        client.read_text(&root, &path).await
-    })
+    unsafe { call(client, "read_text", args, args_len, &[]) }
 }
 
 /// Writes the `data_len` bytes at `data` as the whole file at `path`, given
@@ -1028,22 +806,11 @@ pub unsafe extern "C" fn virtx_client_write_file(
     data: *const u8,
     data_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FileWriteArgs>(args, args_len) };
-    let content = if data.is_null() {
-        Bytes::new()
-    } else {
-        Bytes::copy_from_slice(unsafe { slice::from_raw_parts(data, data_len) })
+    let data = match data.is_null() {
+        true => &[][..],
+        false => unsafe { slice::from_raw_parts(data, data_len) },
     };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FileWriteArgs {
-            root,
-            path,
-            if_match,
-        } = args?;
-        client
-            .write_file(&root, &path, content, if_match.as_deref())
-            .await
-    })
+    unsafe { call(client, "write_file", args, args_len, data) }
 }
 
 /// Creates the directory at `path`, given as `virtx_client_stat_file` takes it, whose
@@ -1058,11 +825,7 @@ pub unsafe extern "C" fn virtx_client_create_dir(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FilePathArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FilePathArgs { root, path } = args?;
-        client.create_dir(&root, &path).await
-    })
+    unsafe { call(client, "create_dir", args, args_len, &[]) }
 }
 
 /// Has the directory at `path`, given as `virtx_client_stat_file` takes it, as `mkdir -p`:
@@ -1078,11 +841,7 @@ pub unsafe extern "C" fn virtx_client_create_dir_all(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FilePathArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FilePathArgs { root, path } = args?;
-        client.create_dir_all(&root, &path).await
-    })
+    unsafe { call(client, "create_dir_all", args, args_len, &[]) }
 }
 
 /// Removes what is at `path`, given `{"volume": "...", "path": "...", "missing_ok": bool}`,
@@ -1099,15 +858,7 @@ pub unsafe extern "C" fn virtx_client_remove_file(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FileRemoveArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FileRemoveArgs {
-            root,
-            path,
-            missing_ok,
-        } = args?;
-        client.remove_file(&root, &path, missing_ok).await
-    })
+    unsafe { call(client, "remove_file", args, args_len, &[]) }
 }
 
 /// Moves what is at `from` to `to` in the same volume or sandbox, given
@@ -1124,16 +875,7 @@ pub unsafe extern "C" fn virtx_client_rename_file(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FileMoveArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FileMoveArgs {
-            root,
-            from,
-            to,
-            overwrite,
-        } = args?;
-        client.rename_file(&root, &from, &to, overwrite).await
-    })
+    unsafe { call(client, "rename_file", args, args_len, &[]) }
 }
 
 /// Copies what is at `from` to `to`, a directory with everything in it, given as
@@ -1148,16 +890,7 @@ pub unsafe extern "C" fn virtx_client_copy_file(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<FileMoveArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let FileMoveArgs {
-            root,
-            from,
-            to,
-            overwrite,
-        } = args?;
-        client.copy_file(&root, &from, &to, overwrite).await
-    })
+    unsafe { call(client, "copy_file", args, args_len, &[]) }
 }
 
 /// Answers with the sandboxes, as
@@ -1171,7 +904,8 @@ pub unsafe extern "C" fn virtx_client_copy_file(
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_client_list_sandbox(client: *mut VirtxClient) -> *mut VirtxFuture {
-    unsafe { &(*client).0 }.future(|client| async move { client.list_sandbox().await })
+    unsafe { &(*client).0 }
+        .future_raw(|client| async move { client.call("list_sandbox", &[], &[]).await })
 }
 
 /// Makes a sandbox, given
@@ -1193,8 +927,7 @@ pub unsafe extern "C" fn virtx_client_create_sandbox(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<SandboxCreateArgs>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.create_sandbox(&args?).await })
+    unsafe { call(client, "create_sandbox", args, args_len, &[]) }
 }
 
 /// Answers with each package in the project, as `[{"id": "...", "name": "...", "sandbox":
@@ -1206,7 +939,8 @@ pub unsafe extern "C" fn virtx_client_create_sandbox(
 /// `client` is as in `virtx_client_list_volume`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn virtx_client_list_package(client: *mut VirtxClient) -> *mut VirtxFuture {
-    unsafe { &(*client).0 }.future(|client| async move { client.list_package().await })
+    unsafe { &(*client).0 }
+        .future_raw(|client| async move { client.call("list_package", &[], &[]).await })
 }
 
 /// Keeps the package `name`, made or replaced in whole, given `{"name": "...", "args":
@@ -1225,11 +959,7 @@ pub unsafe extern "C" fn virtx_client_put_package(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<PackagePut>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let PackagePut { name, args } = args?;
-        client.put_package(name, &args).await
-    })
+    unsafe { call(client, "put_package", args, args_len, &[]) }
 }
 
 /// Answers with the package `package` names, by its id or its name, given
@@ -1244,8 +974,7 @@ pub unsafe extern "C" fn virtx_client_get_package(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<PackageNamed>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.get_package(args?.package).await })
+    unsafe { call(client, "get_package", args, args_len, &[]) }
 }
 
 /// Removes the package `package` names, given `{"package": "..."}`. Answers with `null`.
@@ -1259,9 +988,7 @@ pub unsafe extern "C" fn virtx_client_remove_package(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<PackageNamed>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.remove_package(args?.package).await })
+    unsafe { call(client, "remove_package", args, args_len, &[]) }
 }
 
 /// Makes a sandbox of the package `package` names, given `{"package": "...", "name": "...",
@@ -1278,17 +1005,7 @@ pub unsafe extern "C" fn virtx_client_create_package_sandbox(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<PackageSandboxCreate>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let PackageSandboxCreate {
-            package,
-            name,
-            ports,
-        } = args?;
-        client
-            .create_package_sandbox(package, &PackageSandboxCreateArgs { name, ports })
-            .await
-    })
+    unsafe { call(client, "create_package_sandbox", args, args_len, &[]) }
 }
 
 /// Answers with the sandboxes made of the package `package` names that the client's
@@ -1304,9 +1021,7 @@ pub unsafe extern "C" fn virtx_client_list_package_sandbox(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<PackageNamed>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.list_package_sandbox(args?.package).await })
+    unsafe { call(client, "list_package_sandbox", args, args_len, &[]) }
 }
 
 /// Answers with the sandbox `id`, given `{"id": "..."}`, as `virtx_client_list_sandbox`
@@ -1321,8 +1036,7 @@ pub unsafe extern "C" fn virtx_client_get_sandbox(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Id>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.get_sandbox(args?.id).await })
+    unsafe { call(client, "get_sandbox", args, args_len, &[]) }
 }
 
 /// Answers with the sandbox named `name`, given `{"name": "..."}`, as
@@ -1337,8 +1051,7 @@ pub unsafe extern "C" fn virtx_client_find_sandbox(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Name>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.find_sandbox(args?.name).await })
+    unsafe { call(client, "find_sandbox", args, args_len, &[]) }
 }
 
 /// Resizes the sandbox `id`, given `{"id": "...", "vcpus": n, "memory_mib": n,
@@ -1354,21 +1067,7 @@ pub unsafe extern "C" fn virtx_client_resize_sandbox(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<SandboxResize>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let SandboxResize {
-            id,
-            vcpus,
-            memory_mib,
-            disk_gib,
-        } = args?;
-        let args = SandboxResizeArgs {
-            vcpus,
-            memory_mib,
-            disk_gib,
-        };
-        client.resize_sandbox(id, &args).await
-    })
+    unsafe { call(client, "resize_sandbox", args, args_len, &[]) }
 }
 
 /// Stops the sandbox `id`, ends its jobs and forgets it, given `{"id": "..."}`. Answers
@@ -1383,8 +1082,7 @@ pub unsafe extern "C" fn virtx_client_remove_sandbox(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Id>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move { client.remove_sandbox(args?.id).await })
+    unsafe { call(client, "remove_sandbox", args, args_len, &[]) }
 }
 
 /// Given `{"sandbox": "..."}`, answers with its jobs, each as `virtx_client_exec_sandbox`
@@ -1399,9 +1097,7 @@ pub unsafe extern "C" fn virtx_client_list_sandbox_job(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Job>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.list_sandbox_job(args?.sandbox).await })
+    unsafe { call(client, "list_sandbox_job", args, args_len, &[]) }
 }
 
 /// Starts a process, given `{"sandbox": "...", "cmd": ["..."], "stdin": bool,
@@ -1418,21 +1114,7 @@ pub unsafe extern "C" fn virtx_client_exec_sandbox(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Exec>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Exec {
-            sandbox,
-            cmd,
-            stdin,
-            timeout_ms,
-        } = args?;
-        let args = SandboxExecArgs {
-            cmd,
-            stdin,
-            timeout_ms,
-        };
-        client.exec_sandbox(sandbox, &args).await
-    })
+    unsafe { call(client, "exec_sandbox", args, args_len, &[]) }
 }
 
 /// Starts a process as `virtx_client_exec_sandbox` does, given the same, and reads its log:
@@ -1449,24 +1131,7 @@ pub unsafe extern "C" fn virtx_client_exec_sandbox_log(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxStream {
-    let args = unsafe { json::<Exec>(args, args_len) };
-    unsafe { &(*client).0 }.stream(|client| {
-        async_stream::stream! {
-            let (sandbox, args) = match args {
-                Ok(Exec { sandbox, cmd, stdin, timeout_ms }) => {
-                    (sandbox, SandboxExecArgs { cmd, stdin, timeout_ms })
-                }
-                Err(error) => {
-                    yield Err(error);
-                    return;
-                }
-            };
-            let mut items = client.exec_sandbox_with_log(&sandbox, &args);
-            while let Some(item) = items.next().await {
-                yield item;
-            }
-        }
-    })
+    unsafe { call_stream(client, "exec_sandbox_log", args, args_len) }
 }
 
 /// Answers with the job `job` in the sandbox `sandbox`, given
@@ -1481,13 +1146,7 @@ pub unsafe extern "C" fn virtx_client_get_sandbox_job(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Job>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Job { sandbox, job, .. } = args?;
-        client
-            .get_sandbox_job(sandbox, job.ok_or_else(|| missing("job"))?)
-            .await
-    })
+    unsafe { call(client, "get_sandbox_job", args, args_len, &[]) }
 }
 
 /// Cancels the job if it runs, killing its process, and forgets it, given
@@ -1502,13 +1161,7 @@ pub unsafe extern "C" fn virtx_client_remove_sandbox_job(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Job>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Job { sandbox, job, .. } = args?;
-        client
-            .remove_sandbox_job(sandbox, job.ok_or_else(|| missing("job"))?)
-            .await
-    })
+    unsafe { call(client, "remove_sandbox_job", args, args_len, &[]) }
 }
 
 /// Sends `signal`, a name such as `"SIGTERM"`, to the job's process and every process it
@@ -1523,22 +1176,7 @@ pub unsafe extern "C" fn virtx_client_signal_sandbox_job(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Job>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Job {
-            sandbox,
-            job,
-            signal,
-            ..
-        } = args?;
-        client
-            .signal_sandbox_job(
-                sandbox,
-                job.ok_or_else(|| missing("job"))?,
-                signal.ok_or_else(|| missing("signal"))?,
-            )
-            .await
-    })
+    unsafe { call(client, "signal_sandbox_job", args, args_len, &[]) }
 }
 
 /// Writes `data` to the stdin of the job's process, then closes it if `eof`, given
@@ -1554,19 +1192,7 @@ pub unsafe extern "C" fn virtx_client_write_sandbox_job_stdin(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    let args = unsafe { json::<Job>(args, args_len) };
-    unsafe { &(*client).0 }.future(|client| async move {
-        let Job {
-            sandbox,
-            job,
-            data,
-            eof,
-            ..
-        } = args?;
-        client
-            .write_sandbox_job_stdin(sandbox, job.ok_or_else(|| missing("job"))?, data, eof)
-            .await
-    })
+    unsafe { call(client, "write_sandbox_job_stdin", args, args_len, &[]) }
 }
 
 /// The log of the job, given `{"sandbox": "...", "job": "...", "after": n}`, `after`
@@ -1585,26 +1211,7 @@ pub unsafe extern "C" fn virtx_client_sandbox_job_log(
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxStream {
-    let args = unsafe { json::<Job>(args, args_len) };
-    unsafe { &(*client).0 }.stream(|client| {
-        async_stream::stream! {
-            let (sandbox, job, after) = match args {
-                Ok(Job { sandbox, job: Some(job), after, .. }) => (sandbox, job, after),
-                Ok(_) => {
-                    yield Err(missing("job"));
-                    return;
-                }
-                Err(error) => {
-                    yield Err(error);
-                    return;
-                }
-            };
-            let mut log = client.sandbox_job_log(&sandbox, &job, after);
-            while let Some(entry) = log.next().await {
-                yield entry;
-            }
-        }
-    })
+    unsafe { call_stream(client, "sandbox_job_log", args, args_len) }
 }
 
 #[cfg(test)]
@@ -1677,38 +1284,5 @@ mod tests {
         let message = unsafe { std::slice::from_raw_parts(error.data, error.len) };
         assert!(String::from_utf8_lossy(message).contains("in the clear"));
         unsafe { virtx_bytes_free(error) };
-    }
-
-    #[test]
-    fn a_request_s_arguments_read_with_their_defaults() {
-        let mount: Mount = serde_json::from_str(r#"{"volume": "v"}"#).unwrap();
-        assert_eq!((mount.volume.as_str(), mount.path.as_str()), ("v", ""));
-        assert!(mount.source.is_none());
-
-        let exec: Exec = serde_json::from_str(r#"{"sandbox": "s", "cmd": ["true"]}"#).unwrap();
-        assert_eq!(
-            (exec.sandbox.as_str(), exec.cmd.as_slice()),
-            ("s", &["true".to_owned()][..])
-        );
-        assert!(!exec.stdin && exec.timeout_ms.is_none());
-
-        let job: Job = serde_json::from_str(r#"{"sandbox": "s", "job": "j"}"#).unwrap();
-        assert_eq!(job.job.as_deref(), Some("j"));
-        assert!(!job.eof && job.signal.is_none() && job.data.is_none() && job.after.is_none());
-
-        let log: ImageJobLogArgs = serde_json::from_str(r#"{"id": "j", "after": 3}"#).unwrap();
-        assert_eq!((log.id.as_str(), log.after), ("j", Some(3)));
-    }
-
-    #[test]
-    fn a_request_s_arguments_with_a_member_misspelled_or_missing_are_refused() {
-        assert!(serde_json::from_str::<Name>(r#"{"nmae": "v"}"#).is_err());
-        assert!(serde_json::from_str::<Name>(r#"{"name": "v", "extra": 1}"#).is_err());
-        assert!(serde_json::from_str::<Id>("{}").is_err());
-        assert!(serde_json::from_str::<Exec>(r#"{"sandbox": "s"}"#).is_err());
-        assert!(
-            serde_json::from_str::<Exec>(r#"{"sandbox": "s", "cmd": [], "timeout": 1}"#).is_err()
-        );
-        assert!(serde_json::from_str::<Job>(r#"{"sandbox": "s", "signal": 9}"#).is_err());
     }
 }

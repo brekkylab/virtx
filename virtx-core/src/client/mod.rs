@@ -4,10 +4,14 @@
 //! [`volume`](crate::volume) and [`sandbox`](crate::sandbox), and the files of a volume or a
 //! sandbox over WebDAV.
 //!
-//! Each call is also one by name behind the C ABI ([`ffi`]), taking and answering JSON.
+//! Each call is also one by name, taking and answering JSON ([`call`]): what the C ABI
+//! ([`ffi`]) and a package with none, as in a browser, call.
 
+mod call;
 #[cfg(feature = "ffi")]
 pub(crate) mod ffi;
 mod typed;
 
+#[cfg(feature = "ffi")]
+pub(crate) use call::read;
 pub use typed::Client;

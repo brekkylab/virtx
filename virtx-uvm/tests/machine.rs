@@ -327,6 +327,91 @@ impl Disks for Embedded {
         }
         Ok(())
     }
+
+    /// A root filesystem one of whose layers a test named in [`ROOTS`]: served, from
+    /// `<home>/marks/root`, counted while it is.
+    fn serve_root(&self, rootfs: &Path) -> std::io::Result<Option<(PathBuf, DiskHeld)>> {
+        let extents = virtx_uvm::disks::root_extents(rootfs)?;
+        let roots = ROOTS.lock().unwrap();
+        let served = extents.iter().find_map(|(path, _)| {
+            let stem = path.file_stem()?.to_str()?;
+            roots
+                .iter()
+                .find(|(layer, _)| layer == stem)
+                .map(|(_, home)| home.clone())
+        });
+        let Some(home) = served else {
+            return Ok(None);
+        };
+        std::fs::create_dir_all(home.join("marks"))?;
+        SERVING_ROOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some((
+            home.join("marks").join("root"),
+            Box::new(ServingRoot),
+        )))
+    }
+
+    /// Read through its extents, its first read noted beside `source` as `<source>.read`, and
+    /// its machine's boot as `<source>.booted`.
+    fn open_root(
+        &self,
+        rootfs: &Path,
+        source: &Path,
+    ) -> std::io::Result<Option<Arc<dyn MachineDisk>>> {
+        let read = source.with_extension("read");
+        let noted = std::sync::atomic::AtomicBool::new(false);
+        let root = virtx_uvm::disks::RootExtents::open(
+            rootfs,
+            Arc::new(move |_, _, _| {
+                if !noted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::write(&read, "")?;
+                }
+                Ok(())
+            }),
+        )?;
+        Ok(Some(Arc::new(OpenedRoot(
+            std::sync::Mutex::new(Some(root)),
+            source.with_extension("booted"),
+        ))))
+    }
+}
+
+/// The layers whose root filesystems are served ([`Disks::serve_root`]), by their files'
+/// names, each with the home of the test that named it.
+static ROOTS: std::sync::Mutex<Vec<(String, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+/// How many root filesystems are served now, each while its machine is up.
+static SERVING_ROOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A root filesystem served, until it drops.
+struct ServingRoot;
+
+impl Drop for ServingRoot {
+    fn drop(&mut self) {
+        SERVING_ROOTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A root filesystem opened in its machine's process through its extents, and where its
+/// machine's boot is noted.
+struct OpenedRoot(
+    std::sync::Mutex<Option<virtx_uvm::disks::RootExtents>>,
+    PathBuf,
+);
+
+impl MachineDisk for OpenedRoot {
+    fn storage(&self) -> Box<dyn DynStorage> {
+        Box::new(
+            self.0
+                .lock()
+                .unwrap()
+                .take()
+                .expect("its storage is asked for once"),
+        )
+    }
+
+    fn booted(&self) {
+        std::fs::write(&self.1, "").unwrap();
+    }
 }
 
 /// Close `sandbox` as a server removes one: it blocks while the guest syncs.
@@ -1566,6 +1651,56 @@ async fn a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs(home: 
     served_down().await;
     assert!(FORGOTTEN.lock().unwrap().contains(&disk));
     assert!(!disk.exists());
+}
+
+/// A root filesystem the embedder's disks serve is read through what they open in the machine's
+/// process, served while its machine runs, and what the guest reads of it is its image's.
+async fn a_root_filesystem_the_embedder_serves_is_read_through_it(home: Home) {
+    use std::sync::atomic::Ordering;
+    let alpine: Reference = ALPINE.parse().unwrap();
+    let alpine = home.images.get_tag(&alpine).unwrap().unwrap();
+    let (image, mut layers) = home.images.get_image(&alpine).unwrap().unwrap();
+    let mut marker = virtx_uvm::FsTree::new();
+    marker
+        .insert(
+            b"served",
+            virtx_uvm::Entry::File {
+                meta: virtx_uvm::Meta::default(),
+                data: b"root\n".to_vec(),
+            },
+        )
+        .unwrap();
+    let layer = home.images.insert_layer(&marker).unwrap();
+    layers.push(layer.clone());
+    let image = home.images.insert_image(&image, &layers).unwrap();
+    ROOTS
+        .lock()
+        .unwrap()
+        .push((layer.digest().to_owned(), home.root.clone()));
+    let mut args = small();
+    args.image = ImageName::Digest {
+        digest: image.to_string(),
+    };
+
+    let serving = SERVING_ROOTS.load(Ordering::SeqCst);
+    let sandbox = home.sandbox(&args, None).await;
+    let (lines, _) = run(&sandbox, &["cat", "/served"], None).await.unwrap();
+    assert_eq!(lines, ["root"]);
+    let marks = home.root.join("marks");
+    assert!(
+        marks.join("root.read").is_file(),
+        "read through what was opened"
+    );
+    assert!(
+        marks.join("root.booted").is_file(),
+        "told its machine booted"
+    );
+    assert_eq!(SERVING_ROOTS.load(Ordering::SeqCst), serving + 1);
+    close(sandbox).await;
+    until("its root served no more", || {
+        SERVING_ROOTS.load(Ordering::SeqCst) == serving
+    })
+    .await;
 }
 
 /// A running sandbox synced has what its guest wrote in its disk's file, before the guest would
@@ -3155,6 +3290,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
         client_ports: None,
         sandbox_disk: None,
         snapshots: None,
+        root_disk: None,
     };
     let started = tokio::task::spawn_blocking(move || Machine::start(config, &vm()))
         .await
@@ -4004,6 +4140,7 @@ fn main() -> ExitCode {
         each_machine_s_coming_up_and_going_down_is_told_in_order_with_when,
         a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway,
         a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs,
+        a_root_filesystem_the_embedder_serves_is_read_through_it,
         a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file,
         a_sandbox_closed_while_it_syncs_hears_its_guest_sync,
         a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_written,

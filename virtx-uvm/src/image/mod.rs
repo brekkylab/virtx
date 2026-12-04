@@ -3,4 +3,4 @@ pub mod registry_client;
 pub mod registry_proxy;
 pub mod registry_server;
 pub mod store;
-mod vmdk;
+pub(crate) mod vmdk;

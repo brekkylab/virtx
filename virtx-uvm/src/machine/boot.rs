@@ -413,10 +413,20 @@ pub(super) fn boot(
         .map_err(|e| Error::vmm("wiring the agent's I/O port", e))?;
 
     // Read-only at the device and not merely in the guest's mount flags: what is behind
-    // it is the layer files, shared with every other root filesystem over them.
+    // it is the layer files, shared with every other root filesystem over them. Read through
+    // what the embedder's disks make of it, raw, where they serve it ([`crate::disks`]).
     let rootfs = utf8(&machine.rootfs, "the root's image")?;
-    let mut lower = BlockDevice::new("vda", rootfs, DiskFormat::Vmdk)
-        .map_err(|e| Error::vmm("attaching the root's image", e))?;
+    let root_opened = match &machine.root_disk {
+        Some(root) => crate::disks::disks()
+            .open_root(&machine.rootfs, &root.source)
+            .map_err(|e| Error::io("opening the root's image", e))?,
+        None => None,
+    };
+    let mut lower = match &root_opened {
+        Some(disk) => BlockDevice::with_storage("vda", rootfs, DiskFormat::Raw, disk.storage()),
+        None => BlockDevice::new("vda", rootfs, DiskFormat::Vmdk),
+    }
+    .map_err(|e| Error::vmm("attaching the root's image", e))?;
     lower.set_read_only(true);
 
     let upper_path = utf8(&machine.upper, "the upper disk")?;
@@ -434,8 +444,8 @@ pub(super) fn boot(
     }
     .map_err(|e| Error::vmm("attaching the upper disk", e))?;
     // Told its machine has booted, as its agent says it is ready.
-    let booting = opened.clone();
-    if let Some(disk) = opened {
+    let booting: Vec<_> = opened.iter().chain(&root_opened).cloned().collect();
+    for disk in opened.into_iter().chain(root_opened) {
         std::thread::spawn(move || disk.background());
     }
 
@@ -640,7 +650,7 @@ pub(super) fn boot(
                 *heard.lock().unwrap() = Some(Instant::now());
                 let _ = match message {
                     CtrlResp::Ready(_) => {
-                        if let Some(disk) = &booting {
+                        for disk in &booting {
                             disk.booted();
                         }
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

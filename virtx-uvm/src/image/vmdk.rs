@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One extent line addresses at most 2 GiB, in 512-byte sectors. A longer file is several
 /// lines reading successive parts of it.
@@ -22,7 +22,7 @@ const SECTORS_PER_TRACK: u64 = 63;
 /// Every extent has to be a whole number of sectors, because a descriptor addresses sectors
 /// and half of one has no spelling. An EROFS image is a whole number of 4 KiB blocks, so
 /// this only refuses something that is not one.
-pub(super) fn descriptor(extents: &[&Path]) -> io::Result<String> {
+pub(crate) fn descriptor(extents: &[&Path]) -> io::Result<String> {
     let refused = |what: String| io::Error::new(io::ErrorKind::InvalidInput, what);
     if extents.is_empty() {
         return Err(refused("a disk needs at least one extent".into()));
@@ -92,9 +92,42 @@ pub(super) fn descriptor(extents: &[&Path]) -> io::Result<String> {
     ))
 }
 
+/// The files a descriptor [`descriptor`] wrote reads, in order, each with its bytes: a file
+/// split over several lines is one extent again.
+pub(crate) fn extents(text: &str) -> io::Result<Vec<(PathBuf, u64)>> {
+    let malformed = |line: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not an extent of a flat descriptor: {line:?}"),
+        )
+    };
+    let mut extents: Vec<(PathBuf, u64)> = Vec::new();
+    for line in text.lines().filter(|line| line.starts_with("RW ")) {
+        let mut quoted = line.split('"');
+        let (Some(head), Some(path), Some(tail)) = (quoted.next(), quoted.next(), quoted.next())
+        else {
+            return Err(malformed(line));
+        };
+        let sectors: u64 = head
+            .strip_prefix("RW ")
+            .and_then(|rest| rest.strip_suffix(" FLAT "))
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| malformed(line))?;
+        let at: u64 = tail.trim().parse().map_err(|_| malformed(line))?;
+        match extents.last_mut() {
+            Some((last, bytes)) if last.as_os_str() == path && *bytes == at * SECTOR => {
+                *bytes += sectors * SECTOR;
+            }
+            _ if at == 0 => extents.push((path.into(), sectors * SECTOR)),
+            _ => return Err(malformed(line)),
+        }
+    }
+    Ok(extents)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use PathBuf;
 
     use super::*;
 
@@ -191,6 +224,23 @@ mod tests {
             let path = scratch.extent(forged, 512);
             assert!(descriptor(&[&path]).is_err(), "{forged:?} was accepted");
         }
+    }
+
+    #[test]
+    fn a_descriptor_s_extents_read_back_as_its_files_whole() {
+        let scratch = Scratch::new("extents");
+        let (a, big) = (
+            scratch.extent("a.bin", 4096),
+            scratch.extent("big.bin", 3 << 30),
+        );
+
+        let read = extents(&descriptor(&[&a, &big]).unwrap()).unwrap();
+        let names: Vec<_> = read
+            .iter()
+            .map(|(path, bytes)| (path.file_name().unwrap().to_owned(), *bytes))
+            .collect();
+        assert_eq!(names, [("a.bin".into(), 4096), ("big.bin".into(), 3 << 30)]);
+        assert!(read.iter().all(|(path, _)| path.is_absolute()), "{read:?}");
     }
 
     #[test]

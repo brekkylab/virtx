@@ -5,6 +5,9 @@
 # Windows, and a release or a bottle is whatever the packager built rather than the tag
 # pinned below.
 #
+# **Patched** with `3rdparty/_patches/libkrunfw/`, applied to the clone of the tag. A
+# kernel is the tag and those patches: either changing builds it again from a new tree.
+#
 # **Not below v5.6.2.** Before it, the x86_64 config had `CONFIG_MTRR` off, and
 # `CONFIG_X86_PAT` is `def_bool y` with `depends on MTRR`, so PAT went with it. A guest
 # without PAT has no way to spell write-combining -- every `ioremap_wc` a driver asks for
@@ -16,8 +19,9 @@
 # aarch64 has neither register set: memory types there come from the page tables' MAIR,
 # and write-combining works without any of this.
 #
-#     3rdparty/_scripts/build-libkrunfw.sh        # build if build/krunfw is empty
+#     3rdparty/_scripts/build-libkrunfw.sh        # build unless build/krunfw has this kernel
 #     LIBKRUNFW_REBUILD=1 3rdparty/_scripts/...   # build again over what is there
+#     LIBKRUNFW_CHECK=1 3rdparty/_scripts/...     # build nothing; fail unless it has this kernel
 #
 # # Where the kernel is built
 #
@@ -52,6 +56,11 @@ IMAGE="${LIBKRUNFW_IMAGE:-ubuntu:24.04}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD="$ROOT/build/libkrunfw-build"
 PREFIX="$ROOT/build/krunfw"
+PATCHES="$ROOT/3rdparty/_patches/libkrunfw"
+
+# What a kernel is built from: the tag and the patches, which `.virtx-tree` records in the
+# clone and the container's copy of it, and `.virtx-tree-$TARGET` beside each target's library.
+TREE="$LIBKRUNFW_TAG $(cat "$PATCHES"/*.patch 2>/dev/null | cksum | cut -d' ' -f1)"
 
 case "$(uname -s)" in
     Linux) HOST=linux ;;
@@ -81,9 +90,8 @@ case "$TARGET" in
     *) VOLUME="${LIBKRUNFW_VOLUME:-virtx-uvm-libkrunfw}" ;;
 esac
 
-# What the library is called, which is also how this tells a build it already has from
-# one it does not. The Linux name carries the ABI version (`libkrunfw.so.5`, renamed so
-# below), so it is matched rather than named.
+# What the library is called. The Linux name carries the ABI version (`libkrunfw.so.5`,
+# renamed so below), so it is matched rather than named.
 case "$TARGET" in
     linux) PATTERN="libkrunfw.so.*" ;;
     macos) if [ "$HOST" = macos ]; then PATTERN="libkrunfw.*.dylib"; else PATTERN="kernel.c"; fi ;;
@@ -91,20 +99,37 @@ case "$TARGET" in
     *) echo "unsupported LIBKRUNFW_TARGET: $TARGET (linux, macos or windows)" >&2 && exit 1 ;;
 esac
 
+# A target's library is kept while its own record names this tree: one Linux machine builds
+# several targets into `build/krunfw`, each from a tree of its own time.
+RECORD="$PREFIX/.virtx-tree-$TARGET"
 # shellcheck disable=SC2086
-if [ -z "${LIBKRUNFW_REBUILD:-}" ] && [ -n "$(find "$PREFIX" -maxdepth 1 -name "$PATTERN" 2>/dev/null)" ]; then
+if [ -n "$(find "$PREFIX" -maxdepth 1 -name "$PATTERN" 2>/dev/null)" ] \
+    && [ "$(cat "$RECORD" 2>/dev/null)" = "$TREE" ]; then
+    CURRENT=1
+fi
+if [ -n "${LIBKRUNFW_CHECK:-}" ]; then
+    if [ -n "${CURRENT:-}" ]; then exit 0; else exit 1; fi
+fi
+if [ -z "${LIBKRUNFW_REBUILD:-}" ] && [ -n "${CURRENT:-}" ]; then
     echo "libkrunfw already built in $PREFIX (LIBKRUNFW_REBUILD=1 to build it again)"
     exit 0
 fi
 
 mkdir -p "$BUILD" "$PREFIX"
+rm -f "$RECORD"
 
-# A tree from another tag is cloned again rather than moved: the Makefile unpacks the
-# kernel and copies the config in once, so an old tree would keep the old kernel.
-if [ "$(git -C "$BUILD/libkrunfw" describe --tags 2>/dev/null)" != "$LIBKRUNFW_TAG" ]; then
+# A tree from another tag or other patches is cloned again rather than moved: the Makefile
+# unpacks the kernel and copies the config in once, so an old tree would keep the old kernel.
+if [ "$(cat "$BUILD/libkrunfw/.virtx-tree" 2>/dev/null)" != "$TREE" ]; then
     rm -rf "$BUILD/libkrunfw"
-    git clone --depth 1 --branch "$LIBKRUNFW_TAG" \
-        https://github.com/containers/libkrunfw.git "$BUILD/libkrunfw"
+    # LF on every host: Git for Windows checks out CRLF by default, which no patch applies to.
+    git clone -c core.autocrlf=false --depth 1 --branch "$LIBKRUNFW_TAG" \
+        https://github.com/libkrun/libkrunfw.git "$BUILD/libkrunfw"
+    for patch in "$PATCHES"/*.patch; do
+        [ -e "$patch" ] || continue
+        git -C "$BUILD/libkrunfw" apply "$patch"
+    done
+    echo "$TREE" > "$BUILD/libkrunfw/.virtx-tree"
 fi
 
 build_in_container() {
@@ -126,11 +151,11 @@ apt-get install -y --no-install-recommends \
     python3 python3-pyelftools git curl ca-certificates xz-utils \
     patch rsync cpio zstd kmod ${EXTRA_PACKAGES:-}
 
-# The clone is copied into the volume once per tag, for the same reason the host one is
+# The clone is copied into the volume once per tree, for the same reason the host one is
 # cloned again: an old tree would keep the old kernel. Anything a build left in the host
 # clone -- a kernel tree from before the volume, a `kernel.c` -- stays behind.
 SRC=/work/libkrunfw
-if [ "$(git -C "$SRC" describe --tags 2>/dev/null)" != "$LIBKRUNFW_TAG" ]; then
+if [ "$(cat "$SRC/.virtx-tree" 2>/dev/null)" != "$(cat /build/libkrunfw/.virtx-tree)" ]; then
     rm -rf "$SRC"
     mkdir -p "$SRC"
     tar -C /build/libkrunfw --exclude='./linux-*' --exclude='./kernel.c' \
@@ -138,6 +163,9 @@ if [ "$(git -C "$SRC" describe --tags 2>/dev/null)" != "$LIBKRUNFW_TAG" ]; then
 fi
 
 cd "$SRC"
+# The tree is shared by the targets one tag and its patches build, so a library another
+# target linked here would be copied out with this one's.
+rm -f libkrunfw*
 # bin2cbundle.py needs pyelftools; the kernel build needs the rest.
 make ${MAKE_ARGS:-} -j"$(nproc)"
 cp -v libkrunfw* /out/ 2>/dev/null || true
@@ -152,7 +180,6 @@ EOF
         -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
         -e MAKE_ARGS="${MAKE_ARGS:-}" \
         -e COPY_BACK="${COPY_BACK:-}" \
-        -e LIBKRUNFW_TAG="$LIBKRUNFW_TAG" \
         -v "$BUILD:/build" \
         -v "$PREFIX:/out" \
         -v "$VOLUME:/work" \
@@ -190,4 +217,5 @@ case "$TARGET" in
         ;;
 esac
 
+echo "$TREE" > "$RECORD"
 echo "built libkrunfw ($LIBKRUNFW_TAG) into $PREFIX"

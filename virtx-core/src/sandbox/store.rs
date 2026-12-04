@@ -48,8 +48,9 @@ pub struct Sandbox {
 /// The machine members (`vcpus`, `memory_mib`, `disk_gib`, `gpu`, `gpu_memory_mib`) each leave
 /// it to the server without one. A server gives exactly what is asked or refuses; `0` for a
 /// number is refused, not another way to leave it out.
+///
+/// Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SandboxCreateArgs {
     /// The image its root filesystem is built on.
     pub image: ImageName,
@@ -209,8 +210,8 @@ impl SandboxCreateArgs {
 /// What resizing a sandbox takes: `PATCH /sandboxes/{id}`'s body, each member optional and left
 /// as it is without one. Its vCPUs and memory are those its VM boots with from its next boot on;
 /// its disk only grows, to as large as its VM next boots with.
+/// Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SandboxResizeArgs {
     /// How many vCPUs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,7 +361,6 @@ impl From<u16> for PortSpec {
 
 /// [`PortSpec`] as an object.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PortSpecObject {
     port: u16,
     #[serde(default, skip_serializing_if = "is_sandbox")]
@@ -428,8 +428,8 @@ impl<'de> Deserialize<'de> for PortSpec {
 }
 
 /// A volume mounted into a sandbox.
+/// Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SandboxVolume {
     /// Which volume, by name.
     pub volume: String,
@@ -470,16 +470,27 @@ mod tests {
         );
     }
 
+    /// A member a create does not take is passed over as it is read, and named where a caller's
+    /// is refused.
     #[test]
     fn a_create_with_a_member_it_does_not_take_is_refused() {
         let mut value = serde_json::to_value(SandboxCreateArgs::new("img:latest")).unwrap();
         value["cell"] = json!("c1");
-        assert!(serde_json::from_value::<SandboxCreateArgs>(value).is_err());
+        let sent = value.to_string();
+        assert_eq!(
+            crate::unknown_member::<SandboxCreateArgs>(sent.as_bytes()),
+            Some("cell".into())
+        );
+        let read: SandboxCreateArgs = serde_json::from_value(value).unwrap();
+        assert_eq!(read, SandboxCreateArgs::new("img:latest"));
 
         let mut value =
             serde_json::to_value(SandboxCreateArgs::new("img:latest").volume("a", "/a")).unwrap();
         value["volumes"][0]["cell"] = json!("c1");
-        assert!(serde_json::from_value::<SandboxCreateArgs>(value).is_err());
+        assert_eq!(
+            crate::unknown_member::<SandboxCreateArgs>(value.to_string().as_bytes()),
+            Some("volumes[0].cell".into())
+        );
     }
 
     #[test]
@@ -503,8 +514,11 @@ mod tests {
             serde_json::from_value::<SandboxResizeArgs>(value).unwrap(),
             args
         );
-        let other = json!({ "cpus": 2 });
-        assert!(serde_json::from_value::<SandboxResizeArgs>(other).is_err());
+        let other = br#"{"cpus": 2}"#;
+        assert_eq!(
+            crate::unknown_member::<SandboxResizeArgs>(other),
+            Some("cpus".into())
+        );
     }
 
     #[test]
@@ -555,7 +569,8 @@ mod tests {
         let read: Vec<PortSpec> =
             serde_json::from_value(json!([8080, written, {"port": 22}])).unwrap();
         assert_eq!(read, [plain, labelled, PortSpec::new(22)]);
-        assert!(serde_json::from_value::<PortSpec>(json!({"port": 1, "x": 2})).is_err());
+        let other = br#"{"port": 1, "x": 2}"#;
+        assert_eq!(crate::unknown_member::<PortSpec>(other), Some("x".into()));
     }
 
     #[test]
@@ -584,11 +599,18 @@ mod tests {
 
     #[test]
     fn a_port_asked_for_with_a_way_in_other_than_its_url_is_refused() {
-        for asked in [
-            json!({"port": 5173, "protocol": "http"}),
-            json!({"port": 22, "inbound": [{"source": "203.0.113.7"}]}),
+        for (asked, member) in [
+            (json!({"port": 5173, "protocol": "http"}), "protocol"),
+            (
+                json!({"port": 22, "inbound": [{"source": "203.0.113.7"}]}),
+                "inbound",
+            ),
         ] {
-            assert!(serde_json::from_value::<PortSpec>(asked).is_err());
+            let asked = asked.to_string();
+            assert_eq!(
+                crate::unknown_member::<PortSpec>(asked.as_bytes()),
+                Some(member.into())
+            );
         }
     }
 

@@ -111,7 +111,7 @@ VirtX cloud needs no local server, only an API key from the [console](/signin/).
 
 3. **`fetching …/virtx/releases/…`, on the first `Client.spawn()`**
 
-   **Cause:** The server's download failed.
+   **Cause:** The server's download failed. A failure that may pass, such as the release server answering `503` for a moment, is tried again a few times over several seconds before the error.
 
    **Fix:** Check the network or proxy, set `VIRTX_DIST_URL` to a mirror, or download the server yourself and point `VIRTX_STDIO` at it.
 

@@ -1079,13 +1079,26 @@ impl Store {
 }
 
 /// Write `path` with `write`, and only then give it that name: a write that stops part-way
-/// leaves nothing under it, and of two writers of one name the last rename wins.
+/// leaves nothing under it, of two writers of one name the last rename wins, and a power loss
+/// leaves the old or the new.
 fn write_atomically(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let part = write_part(path, write)?;
+    // Synced before it is named, and its directory after: a power loss leaves the name on the
+    // old bytes or the new. A layer, which can be pulled again, is not synced so.
+    let synced = fs::OpenOptions::new()
+        .write(true)
+        .open(&part)
+        .and_then(|file| file.sync_all());
+    if let Err(e) = synced {
+        let _ = fs::remove_file(&part);
+        return Err(Error::io(format!("syncing {}", part.display()), e));
+    }
     fs::rename(&part, path).map_err(|e| {
         let _ = fs::remove_file(&part);
         Error::io(format!("moving {} into place", path.display()), e)
-    })
+    })?;
+    crate::durable::sync_dir(path)
+        .map_err(|e| Error::io(format!("syncing {}'s directory", path.display()), e))
 }
 
 /// Write a file beside `path` with `write`, and answer with it, for the caller to name. It is

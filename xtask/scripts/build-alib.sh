@@ -26,7 +26,8 @@
 # of their functions it calls is a trampoline (Implib.so) that loads that library from the image
 # on the first call, so a program that never presents never needs one, and a headless image
 # runs venus as it would without. It is built with no shader cache, which would want more.
-# Mesa is patched with 3rdparty/_patches/mesa, in order.
+# Mesa is patched with 3rdparty/_patches/mesa, and Implib.so with 3rdparty/_patches/Implib.so,
+# each in order.
 # Mesa is MIT-licensed, libdrm MIT, the loader Apache-2.0, and Implib.so MIT. Their tarballs are
 # fetched into the build directory and checked against the sha256 pinned below.
 set -eu
@@ -51,10 +52,12 @@ fi
 mkdir -p "$BUILD" "$PREFIX"
 PREFIX="$(cd "$PREFIX" && pwd)"
 
-# Mesa's patches, where the containers see them.
+# Mesa's and Implib.so's patches, where the containers see them.
 rm -rf "$BUILD/patches"
-mkdir -p "$BUILD/patches/mesa"
-cp "$ROOT"/3rdparty/_patches/mesa/*.patch "$BUILD/patches/mesa/"
+for project in mesa Implib.so; do
+    mkdir -p "$BUILD/patches/$project"
+    cp "$ROOT/3rdparty/_patches/$project"/*.patch "$BUILD/patches/$project/"
+done
 
 # Written out rather than passed to `docker run sh -c`, so that the quoting survives a Windows
 # command line intact.
@@ -138,11 +141,9 @@ X11_LIBS="xcb:libxcb.so.1 x11-xcb:libX11-xcb.so.1 xcb-dri3:libxcb-dri3.so.0
     xcb-present:libxcb-present.so.0 xcb-randr:libxcb-randr.so.0 xcb-shm:libxcb-shm.so.0
     xcb-sync:libxcb-sync.so.1 xcb-xfixes:libxcb-xfixes.so.0 xshmfence:libxshmfence.so.1"
 IMPLIB=$WORK/src/Implib.so-a3e167cf978a5b8a38ec0f710d8c4331e8dcdd9a
-# Implib.so's i386 table ends in the COMDAT section of the PC thunk it shares between libraries,
-# so every trampoline after it lands in that group too. The groups of the several libraries
-# here share a name, and the linker keeps the first and drops the others, trampolines and all,
-# leaving their functions undefined. Back to .text after it, until Implib.so does so itself.
-printf '\n  .text\n' >>"$IMPLIB/arch/i386/table.S.tpl"
+for patch in /build/patches/Implib.so/*.patch; do
+    patch -p1 -s -d "$IMPLIB" <"$patch"
+done
 for pair in $X11_LIBS; do
     name=${pair%%:*} soname=${pair#*:}
     libdir=$(PKG_CONFIG_PATH= pkg-config --variable=libdir "$name")

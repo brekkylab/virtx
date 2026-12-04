@@ -285,7 +285,7 @@ jobs:
         id: alib
         with:
           path: alib
-          key: alib-${{ matrix.arch }}-${{ hashFiles('xtask/scripts/build-alib.sh', '3rdparty/_patches/mesa/**') }}
+          key: alib-${{ matrix.arch }}-${{ hashFiles('xtask/scripts/build-alib.sh', '3rdparty/_patches/mesa/**', '3rdparty/_patches/Implib.so/**') }}
 
       # ubuntu-26.04 pins Docker 29.4.2, whose seccomp profile refuses socketcall(2), the only way
       # the i686 image's glibc opens a socket, so alib's 32-bit build has no network. 29.4.3 undid

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: selloriwoo <39435633+selloriwoo@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:00:48 +0900
+Subject: i386-text: the trampolines of several libraries linked into one object all stay in the link
+
+## Why virtx needs it
+
+`/alib/glibc32`'s venus (xtask/scripts/build-alib.sh) is linked with the trampolines of nine X libraries, which load each from the image on its first call.
+Without this, the i686 build kept only the first library's trampolines, and venus failed to link on the others' functions.
+
+## What it changes
+
+The i386 table template ends with the PC thunk, in a COMDAT section group of its own, and the trampolines `implib-gen.py` writes after the template land in that group too.
+Every library's group has the thunk's name, so the linker keeps the first and drops the rest, the other libraries' trampolines with them.
+`.text` after the thunk puts the trampolines back in the text section.
+
+## When it can go
+
+When Implib.so's i386 template leaves the thunk's group before the trampolines. Not yet proposed upstream.
+---
+ arch/i386/table.S.tpl | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/i386/table.S.tpl b/arch/i386/table.S.tpl
+index 7e35e1a..3161115 100644
+--- a/arch/i386/table.S.tpl
++++ b/arch/i386/table.S.tpl
+@@ -83,3 +83,4 @@ __implib.x86.get_pc_thunk.ax:
+   ret
+   .cfi_endproc
+ 
++  .text

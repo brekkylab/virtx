@@ -5,25 +5,25 @@ Subject: config: iptables over nf_tables and legacy iptables, for containers in 
 
 ## Why virtx needs it
 
-A sandbox runs a container engine of its own: Docker, as a CI job brings it up, with `dockerd` and no flags, and the `iptables` of its image. Upstream's config has nf_tables but no xtables, so `iptables-nft` cannot add any rule that needs an xtables match or target -- Docker's `-j MASQUERADE`, `-m addrtype` and `-m conntrack` among them -- and `iptables-legacy` has no tables at all. Docker then refuses to start: `Unable to enable NAT rule: ... Extension MASQUERADE revision 0 not supported`. With the patch, Docker 27 and 29 start with their default iptables backend, and their containers reach each other, the internet and published ports.
+A sandbox runs a container engine of its own: Docker, as a CI job brings it up, with `dockerd` and no flags, and the `iptables` of its image. Upstream's config has nf_tables but no xtables, so `iptables-nft` cannot add any rule that needs an xtables match or target -- Docker's `-j MASQUERADE`, `-m addrtype` and `-m conntrack` among them -- and `iptables-legacy` has no tables at all. Docker then refuses to start: `Unable to enable NAT rule: ... Extension MASQUERADE revision 0 not supported`. With the patch, Docker starts with its default iptables backend and adds its IPv4 and IPv6 rules. Docker 27's containers then reach each other, the internet and published ports. Docker 29's need `--storage-driver=vfs` too: its containerd snapshotter mounts an overlay, which a sandbox's overlay root refuses, and does not fall back to `vfs` as Docker 27 does.
 
 ## What it changes
 
-The options are added at the end of the aarch64 and x86_64 configs, where they override upstream's `is not set` above them, rather than edited in place, so the patch keeps applying while upstream's config moves. They are built in, as upstream builds the rest of netfilter: the guest kernel has no modules. The Windows config is left alone: it has no netfilter or bridge at all.
+The options are added at the end of the aarch64 and x86_64 configs, where they override upstream's `is not set` above them, rather than edited in place, so the patch keeps applying while upstream's config moves. They are built in, as upstream builds the rest of netfilter: the guest kernel has no modules. The Windows config is left alone: it has no netfilter or bridge at all. `CONFIG_NETFILTER_XTABLES_LEGACY` is for the kernels after 6.12, whose legacy tables depend on it; 6.12 has no such option, and its resolved config is the same with the line or without it.
 
 ## When it can go
 
-When libkrunfw's own config has `CONFIG_NETFILTER_XTABLES` and `CONFIG_NFT_COMPAT` on, with the matches and targets above, and virtx builds that release.
+When libkrunfw's own config has every option this patch appends, and virtx builds that release. The two halves can go apart. `iptables-nft`'s half is `CONFIG_NETFILTER_XTABLES`, `CONFIG_NFT_COMPAT` and the `CONFIG_NETFILTER_XT_*` options; `iptables-legacy`'s is `CONFIG_NETFILTER_XTABLES_LEGACY` and the `CONFIG_IP_NF_*` and `CONFIG_IP6_NF_*` options. Upstream turned on nf_tables without xtables, so it may well turn on the first half alone: then those lines go, and the legacy half stays.
 ---
- config-libkrunfw_aarch64 | 37 +++++++++++++++++++++++++++++++++++++
- config-libkrunfw_x86_64  | 37 +++++++++++++++++++++++++++++++++++++
- 2 files changed, 74 insertions(+)
+ config-libkrunfw_aarch64 | 38 ++++++++++++++++++++++++++++++++++++++
+ config-libkrunfw_x86_64  | 38 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 76 insertions(+)
 
 diff --git a/config-libkrunfw_aarch64 b/config-libkrunfw_aarch64
-index 325ed0c..091ff95 100644
+index 325ed0c..4dcdf5f 100644
 --- a/config-libkrunfw_aarch64
 +++ b/config-libkrunfw_aarch64
-@@ -3641,3 +3641,40 @@ CONFIG_ARCH_USE_MEMTEST=y
+@@ -3641,3 +3641,41 @@ CONFIG_ARCH_USE_MEMTEST=y
  #
  # end of Rust hacking
  # end of Kernel hacking
@@ -32,6 +32,7 @@ index 325ed0c..091ff95 100644
 +# virtx: iptables over nf_tables (nft_compat) and legacy iptables, for containers run in a guest
 +#
 +CONFIG_NETFILTER_XTABLES=y
++CONFIG_NETFILTER_XTABLES_LEGACY=y
 +CONFIG_NFT_COMPAT=y
 +CONFIG_NETFILTER_XT_MARK=y
 +CONFIG_NETFILTER_XT_CONNMARK=y
@@ -65,10 +66,10 @@ index 325ed0c..091ff95 100644
 +CONFIG_IP6_NF_MANGLE=y
 +CONFIG_IP6_NF_RAW=y
 diff --git a/config-libkrunfw_x86_64 b/config-libkrunfw_x86_64
-index 17e5d9d..2c0978f 100644
+index 17e5d9d..ed5f2c1 100644
 --- a/config-libkrunfw_x86_64
 +++ b/config-libkrunfw_x86_64
-@@ -3002,3 +3002,40 @@ CONFIG_ARCH_USE_MEMTEST=y
+@@ -3002,3 +3002,41 @@ CONFIG_ARCH_USE_MEMTEST=y
  #
  # end of Rust hacking
  # end of Kernel hacking
@@ -77,6 +78,7 @@ index 17e5d9d..2c0978f 100644
 +# virtx: iptables over nf_tables (nft_compat) and legacy iptables, for containers run in a guest
 +#
 +CONFIG_NETFILTER_XTABLES=y
++CONFIG_NETFILTER_XTABLES_LEGACY=y
 +CONFIG_NFT_COMPAT=y
 +CONFIG_NETFILTER_XT_MARK=y
 +CONFIG_NETFILTER_XT_CONNMARK=y

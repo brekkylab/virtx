@@ -22,6 +22,8 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 # Every body is JSON, and a log entry is read as one before it is told a kind this version knows.
 serde_json = "1"
+# What a caller sends is refused for a member the type it is read as passes over.
+serde_ignored = "0.1"
 
 # The wire: HTTP/2 over TCP or over a child's stdio, a refusal, a job's log as an event stream
 # and a WebSocket, both ends of it. A log's entry is always built; the client's end is `client`,

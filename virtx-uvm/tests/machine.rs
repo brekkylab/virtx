@@ -1217,13 +1217,20 @@ async fn a_command_reading_a_file_past_its_memory_again_and_again_is_not_killed(
 async fn a_machine_s_process_leads_a_process_group_of_its_own(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     assert_eq!(run(&sandbox, &["true"], None).await.unwrap().1, 0);
+    let (pid, group) = machine();
+    assert_eq!(group, pid);
+    close(sandbox).await;
+}
+
+/// The one machine this process started: its pid and its process group.
+#[cfg(unix)]
+fn machine() -> (String, String) {
     let ps = std::process::Command::new("ps")
         .args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,args="])
         .output()
         .unwrap();
     let ps = String::from_utf8(ps.stdout).unwrap();
     let ours = std::process::id().to_string();
-    // Each machine this process started: its pid and its process group.
     let machines: Vec<_> = ps
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>())
@@ -1231,9 +1238,50 @@ async fn a_machine_s_process_leads_a_process_group_of_its_own(home: Home) {
         .map(|fields| (fields[0].to_owned(), fields[2].to_owned()))
         .collect();
     assert_eq!(machines.len(), 1, "{ps}");
-    let (pid, group) = &machines[0];
-    assert_eq!(group, pid);
+    machines.into_iter().next().unwrap()
+}
+
+/// A machine's process holds a descriptor for none of a volume's files its guest is done
+/// with: not one for each file the guest has made or listed, of which a package manager makes
+/// tens of thousands, not one for an entry of a listing the guest was never sent, and not one
+/// for each directory it listed.
+#[cfg(unix)]
+async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = SandboxCreateArgs {
+        volumes: vec![SandboxVolume {
+            volume: "data".to_owned(),
+            path: "/data".to_owned(),
+            readonly: false,
+        }],
+        ..small()
+    };
+    let sandbox = home.sandbox(&args, None).await;
+    let (pid, _) = machine();
+    // What the process holds open: on Linux its descriptors, and on macOS what `lsof` lists.
+    let open = || match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(fds) => fds.count(),
+        Err(_) => {
+            let lsof = std::process::Command::new("lsof")
+                .args(["-n", "-P", "-p", pid.as_str()])
+                .output()
+                .unwrap();
+            String::from_utf8(lsof.stdout).unwrap().lines().count()
+        }
+    };
+    let before = open();
+    // `find` stats each entry as it reads a directory, so the kernel asks for each part of
+    // the listing with the entries' attributes, and lists each directory it finds.
+    let many = "mkdir /data/many && cd /data/many && seq 20000 | xargs touch \
+        && seq 2000 | sed s/^/d/ | xargs mkdir \
+        && for i in 1 2 3; do find /data/many > /dev/null; done";
+    assert_eq!(run(&sandbox, &["sh", "-c", many], None).await.unwrap().1, 0);
+    let after = open();
     close(sandbox).await;
+    assert!(
+        after < before + 100,
+        "{before} open before 20000 files and 2000 directories were made and listed, {after} after"
+    );
 }
 
 /// A machine's process holds what it was handed and none of its starter's other descriptors:
@@ -2278,21 +2326,38 @@ async fn a_sandbox_s_port_on_local_is_reached_while_it_is_taken(home: Home) {
     close(sandbox).await;
 }
 
-/// A container engine in a sandbox adds its rules with the image's iptables, over nf_tables or
-/// legacy: Docker's masquerade, and its `addrtype` and `conntrack` matches.
+/// A container engine in a sandbox adds its rules with the image's iptables and ip6tables, over
+/// nf_tables or legacy: Docker's masquerade, its `addrtype` and `conntrack` matches, a published
+/// port's DNAT, and rules in the raw, mangle and filter tables with `-j REJECT`.
 async fn a_sandbox_s_iptables_adds_the_rules_a_container_engine_does(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let rules = "apk add --no-cache -q iptables iptables-legacy >/dev/null || exit 9
-        for t in iptables-nft iptables-legacy; do
-            $t -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE || exit 1
+        for t in iptables-nft iptables-legacy ip6tables-nft ip6tables-legacy; do
+            case $t in
+                ip6*) net=fd00:dead::/64 ip=fd00:dead::2 to=[fd00:dead::2]:80 ;;
+                *) net=172.17.0.0/16 ip=172.17.0.2 to=172.17.0.2:80 ;;
+            esac
+            $t -t nat -A POSTROUTING -s $net ! -o docker0 -j MASQUERADE || exit 1
             $t -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j RETURN || exit 1
+            $t -t nat -A PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $to || exit 1
             $t -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
+            $t -A FORWARD -i docker0 -o docker0 -j REJECT || exit 1
+            $t -t raw -A PREROUTING -d $ip ! -i docker0 -j DROP || exit 1
+            $t -t mangle -A PREROUTING -i docker0 -j MARK --set-mark 1 || exit 1
             echo $t
         done";
     let (lines, code) = run(&sandbox, &["sh", "-c", rules], None).await.unwrap();
     assert_eq!(
         (lines, code),
-        (vec!["iptables-nft".into(), "iptables-legacy".into()], 0)
+        (
+            vec![
+                "iptables-nft".into(),
+                "iptables-legacy".into(),
+                "ip6tables-nft".into(),
+                "ip6tables-legacy".into(),
+            ],
+            0
+        )
     );
     close(sandbox).await;
 }
@@ -2962,6 +3027,31 @@ async fn a_guest_s_kernel_boots_seeded_and_tests_none_of_its_crypto(home: Home) 
             .any(|line| line.contains("0.000000] random: crng init done")),
         "{lines:?}"
     );
+    close(sandbox).await;
+}
+
+/// An i386 ELF that is `exit(42)` through `int 0x80` and nothing else: a 32-bit program that
+/// needs no libc of an image's.
+#[cfg(target_arch = "x86_64")]
+const EXIT_42_I386: [u8; 96] = [
+    0x7f, 0x45, 0x4c, 0x46, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x54, 0x80, 0x04, 0x08, 0x34, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x04, 0x08,
+    0x00, 0x80, 0x04, 0x08, 0x60, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+    0x00, 0x10, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xbb, 0x2a, 0x00, 0x00, 0x00, 0xcd, 0x80,
+];
+
+/// A 32-bit program runs in an x86_64 guest, as the 32-bit half of Steam and of Wine does: the
+/// guest kernel takes i386 ELF.
+#[cfg(target_arch = "x86_64")]
+async fn a_32_bit_program_runs_in_an_x86_64_guest(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let octal: String = EXIT_42_I386.iter().map(|b| format!("\\{b:03o}")).collect();
+    let script =
+        format!("printf '{octal}' > /root/exit42 && chmod +x /root/exit42 && exec /root/exit42");
+    let (lines, code) = run(&sandbox, &["sh", "-c", &script], None).await.unwrap();
+    assert_eq!(code, 42, "{lines:?}");
     close(sandbox).await;
 }
 
@@ -3841,18 +3931,13 @@ fn main() -> ExitCode {
     } else {
         &[ALPINE, DEBIAN]
     };
+    // Through Docker Hub's mirror, as a server with `registry_mirror` pulls: Docker Hub's own
+    // limit on anonymous pulls is per address, which a runner shares with its whole network.
     runtime.block_on(async {
-        let registry = RegistryClient::new(images.clone(), None);
+        let registry = RegistryClient::new(images.clone(), None).with_mirror(Some("mirror.gcr.io"));
         for name in pulled {
             let reference = name.parse().unwrap();
-            let (_, _, manifest) = registry.pull_manifest(&reference).await.unwrap();
-            let (_, config) = registry.pull_config(&reference, &manifest).await.unwrap();
-            let mut layers = Vec::new();
-            for descriptor in manifest.layers() {
-                let tree = registry.pull_layer(&reference, descriptor).await.unwrap();
-                layers.push(images.insert_layer(&tree).unwrap());
-            }
-            let image = images.insert_image(&config, &layers).unwrap();
+            let (_, image) = registry.pull(&reference, |_| {}).await.unwrap();
             images.insert_tag(&reference, &image).unwrap();
         }
     });
@@ -3874,7 +3959,8 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     alone.extend(tests![
         a_machine_s_process_leads_a_process_group_of_its_own,
-        a_machine_s_process_holds_none_of_its_starter_s_descriptors
+        a_machine_s_process_holds_none_of_its_starter_s_descriptors,
+        a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with
     ]);
     if gpu {
         alone.extend(tests![
@@ -3964,6 +4050,9 @@ fn main() -> ExitCode {
     beside.extend(tests![
         a_guest_s_kernel_boots_seeded_and_tests_none_of_its_crypto
     ]);
+    // A guest is the host's architecture, and only an x86_64 one runs i386 programs.
+    #[cfg(target_arch = "x86_64")]
+    beside.extend(tests![a_32_bit_program_runs_in_an_x86_64_guest]);
     // The Windows guest kernel has no ACPI, so its guest halts rather than powers off, and is
     // ended only once it has been silent, as one that halts. Nor has it netfilter, which
     // libkrunfw's patch for iptables leaves out of the Windows config.

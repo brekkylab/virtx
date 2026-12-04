@@ -385,8 +385,10 @@ const LINE_LIMIT: u64 = 64 << 10;
 const HIDDEN: [&str; 3] = ["proc", "sys", "dev"];
 
 /// Where the libraries built against each C library are, and venus's manifest in each.
+/// `ALIB_GLIBC32` is glibc's for 32-bit x86 programs, and only an x86_64 server has it.
 const ALIB_MUSL: &str = "/alib/musl";
 const ALIB_GLIBC: &str = "/alib/glibc";
+const ALIB_GLIBC32: &str = "/alib/glibc32";
 const ALIB_ICD: &str = "virtio_icd.json";
 
 fn main() -> ExitCode {
@@ -729,6 +731,12 @@ fn mount(
 /// before the image's own directories, would only shadow a loader the image brings, such as
 /// lavapipe's. Nothing without an `/alib`.
 ///
+/// On glibc the 32-bit libraries go after the 64-bit ones, and both manifests are named: each
+/// program takes its own. The dynamic linker passes over a library of the other width and looks
+/// on down the path, and the loader opens only the manifest whose `library_arch` is its own.
+/// Without them a 32-bit program, such as a 32-bit Windows game under Proton, would be left
+/// with no Vulkan driver at all, since the one named is 64-bit.
+///
 /// # Safety
 ///
 /// Changes this process's environment: only while it has one thread.
@@ -744,13 +752,18 @@ unsafe fn alib_env() {
     // The C library `/bin/sh` runs on, by the dynamic linker it names, rather than whether one
     // is installed: an image on glibc may have musl beside it.
     let musl = fs::read("/bin/sh").is_ok_and(|sh| sh.windows(8).any(|w| w == b"ld-musl-"));
-    let dir = Path::new(if musl { ALIB_MUSL } else { ALIB_GLIBC });
-    if !dir.is_dir() {
+    let dir = if musl { ALIB_MUSL } else { ALIB_GLIBC };
+    if !Path::new(dir).is_dir() {
         return;
     }
+    let mut dirs = vec![dir];
+    if !musl && Path::new(ALIB_GLIBC32).is_dir() {
+        dirs.push(ALIB_GLIBC32);
+    }
+    let ours = dirs.join(":");
     let path = match std::env::var("LD_LIBRARY_PATH") {
-        Ok(set) if !set.is_empty() => format!("{set}:{}", dir.display()),
-        _ => dir.display().to_string(),
+        Ok(set) if !set.is_empty() => format!("{set}:{ours}"),
+        _ => ours,
     };
     let named = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"]
         .iter()
@@ -760,7 +773,11 @@ unsafe fn alib_env() {
         std::env::set_var("LD_LIBRARY_PATH", path);
         if !named {
             // Both names: loaders built before 1.3.207 read only the second.
-            let icd = dir.join(ALIB_ICD);
+            let icd = dirs
+                .iter()
+                .map(|dir| format!("{dir}/{ALIB_ICD}"))
+                .collect::<Vec<_>>()
+                .join(":");
             std::env::set_var("VK_DRIVER_FILES", &icd);
             std::env::set_var("VK_ICD_FILENAMES", &icd);
         }
@@ -1456,5 +1473,52 @@ mod tests {
         let said = found.unwrap_err().to_string();
         assert!(said.contains(&ports.display().to_string()), "{said}");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_absolute_path_is_shown_as_it_is_and_cleaned_of_empty_parts() {
+        assert_eq!(shown("/data/a.txt").unwrap(), PathBuf::from("/data/a.txt"));
+        assert_eq!(
+            shown("//data///a.txt").unwrap(),
+            PathBuf::from("/data/a.txt")
+        );
+    }
+
+    #[test]
+    fn the_root_is_shown_as_the_root() {
+        assert_eq!(shown("/").unwrap(), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn a_path_that_is_not_absolute_is_forbidden() {
+        assert_eq!(shown("data/a.txt"), Err(IoFailure::Forbidden));
+    }
+
+    #[test]
+    fn a_path_that_steps_in_place_or_up_is_forbidden() {
+        assert_eq!(shown("/data/../etc"), Err(IoFailure::Forbidden));
+        assert_eq!(shown("/data/./a"), Err(IoFailure::Forbidden));
+    }
+
+    #[test]
+    fn a_path_with_a_nul_byte_is_forbidden() {
+        assert_eq!(shown("/data/a\0b"), Err(IoFailure::Forbidden));
+    }
+
+    #[test]
+    fn a_path_in_a_hidden_top_level_directory_is_not_found() {
+        assert_eq!(shown("/proc/1"), Err(IoFailure::NotFound));
+        assert_eq!(shown("/sys"), Err(IoFailure::NotFound));
+        assert_eq!(shown("/dev/null"), Err(IoFailure::NotFound));
+    }
+
+    #[test]
+    fn a_hidden_directory_behind_empty_parts_is_not_found() {
+        assert_eq!(shown("//proc/1"), Err(IoFailure::NotFound));
+    }
+
+    #[test]
+    fn a_hidden_name_below_the_top_level_is_shown() {
+        assert_eq!(shown("/data/proc").unwrap(), PathBuf::from("/data/proc"));
     }
 }

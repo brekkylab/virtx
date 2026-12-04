@@ -3,7 +3,10 @@
 The projects virtx's server is built on that virtx changes.
 None is a fork: each is upstream's own repository, a submodule pinned to a commit, and each change of ours is a patch in [`_patches/`](_patches/), under the project's name, applied in order to that commit.
 A project virtx comes to change is taken the same way.
-The guest kernel, libkrunfw, is the one with no submodule: [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) clones upstream's tag, which it pins, and applies the patches to that clone.
+Three have no submodule.
+The guest kernel, libkrunfw: [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) clones upstream's tag, which it pins, and applies the patches to that clone.
+Mesa and Implib.so, which `/alib` is built from: [`../xtask/scripts/build-alib.sh`](../xtask/scripts/build-alib.sh) downloads Mesa's release and Implib.so's commit, which it pins, and applies the patches to the unpacked trees.
+Their patches are made and taken out as below, with a clone of the pinned tag or commit in place of the submodule and the build (`cargo xtask build kernel`, or `build-alib.sh`) in place of `init`; with its last patch gone each is still built from its pin, since libkrunfw ships no DLL for Windows and `/alib` needs its own build of the other two.
 
 | Project | Its patches | Where they are applied |
 | --- | --- | --- |
@@ -14,6 +17,8 @@ The guest kernel, libkrunfw, is the one with no submodule: [`_scripts/build-libk
 | [MoltenVK](https://github.com/KhronosGroup/MoltenVK) | [`_patches/MoltenVK/`](_patches/MoltenVK/) | a copy under `build/`, by [`_scripts/build-moltenvk.sh`](_scripts/build-moltenvk.sh) |
 | [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) | [`_patches/SPIRV-Cross/`](_patches/SPIRV-Cross/) | a copy under `build/`, by [`_scripts/build-moltenvk.sh`](_scripts/build-moltenvk.sh) |
 | [libkrunfw](https://github.com/libkrun/libkrunfw) | [`_patches/libkrunfw/`](_patches/libkrunfw/) | a clone of its tag under `build/`, by [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa) | [`_patches/mesa/`](_patches/mesa/) | its release tarball unpacked under `build/alib/`, by [`../xtask/scripts/build-alib.sh`](../xtask/scripts/build-alib.sh) |
+| [Implib.so](https://github.com/yugr/Implib.so) | [`_patches/Implib.so/`](_patches/Implib.so/) | its tarball at the pinned commit, likewise |
 
 ## Making a patch
 

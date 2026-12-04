@@ -143,6 +143,14 @@ display cursor                 # where the pointer is, and the cursor's name: 64
 
 An agent learns them from `/abin/skills/display/SKILL.md`, and an [Ailoy](https://github.com/brekkylab/ailoy) agent is given it by itself.
 
+## Draw with the GPU
+
+In a sandbox with a [GPU](/docs/tutorials/using-gpus/), a Vulkan program draws on this screen with the host's GPU, through the venus driver every sandbox has.
+The image needs the X libraries that driver draws with: libxcb and its extensions, libX11-xcb and libxshmfence, which Debian's `mesa-vulkan-drivers` installs.
+Without one of them, the program is told the screen cannot be presented to, and its error output names the library.
+
+Each frame is copied onto the screen, so vertical sync does not hold a program to a refresh rate: one that does not limit its own frame rate draws as fast as the GPU lets it.
+
 ## What does not run
 
 Programs that need OpenGL from the X server (GLX) do not start on this screen.

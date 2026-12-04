@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: selloriwoo <sellossier@gmail.com>
+Date: Tue, 24 Nov 2026 11:35:29 +0900
+Subject: ia32: the x86_64 guest kernel runs 32-bit x86 programs
+
+## Why virtx needs it
+
+Wine and Proton start a 32-bit Windows program through a 32-bit Unix side, or, built for WoW64 alone, through `modify_ldt`. Without `CONFIG_IA32_EMULATION` a 32-bit ELF fails with `Exec format error`, and without `CONFIG_MODIFY_LDT_SYSCALL` the call returns `ENOSYS`, so a sandbox makes a Wine prefix but never starts a 32-bit `.exe` in it: `NtCreateUserProcess` fails and Wine reports "Application could not be started". 64-bit programs are not affected.
+
+Without `CONFIG_COMPAT_32BIT_TIME` the i386 syscalls that take a 32-bit `time_t` return `ENOSYS`, `futex` and `clock_gettime` among them, so a 32-bit program whose C library predates their `_time64` versions cannot wait on a lock.
+
+With the three options on, GE-Proton 11-13 starts TrackMania Nations Forever, a 32-bit Direct3D 9 game, to its main menu in a sandbox on a Windows host (brekkylab/virtx#383).
+
+## What it changes
+
+`CONFIG_IA32_EMULATION`, `CONFIG_MODIFY_LDT_SYSCALL` and `CONFIG_COMPAT_32BIT_TIME` are set in both x86_64 configs, as libkrunfw's own SEV and TDX configs already have them. `olddefconfig` turns on `CONFIG_COMPAT` with them. The Windows `libkrunfw.dll` grows by some 24 KB. aarch64 is left as it is.
+
+## When it can go
+
+With libkrunfw v6.0.0, whose two x86_64 configs set all three on the lines this patch edits (`libkrun/libkrunfw#159`): it goes when virtx moves to that tag, which takes libkrun to ABI 6 with it (brekkylab/virtx#447). v5.6.3 and v5.6.4 set two of them, in the Linux config alone.
+---
+ config-libkrunfw-windows_x86_64 | 6 +++---
+ config-libkrunfw_x86_64         | 6 +++---
+ 2 files changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/config-libkrunfw-windows_x86_64 b/config-libkrunfw-windows_x86_64
+index 457d227..7fed1a4 100644
+--- a/config-libkrunfw-windows_x86_64
++++ b/config-libkrunfw-windows_x86_64
+@@ -412,7 +412,7 @@ CONFIG_HOTPLUG_CPU=y
+ CONFIG_LEGACY_VSYSCALL_XONLY=y
+ # CONFIG_LEGACY_VSYSCALL_NONE is not set
+ # CONFIG_CMDLINE_BOOL is not set
+-# CONFIG_MODIFY_LDT_SYSCALL is not set
++CONFIG_MODIFY_LDT_SYSCALL=y
+ # CONFIG_STRICT_SIGALTSTACK_SIZE is not set
+ CONFIG_HAVE_LIVEPATCH=y
+ # end of Processor type and features
+@@ -480,7 +480,7 @@ CONFIG_HALTPOLL_CPUIDLE=y
+ #
+ # Binary Emulations
+ #
+-# CONFIG_IA32_EMULATION is not set
++CONFIG_IA32_EMULATION=y
+ # CONFIG_X86_X32_ABI is not set
+ # end of Binary Emulations
+ 
+@@ -597,7 +597,7 @@ CONFIG_HAVE_NOINSTR_HACK=y
+ CONFIG_HAVE_NOINSTR_VALIDATION=y
+ CONFIG_HAVE_UACCESS_VALIDATION=y
+ CONFIG_HAVE_STACK_VALIDATION=y
+-# CONFIG_COMPAT_32BIT_TIME is not set
++CONFIG_COMPAT_32BIT_TIME=y
+ CONFIG_HAVE_ARCH_VMAP_STACK=y
+ CONFIG_VMAP_STACK=y
+ CONFIG_HAVE_ARCH_RANDOMIZE_KSTACK_OFFSET=y
+diff --git a/config-libkrunfw_x86_64 b/config-libkrunfw_x86_64
+index 17e5d9d..96cba9f 100644
+--- a/config-libkrunfw_x86_64
++++ b/config-libkrunfw_x86_64
+@@ -429,7 +429,7 @@ CONFIG_HOTPLUG_CPU=y
+ CONFIG_LEGACY_VSYSCALL_XONLY=y
+ # CONFIG_LEGACY_VSYSCALL_NONE is not set
+ # CONFIG_CMDLINE_BOOL is not set
+-# CONFIG_MODIFY_LDT_SYSCALL is not set
++CONFIG_MODIFY_LDT_SYSCALL=y
+ # CONFIG_STRICT_SIGALTSTACK_SIZE is not set
+ CONFIG_HAVE_LIVEPATCH=y
+ # end of Processor type and features
+@@ -512,7 +512,7 @@ CONFIG_HALTPOLL_CPUIDLE=y
+ #
+ # Binary Emulations
+ #
+-# CONFIG_IA32_EMULATION is not set
++CONFIG_IA32_EMULATION=y
+ # CONFIG_X86_X32_ABI is not set
+ # end of Binary Emulations
+ 
+@@ -667,7 +667,7 @@ CONFIG_HAVE_NOINSTR_HACK=y
+ CONFIG_HAVE_NOINSTR_VALIDATION=y
+ CONFIG_HAVE_UACCESS_VALIDATION=y
+ CONFIG_HAVE_STACK_VALIDATION=y
+-# CONFIG_COMPAT_32BIT_TIME is not set
++CONFIG_COMPAT_32BIT_TIME=y
+ CONFIG_ARCH_SUPPORTS_RT=y
+ CONFIG_HAVE_ARCH_VMAP_STACK=y
+ CONFIG_VMAP_STACK=y

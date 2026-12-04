@@ -69,7 +69,11 @@ pub(crate) unsafe fn json<T: DeserializeOwned>(ptr: *const u8, len: usize) -> Re
         return Err(Error::Client("a JSON argument is null".into()));
     }
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
-    serde_json::from_slice(bytes).map_err(|e| Error::Client(e.to_string()))
+    let args = serde_json::from_slice(bytes).map_err(|e| Error::Client(e.to_string()))?;
+    match crate::unknown_member::<T>(bytes) {
+        Some(member) => Err(Error::Client(format!("{member}: not a member"))),
+        None => Ok(args),
+    }
 }
 
 /// `output` as a status, and its JSON or its error's.

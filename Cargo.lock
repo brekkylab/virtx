@@ -1471,7 +1471,8 @@ dependencies = [
 [[package]]
 name = "http-over-x"
 version = "0.1.0"
-source = "git+https://github.com/ailoy-co/http-over-x?rev=048f3840507eb246551e86df57da8ec013a3d030#048f3840507eb246551e86df57da8ec013a3d030"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12af71d535da400351177a1b44ede5cd0482dbd68055a0b9d4f2e3f90f3d5e1b"
 dependencies = [
  "async-stream",
  "base64 0.22.1",

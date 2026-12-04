@@ -258,11 +258,14 @@ if ! DISPLAY=:9 xdpyinfo -queryExtensions | grep -q GLX; then
 fi
 kill "$server"
 
-rm -rf /xvfb/*
+# What an earlier build left, and nothing else of PREFIX.
+rm -rf /xvfb/Xvfb /xvfb/xkbcomp /xvfb/xkb
 cp -R "$OUT"/* /xvfb/
-du -sh /xvfb/*
+du -sh /xvfb/Xvfb /xvfb/xkbcomp /xvfb/xkb
 EOF
 
+# A build that fails partway leaves no record that PREFIX is current.
+rm -f "$PREFIX/.virtx-tree"
 echo "xvfb: in mirror.gcr.io/library/alpine:3.22"
 # MSYS/Git Bash rewrites arguments that look like absolute paths; this stops it turning the
 # container-side ones into Windows paths.

@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use virtx_core::MountSource;
 
 use super::{Dirent, DirentKind, Remote, Stat};
+use crate::lock::Locked;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -162,7 +163,7 @@ impl Store {
             Err(fs::TryLockError::WouldBlock) => return Err(Error::InUse(name.to_owned())),
             Err(fs::TryLockError::Error(e)) => return Err(Error::io(format!("locking {name}"), e)),
         }
-        delete(&dir, name, Hold(lock))
+        delete(&dir, name, Hold(Locked::new(lock)))
     }
 
     /// Delete volume `name` as [`remove`](Self::remove) does, held alone already by `alone`
@@ -204,7 +205,7 @@ pub struct Mount {
 /// A volume held by a sandbox or a machine that mounts it, beside any other, and against its
 /// removal, until this drops.
 #[derive(Debug)]
-pub struct Hold(#[allow(dead_code)] File);
+pub struct Hold(#[allow(dead_code)] Locked);
 
 /// A path in a volume, as it falls with respect to the volume's mounts.
 enum Place {
@@ -279,7 +280,7 @@ impl Volume {
         if !self.files().is_dir() {
             return Err(Error::Unknown(self.name.clone()));
         }
-        Ok(Hold(lock))
+        Ok(Hold(Locked::new(lock)))
     }
 
     /// Hold it alone, as its removal does: refused [`InUse`](Error::InUse) while a sandbox or a
@@ -287,7 +288,7 @@ impl Volume {
     pub fn hold_alone(&self) -> Result<Hold> {
         let lock = lock(&self.dir, &self.name)?;
         match lock.try_lock() {
-            Ok(()) => Ok(Hold(lock)),
+            Ok(()) => Ok(Hold(Locked::new(lock))),
             Err(fs::TryLockError::WouldBlock) => Err(Error::InUse(self.name.clone())),
             Err(fs::TryLockError::Error(e)) => Err(Error::io(format!("locking {}", self.name), e)),
         }
@@ -917,6 +918,19 @@ mod tests {
         store.remove("data").unwrap();
         assert!(store.list().unwrap().is_empty());
         assert!(matches!(store.open("data"), Err(Error::Unknown(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_volume_let_go_of_is_removed_while_a_child_forked_before_has_not_execd() {
+        let scratch = Scratch::new("forked");
+        let store = &scratch.0;
+        let held = store.create("data").unwrap().hold().unwrap();
+        let forked = crate::lock::Forked::new();
+        drop(held);
+        let removed = store.remove("data");
+        drop(forked);
+        removed.unwrap();
     }
 
     #[test]

@@ -53,8 +53,12 @@ fn main() {
         if let Some(sockets) = sockets {
             command.env("AGENT_BROWSER_SOCKET_DIR", &sockets);
             let args: Vec<OsString> = env::args_os().skip(1).collect();
-            let session = session(&args);
-            if gone(&sockets.join(format!("{session}.pid"))) {
+            // A namespace's `.pid` is in `namespaces/<namespace>/run/`, not looked in here: with
+            // one, no warning, rather than one about a session the command does not use.
+            if !namespaced(&args, env::var("AGENT_BROWSER_NAMESPACE").ok())
+                && let Some(session) = session(&args, env::var("AGENT_BROWSER_SESSION").ok())
+                && gone(&sockets.join(format!("{session}.pid")))
+            {
                 eprintln!(
                     "browser: the browser of session {session} has ended, with the machine \
                      parked or on its own: its pages, tabs, cookies and refs are gone, and \
@@ -71,24 +75,45 @@ fn main() {
     std::process::exit(127);
 }
 
-/// The session `args` name, as agent-browser reads it: `--session`, else
-/// `AGENT_BROWSER_SESSION`, else `default`.
-fn session(args: &[OsString]) -> String {
+/// The session agent-browser runs for `args`, with `variable` as `AGENT_BROWSER_SESSION`: the
+/// last `--session <name>` before any `--`, else the variable, else `default`; none for a name
+/// agent-browser refuses, as it then runs no session. A `session` in its config file is not read,
+/// nor are its other flags: one that takes a value, such as `--profile`, takes the argument after
+/// it as that value, where this reads a `--session` there as the flag and a `--` as the end. A
+/// command agent-browser answers with no session, such as `skills` or `--version`, still gets
+/// one here.
+fn session(args: &[OsString], variable: Option<String>) -> Option<String> {
     let mut named = None;
-    for (i, arg) in args.iter().enumerate() {
-        let arg = arg.to_string_lossy();
-        if let Some(name) = arg.strip_prefix("--session=") {
-            named = Some(name.to_owned());
-        } else if arg == "--session" {
-            named = args
-                .get(i + 1)
-                .map(|name| name.to_string_lossy().into_owned());
+    let mut args = args.iter().map(|arg| arg.to_string_lossy());
+    while let Some(arg) = args.next() {
+        match arg.as_ref() {
+            "--" => break,
+            "--session" => named = args.next().map(|name| name.into_owned()).or(named),
+            _ => {}
         }
     }
-    named
-        .or_else(|| env::var("AGENT_BROWSER_SESSION").ok())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "default".into())
+    let name = named.or(variable).unwrap_or_else(|| "default".into());
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    valid.then_some(name)
+}
+
+/// Whether agent-browser runs `args` in a namespace, with `variable` as `AGENT_BROWSER_NAMESPACE`:
+/// the last `--namespace <name>` before any `--`, else the variable, not empty. A `namespace` in
+/// its config file is not read.
+fn namespaced(args: &[OsString], variable: Option<String>) -> bool {
+    let mut named = None;
+    let mut args = args.iter().map(|arg| arg.to_string_lossy());
+    while let Some(arg) = args.next() {
+        match arg.as_ref() {
+            "--" => break,
+            "--namespace" => named = args.next().map(|name| name.into_owned()).or(named),
+            _ => {}
+        }
+    }
+    named.or(variable).is_some_and(|name| !name.is_empty())
 }
 
 /// Whether the daemon `pid` names is gone, though the file is still there: written before the
@@ -107,4 +132,131 @@ fn gone(pid: &Path) -> bool {
         .and_then(|text| text.trim().parse::<u32>().ok())
         .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
     booted.is_some_and(|booted| written < booted) || !running
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn with_no_flag_and_no_variable_the_session_is_default() {
+        assert_eq!(
+            session(&args(&["open", "https://example.com"]), None).as_deref(),
+            Some("default")
+        );
+        assert_eq!(session(&args(&[]), None).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn the_session_flag_names_the_next_argument_before_or_after_the_command() {
+        assert_eq!(
+            session(&args(&["--session", "work", "open"]), None).as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            session(&args(&["open", "--session", "work"]), None).as_deref(),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn the_last_session_flag_with_a_name_wins() {
+        assert_eq!(
+            session(&args(&["--session", "a", "--session", "b", "open"]), None).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            session(&args(&["--session", "a", "open", "--session"]), None).as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn the_variable_names_the_session_the_flag_does_not() {
+        let variable = || Some("from-variable".to_owned());
+        assert_eq!(
+            session(&args(&["open"]), variable()).as_deref(),
+            Some("from-variable")
+        );
+        assert_eq!(
+            session(&args(&["--session", "work", "open"]), variable()).as_deref(),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn a_session_flag_with_an_equals_sign_names_nothing() {
+        assert_eq!(
+            session(&args(&["open", "--session=work"]), None).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            session(
+                &args(&["open", "--session="]),
+                Some("from-variable".to_owned())
+            )
+            .as_deref(),
+            Some("from-variable")
+        );
+    }
+
+    #[test]
+    fn a_session_flag_after_a_double_dash_names_nothing() {
+        assert_eq!(
+            session(&args(&["eval", "--", "--session", "work"]), None).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn a_name_agent_browser_refuses_is_no_session() {
+        assert_eq!(session(&args(&["open"]), Some(String::new())), None);
+        assert_eq!(
+            session(&args(&["--session", "../work", "open"]), None),
+            None
+        );
+        assert_eq!(
+            session(
+                &args(&["--session", "../work", "open"]),
+                Some("from-variable".to_owned())
+            ),
+            None
+        );
+        assert_eq!(session(&args(&["--session", "a b", "open"]), None), None);
+        assert_eq!(
+            session(&args(&["--session", "café-東京_7", "open"]), None).as_deref(),
+            Some("café-東京_7")
+        );
+    }
+
+    #[test]
+    fn a_namespace_flag_or_variable_is_a_namespace() {
+        assert!(!namespaced(&args(&["open"]), None));
+        assert!(namespaced(&args(&["--namespace", "ns", "open"]), None));
+        assert!(namespaced(&args(&["open", "--namespace", "ns"]), None));
+        assert!(namespaced(&args(&["open"]), Some("ns".to_owned())));
+        assert!(namespaced(
+            &args(&["--namespace", "ns", "open", "--namespace"]),
+            None
+        ));
+    }
+
+    #[test]
+    fn an_empty_name_a_flag_with_no_name_or_one_after_a_double_dash_is_no_namespace() {
+        assert!(!namespaced(&args(&["open"]), Some(String::new())));
+        assert!(!namespaced(&args(&["--namespace", "", "open"]), None));
+        assert!(!namespaced(
+            &args(&["--namespace", "", "open"]),
+            Some("ns".to_owned())
+        ));
+        assert!(!namespaced(&args(&["open", "--namespace"]), None));
+        assert!(!namespaced(
+            &args(&["eval", "--", "--namespace", "ns"]),
+            None
+        ));
+    }
 }

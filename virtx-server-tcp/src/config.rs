@@ -37,6 +37,11 @@
 //! ([`crate::shared::SharedPulls`]). How long a pull takes then says whether another project
 //! pulled the image, so it is off unless set: for a server whose projects' users may know that
 //! of each other, such as one person's or one team's.
+//!
+//! A package's issuer, and where it says its keys are, is reached on public addresses, and on
+//! this host or a private network only if `private_issuers` names it, as `private_registries`
+//! names a registry: a member names the issuer, and this host's network is not theirs to reach.
+//! See [`virtx_uvm::PublicAddresses`].
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -44,7 +49,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, anyhow};
 use serde::Deserialize;
-use virtx_uvm::{ProjectStore, PublicImages, PublicRegistries};
+use virtx_uvm::{ProjectStore, PublicAddresses, PublicImages, PublicRegistries};
 
 use crate::shared::SharedPulls;
 
@@ -71,6 +76,10 @@ pub struct Config {
     /// Whether the projects' anonymous pulls are shared between them. Off unless set.
     #[serde(default)]
     pub share_public_images: bool,
+    /// The issuers packages may name on this host or a private network, and where they say
+    /// their keys are: each `host`, at any port, or `host:port`.
+    #[serde(default)]
+    pub private_issuers: Vec<String>,
 }
 
 impl Config {
@@ -80,11 +89,12 @@ impl Config {
         read().with_context(|| format!("reading {}", path.display()))
     }
 
-    /// The config `value` is, refused when it names a registry by what is not a host or a host
-    /// and its port.
+    /// The config `value` is, refused when it names a registry or an issuer by what is not a
+    /// host or a host and its port.
     pub fn parse(value: serde_json::Value) -> anyhow::Result<Config> {
         let config: Config = serde_json::from_value(value)?;
         config.registries()?;
+        config.issuers()?;
         if let Some(mirror) = &config.registry_mirror {
             PublicRegistries::new([mirror]).map_err(|e| anyhow!("registry_mirror: {e}"))?;
         }
@@ -105,6 +115,11 @@ impl Config {
             .map_err(|e| anyhow!("private_registries: {e}"))
     }
 
+    /// Where packages' issuers are reached.
+    pub fn issuers(&self) -> anyhow::Result<PublicAddresses> {
+        PublicAddresses::new(&self.private_issuers).map_err(|e| anyhow!("private_issuers: {e}"))
+    }
+
     /// Where everything is kept.
     pub fn home(&self) -> PathBuf {
         self.home.clone().unwrap_or_else(virtx_uvm::cache_root)
@@ -118,21 +133,24 @@ mod tests {
     use super::Config;
 
     #[test]
-    fn a_private_registry_is_named_by_its_host_or_its_host_and_port() {
-        let config = |registries: serde_json::Value| {
-            Config::parse(json!({
-                "listen": "127.0.0.1:0",
-                "oidc": { "issuer": "https://idp.example", "client_id": "virtx" },
-                "private_registries": registries,
-            }))
-        };
-        assert!(config(json!(["registry.internal:5000", "10.0.0.5"])).is_ok());
-        let refused = config(json!(["https://registry.internal"])).err().unwrap();
-        assert_eq!(
-            refused.to_string(),
-            "private_registries: \"https://registry.internal\": \
-             a registry is named `host` or `host:port`"
-        );
+    fn a_private_registry_or_issuer_is_named_by_its_host_or_its_host_and_port() {
+        for field in ["private_registries", "private_issuers"] {
+            let config = |hosts: serde_json::Value| {
+                Config::parse(json!({
+                    "listen": "127.0.0.1:0",
+                    "oidc": { "issuer": "https://idp.example", "client_id": "virtx" },
+                    field: hosts,
+                }))
+            };
+            assert!(config(json!(["host.internal:5000", "10.0.0.5"])).is_ok());
+            let refused = config(json!(["https://host.internal"])).err().unwrap();
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "{field}: \"https://host.internal\": a host is named `host` or `host:port`"
+                )
+            );
+        }
     }
 
     #[test]
@@ -168,7 +186,7 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "registry_mirror: \"https://mirror.gcr.io\": \
-             a registry is named `host` or `host:port`"
+             a host is named `host` or `host:port`"
         );
     }
 }

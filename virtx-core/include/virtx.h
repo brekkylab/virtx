@@ -638,6 +638,71 @@ struct VirtxFuture *virtx_client_create_sandbox(struct VirtxClient *client,
                                                 const uint8_t *args,
                                                 size_t args_len);
 
+// Answers with each package in the project, as `[{"id": "...", "name": "...", "sandbox":
+// {...}, "max": {...}, "access": [...], "origins": ["..."], "limits": {...}}, ...]`,
+// `sandbox` as `virtx_client_create_sandbox` takes it and `max` and `limits` only where set.
+//
+// # Safety
+//
+// `client` is as in `virtx_client_list_volume`.
+struct VirtxFuture *virtx_client_list_package(struct VirtxClient *client);
+
+// Keeps the package `name`, made or replaced in whole, given `{"name": "...", "args":
+// {"sandbox": {...}, "max": {"vcpus": n, "memory_mib": n, "disk_gib": n}, "access":
+// [{"type": "jwt", "issuer": "...", "audience": "...", "jwks": "...", "claims": {...}}],
+// "origins": ["..."], "limits": {"sandboxes": n, "per_subject": n}}}`,
+// all of `args` but `sandbox` optional. Answers with the package, as
+// `virtx_client_list_package` answers each.
+//
+// # Safety
+//
+// As `virtx_client_build_image`.
+struct VirtxFuture *virtx_client_put_package(struct VirtxClient *client,
+                                             const uint8_t *args,
+                                             size_t args_len);
+
+// Answers with the package `package` names, by its id or its name, given
+// `{"package": "..."}`, as `virtx_client_list_package` answers each.
+//
+// # Safety
+//
+// As `virtx_client_build_image`.
+struct VirtxFuture *virtx_client_get_package(struct VirtxClient *client,
+                                             const uint8_t *args,
+                                             size_t args_len);
+
+// Removes the package `package` names, given `{"package": "..."}`. Answers with `null`.
+//
+// # Safety
+//
+// As `virtx_client_build_image`.
+struct VirtxFuture *virtx_client_remove_package(struct VirtxClient *client,
+                                                const uint8_t *args,
+                                                size_t args_len);
+
+// Makes a sandbox of the package `package` names, given `{"package": "...", "name": "...",
+// "ports": [{"port": n, "on": "local", "label": "..."}]}`, `name` optional and a member's
+// alone to give, and `ports` its ports on local beside the package's in the sandbox. Answers
+// with the sandbox, as `virtx_client_list_sandbox` answers each.
+//
+// # Safety
+//
+// As `virtx_client_build_image`.
+struct VirtxFuture *virtx_client_create_package_sandbox(struct VirtxClient *client,
+                                                        const uint8_t *args,
+                                                        size_t args_len);
+
+// Answers with the sandboxes made of the package `package` names that the client's
+// credentials made, given `{"package": "..."}`, as `virtx_client_list_sandbox` answers
+// each.
+//
+// # Safety
+//
+// As `virtx_client_build_image`.
+struct VirtxFuture *virtx_client_list_package_sandbox(struct VirtxClient *client,
+                                                      const uint8_t *args,
+                                                      size_t args_len);
+
 // Answers with the sandbox `id`, given `{"id": "..."}`, as `virtx_client_list_sandbox`
 // answers each.
 //
@@ -789,7 +854,8 @@ int virtx_future_poll(struct VirtxFuture *future, struct VirtxWaker waker, struc
 //
 // # Safety
 //
-// As `virtx_future_poll`. Not called from a `wake`, which would block the runtime it runs on.
+// As `virtx_future_poll`. Not called from a `wake`, which would park the blocking-pool thread
+// that wake runs on until the wait is answered.
 int virtx_future_wait(struct VirtxFuture *future, struct VirtxBytes *out);
 
 // Free `future`, cancelling it if it has not answered, and release its waker without waking
@@ -818,8 +884,8 @@ int virtx_stream_poll_next(struct VirtxStream *stream,
 //
 // # Safety
 //
-// As `virtx_stream_poll_next`. Not called from a `wake`, which would block the runtime it
-// runs on.
+// As `virtx_stream_poll_next`. Not called from a `wake`, which would park the blocking-pool
+// thread that wake runs on until the wait is answered.
 int virtx_stream_wait_next(struct VirtxStream *stream, struct VirtxBytes *out);
 
 // Free `stream`, cancelling it if it has not ended, and release its waker without waking it.

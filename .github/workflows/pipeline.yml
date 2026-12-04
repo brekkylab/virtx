@@ -62,8 +62,9 @@
 # own runners answer, whichever is free first:
 #
 # - a spot EC2 instance in ap-northeast-2 with nested virtualization (brekkylab/aws-ci-runners'
-#   m8i-2xlarge), launched for the job and gone after it, its image with what the job would
-#   install otherwise: the MSVC build tools, LLVM, Git's bash, rustup, sccache;
+#   `whp` kind, of any type with 8 vCPUs and 32 GiB or more that has it), launched for the job and
+#   gone after it, its image with what the job would install otherwise: the MSVC build tools,
+#   LLVM, Git's bash, rustup, sccache;
 # - brekkylab0-windows, a machine of brekkylab's with a GPU (also labelled `gpu`), in a runner
 #   group of virtx's alone, its tools under C:\ci. The job finds the GPU there itself and runs
 #   the GPU's tests too.
@@ -221,13 +222,13 @@ jobs:
         with:
           submodules: true
 
-      # A kernel is only its tag, its config and this script, which pins both. runs-on/cache is
-      # actions/cache on GitHub's runners, and keeps its entries in S3 on ours.
+      # A kernel is only its tag, which this script pins, and the patches it applies. runs-on/cache
+      # is actions/cache on GitHub's runners, and keeps its entries in S3 on ours.
       - uses: runs-on/cache@3c223729b4fda74ee12f4976048dd69b420fdd26 # v5
         id: cache
         with:
           path: build/krunfw
-          key: kernel-${{ matrix.arch }}-${{ matrix.kernels }}-${{ hashFiles('3rdparty/_scripts/build-libkrunfw.sh') }}
+          key: kernel-${{ matrix.arch }}-${{ matrix.kernels }}-${{ hashFiles('3rdparty/_scripts/build-libkrunfw.sh', '3rdparty/_patches/libkrunfw/*.patch') }}
 
       - name: Kernel
         if: steps.cache.outputs.cache-hit != 'true'
@@ -311,7 +312,7 @@ jobs:
       - name: Hand the kernel, abin and alib on
         run: |
           mkdir -p guest/kernel
-          cp -v build/krunfw/* guest/kernel/
+          cp -v build/krunfw/* build/krunfw/.virtx-tree-* guest/kernel/
           cp -R target/release/abin guest/abin
           cp -R alib guest/alib
           tar -cf guest-${{ matrix.arch }}.tar guest
@@ -515,7 +516,7 @@ jobs:
           mkdir -p build/krunfw "$CARGO_TARGET_DIR/release"
           case "${{ matrix.release }}" in
             macos-*)   LIBKRUNFW_KERNEL_C="$PWD/guest/kernel/kernel.c" cargo xtask build kernel ;;
-            windows-*) cp -v guest/kernel/libkrunfw.dll build/krunfw/ ;;
+            windows-*) cp -v guest/kernel/libkrunfw.dll guest/kernel/.virtx-tree-windows build/krunfw/ ;;
           esac
           rm -rf "$CARGO_TARGET_DIR/release/abin" "$CARGO_TARGET_DIR/release/alib"
           cp -R guest/abin "$CARGO_TARGET_DIR/release/"
@@ -691,7 +692,7 @@ jobs:
         run: |
           tar -xf guest-${{ matrix.arch }}.tar
           mkdir -p build/krunfw target/release
-          cp -v guest/kernel/libkrunfw.so.* build/krunfw/
+          cp -v guest/kernel/libkrunfw.so.* guest/kernel/.virtx-tree-linux build/krunfw/
           cp -R guest/abin target/release/
           ls -la build/krunfw target/release/abin guest/alib
 
@@ -869,7 +870,7 @@ jobs:
         run: |
           tar -xf guest-x86_64.tar
           mkdir -p build/krunfw target/release
-          cp -v guest/kernel/libkrunfw.so.* build/krunfw/
+          cp -v guest/kernel/libkrunfw.so.* guest/kernel/.virtx-tree-linux build/krunfw/
           cp -R guest/abin target/release/abin
 
       # It fails if cargo compiles anything: the compile step built it all.
@@ -999,7 +1000,7 @@ jobs:
         run: |
           tar -xf guest-x86_64.tar
           mkdir -p build/krunfw
-          cp -v guest/kernel/libkrunfw.dll build/krunfw/
+          cp -v guest/kernel/libkrunfw.dll guest/kernel/.virtx-tree-windows build/krunfw/
 
       # It fails if cargo compiles anything: the compile step built it all. The host's free
       # memory is logged before the tests and again if they fail, for a machine that could not

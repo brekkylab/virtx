@@ -4,15 +4,14 @@
 //!
 //! An image job runs in the server's own process, on the host, and a registry sends its client
 //! on: to a token realm, down a redirect, to a layer's URL. So where a job may connect is
-//! decided where each connection is made, not on the reference. A client asks for a host by
-//! name; the name is resolved once, here, the connection is refused if any address it resolves
-//! to is one the internet does not route, and it is made to an address that was checked.
+//! decided where each connection is made, not on the reference: a client asks for a host by
+//! name, and [`PublicAddresses`] resolves it and says whether it is let through.
 //!
 //! A request to be forwarded, which is how a client asks a proxy for an `http://` URL, is
 //! refused: a tunnel is all that is carried.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +20,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::registry_client::{ProxyPass, ProxyRefusal, RegistryProxy};
-use crate::machine::routed;
+use crate::public_addresses::PublicAddresses;
 
 /// The most of a request's head that is read before the request is dropped.
 const HEAD_LIMIT: usize = 16 << 10;
@@ -30,9 +29,6 @@ const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const FORBIDDEN: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
 const BAD_GATEWAY: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
 
-/// Why a host on a private address is refused.
-const NOT_PUBLIC: &str = "it is not a public address";
-
 /// Why a request to be forwarded is refused.
 const NOT_A_TUNNEL: &str = "this server connects to registries over HTTPS alone";
 
@@ -40,65 +36,8 @@ const NOT_A_TUNNEL: &str = "this server connects to registries over HTTPS alone"
 /// what is refused is told to the client that asked.
 #[derive(Default)]
 pub struct PublicRegistries {
-    /// The registries let through wherever they are.
-    private: Arc<[Named]>,
-}
-
-/// A registry as a reference names it: a host, at one port or at any.
-#[derive(Debug, PartialEq, Eq)]
-struct Named {
-    /// An IPv6 address without its brackets.
-    host: String,
-    port: Option<u16>,
-}
-
-impl std::str::FromStr for Named {
-    type Err = String;
-
-    fn from_str(named: &str) -> Result<Named, String> {
-        let refused = || format!("{named:?}: a registry is named `host` or `host:port`");
-        let (host, port) = match named.rsplit_once(':') {
-            // `[v6]:port` and `host:port`: any other colon is inside an IPv6 address.
-            Some((host, port)) if host.ends_with(']') || !host.contains(':') => (host, Some(port)),
-            _ => (named, None),
-        };
-        let host = unbracketed(host);
-        let name = |host: &str| {
-            !host.is_empty()
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-        };
-        if host.parse::<IpAddr>().is_err() && !name(host) {
-            return Err(refused());
-        }
-        Ok(Named {
-            host: host.to_owned(),
-            port: match port {
-                Some(port) => Some(port.parse().map_err(|_| refused())?),
-                None => None,
-            },
-        })
-    }
-}
-
-impl Named {
-    /// Whether this is `host` at `port`: an address as itself however it is spelled, a name
-    /// whatever its case.
-    fn names(&self, host: &str, port: u16) -> bool {
-        let host = match (self.host.parse::<IpAddr>(), host.parse::<IpAddr>()) {
-            (Ok(named), Ok(asked)) => named == asked,
-            _ => self.host.eq_ignore_ascii_case(host),
-        };
-        host && self.port.is_none_or(|named| named == port)
-    }
-}
-
-/// `host` without the brackets an IPv6 address is written in beside a port.
-fn unbracketed(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host)
+    /// The registries' addresses, and those let through wherever they are.
+    addresses: PublicAddresses,
 }
 
 impl PublicRegistries {
@@ -106,11 +45,9 @@ impl PublicRegistries {
     /// a public address: each as a reference names its registry, `host` at any port or
     /// `host:port`. Refused, saying which, if one is neither.
     pub fn new<S: AsRef<str>>(private: impl IntoIterator<Item = S>) -> Result<Self, String> {
-        let private = private
-            .into_iter()
-            .map(|named| named.as_ref().parse())
-            .collect::<Result<_, _>>()?;
-        Ok(PublicRegistries { private })
+        Ok(PublicRegistries {
+            addresses: PublicAddresses::new(private)?,
+        })
     }
 
     /// A listener on the loopback for one client's connections: its URL, and what accepts
@@ -124,13 +61,13 @@ impl PublicRegistries {
         listener.set_nonblocking(true)?;
         let url = format!("http://{}", listener.local_addr()?);
         let listener = TcpListener::from_std(listener)?;
-        let (private, refused) = (Arc::clone(&self.private), Arc::clone(refused));
+        let (addresses, refused) = (self.addresses.clone(), Arc::clone(refused));
         let accepting = runtime.spawn(async move {
             let mut tunnels = JoinSet::new();
             loop {
                 match listener.accept().await {
                     Ok((client, _)) => {
-                        tunnels.spawn(tunnel(client, Arc::clone(&private), Arc::clone(&refused)));
+                        tunnels.spawn(tunnel(client, addresses.clone(), Arc::clone(&refused)));
                     }
                     // Out of descriptors, say: waited out, not spun on.
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -201,13 +138,13 @@ enum Unreached {
 /// until either end closes.
 async fn tunnel(
     mut client: TcpStream,
-    private: Arc<[Named]>,
+    addresses: PublicAddresses,
     refused: Arc<Mutex<Option<ProxyRefusal>>>,
 ) {
     let Some((head, sent)) = head(&mut client).await else {
         return;
     };
-    let answer = match reach(&head, &private).await {
+    let answer = match reach(&head, &addresses).await {
         Ok(mut registry) => {
             let _ = async {
                 client.write_all(ESTABLISHED).await?;
@@ -247,9 +184,9 @@ async fn head(client: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     }
 }
 
-/// The connection the request with `head` asks for, made: a `CONNECT` to a host that is one of
-/// `private`, or whose every address the internet routes.
-async fn reach(head: &str, private: &[Named]) -> Result<TcpStream, Unreached> {
+/// The connection the request with `head` asks for, made: a `CONNECT` to a host `addresses`
+/// lets through.
+async fn reach(head: &str, addresses: &PublicAddresses) -> Result<TcpStream, Unreached> {
     let mut line = head.lines().next().unwrap_or_default().split(' ');
     let (method, target) = (
         line.next().unwrap_or_default(),
@@ -267,26 +204,18 @@ async fn reach(head: &str, private: &[Named]) -> Result<TcpStream, Unreached> {
     }
     let (host, port) = target
         .rsplit_once(':')
-        .and_then(|(host, port)| Some((unbracketed(host), port.parse::<u16>().ok()?)))
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
         .ok_or(Unreached::Failed)?;
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| Unreached::Failed)?
-        .collect();
-    if !private.iter().any(|named| named.names(host, port))
-        && let Some(private) = addresses
-            .iter()
-            .find(|address| !routed(address.ip().to_canonical()))
-    {
-        let why = match host.parse::<IpAddr>() {
-            Ok(_) => NOT_PUBLIC.to_owned(),
-            Err(_) => format!("it resolves to {}, and {NOT_PUBLIC}", private.ip()),
-        };
-        return Err(Unreached::Refused(ProxyRefusal {
-            host: target.to_owned(),
-            why,
-        }));
-    }
+    let addresses = match addresses.resolve(host, port).await {
+        Ok(addresses) => addresses,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(Unreached::Refused(ProxyRefusal {
+                host: target.to_owned(),
+                why: e.to_string(),
+            }));
+        }
+        Err(_) => return Err(Unreached::Failed),
+    };
     for address in addresses {
         if let Ok(registry) = TcpStream::connect(address).await {
             return Ok(registry);
@@ -300,6 +229,7 @@ mod tests {
     use super::*;
     use crate::image::registry_client::{Reference, RegistryClient};
     use crate::image::store::Store;
+    use crate::public_addresses::NOT_PUBLIC;
 
     /// A listener on the loopback, standing in for a registry there, that answers nothing.
     fn listener() -> (std::net::TcpListener, u16) {
@@ -337,48 +267,6 @@ mod tests {
     async fn connect(pass: &dyn ProxyPass, target: &str) -> (String, TcpStream) {
         let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
         ask(pass, &request).await
-    }
-
-    #[test]
-    fn a_registry_is_named_by_its_host_or_its_host_and_port() {
-        let named = |host: &str, port| Named {
-            host: host.to_owned(),
-            port,
-        };
-        let read = |text: &str| text.parse::<Named>();
-        assert_eq!(
-            read("Registry.internal"),
-            Ok(named("Registry.internal", None))
-        );
-        assert_eq!(
-            read("registry.internal:5000"),
-            Ok(named("registry.internal", Some(5000)))
-        );
-        assert_eq!(read("10.0.0.5:5000"), Ok(named("10.0.0.5", Some(5000))));
-        assert_eq!(read("[fd00::1]:5000"), Ok(named("fd00::1", Some(5000))));
-        assert_eq!(read("[fd00::1]"), Ok(named("fd00::1", None)));
-        assert_eq!(read("fd00::1"), Ok(named("fd00::1", None)));
-        for not in [
-            "",
-            "https://registry.internal",
-            "registry.internal/team",
-            "a:b",
-            "a:70000",
-            "a b",
-        ] {
-            assert_eq!(
-                read(not),
-                Err(format!(
-                    "{not:?}: a registry is named `host` or `host:port`"
-                ))
-            );
-        }
-
-        assert!(named("Registry.internal", None).names("registry.INTERNAL", 443));
-        assert!(named("registry.internal", Some(5000)).names("registry.internal", 5000));
-        assert!(!named("registry.internal", Some(5000)).names("registry.internal", 443));
-        assert!(!named("registry.internal", None).names("other.internal", 443));
-        assert!(named("fd00::1", None).names("fd00:0:0:0:0:0:0:1", 443));
     }
 
     #[tokio::test]

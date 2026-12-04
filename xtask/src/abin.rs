@@ -1,7 +1,7 @@
 //! `/abin`: the programs every guest carries, cross-compiled for its musl target from
 //! `virtx-abins/`. Apart from the rest of xtask because CI keeps what this builds by what it is
-//! built from -- `virtx-abins/`, the toolchain, the musl scripts and this file -- so a change to
-//! the rest of xtask builds nothing again.
+//! built from -- `virtx-abins/`, the toolchain, the musl scripts, display's X server's script,
+//! GL and patches, and this file -- so a change to the rest of xtask builds nothing again.
 
 use std::{
     collections::HashMap,
@@ -27,6 +27,7 @@ const ABINS: &[(&str, &str)] = &[
 pub(crate) fn build(debug: bool, out: &Path) -> anyhow::Result<()> {
     let root = root_path();
     let target = cross_ready()?;
+    xvfb_ready()?;
 
     let crate_dir = root.join("virtx-abins");
     let mut cargo = cross_cargo(&crate_dir);
@@ -157,11 +158,25 @@ fn cross_ready() -> anyhow::Result<&'static str> {
     Ok(target)
 }
 
+/// The X server `display` builds in, built into `build/xvfb-out` by `build-xvfb.sh` unless what
+/// is there was built from this checkout's script, GL and patches: the script's own answer.
+fn xvfb_ready() -> anyhow::Result<()> {
+    let root = root_path();
+    let status = Command::new("sh")
+        .arg(root.join("xtask/scripts/build-xvfb.sh"))
+        .arg(root.join("build/xvfb-out"))
+        .status()
+        .context("running build-xvfb.sh")?;
+    ensure!(status.success(), "building display's X server failed");
+    Ok(())
+}
+
 /// The tests of `virtx-abins/`, for the guest's target in the release profile `build` compiles
 /// their dependencies in: run on a Linux host, whose kernel runs the static musl binaries, and
 /// compiled alone on any other.
 pub(crate) fn test() -> anyhow::Result<()> {
     let target = cross_ready()?;
+    xvfb_ready()?;
     let linux = cfg!(target_os = "linux");
     let mut cargo = cross_cargo(&root_path().join("virtx-abins"));
     cargo.args(["test", "--release", "--target", target]);

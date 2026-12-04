@@ -13,7 +13,8 @@ path = "src/main.rs"
 clap = { workspace = true, features = ["env"] }
 # VNC authentication: the client answers a challenge DES-encrypted with the password.
 des = "0.8"
-# ZRLE's zlib stream. The default backend is miniz_oxide, Rust, so the build has no C here.
+# ZRLE's zlib stream, and the X server's keymaps, which `build.rs` packs deflated. The default
+# backend is miniz_oxide, Rust, so the build has no C here.
 flate2 = "1"
 # `PR_SET_PDEATHSIG`, so the X server and the command go when `display` does.
 libc = "0.2"
@@ -21,8 +22,6 @@ png = "0.18"
 # Input from the viewer goes into the X server through XTEST; the cursor comes out of XFixes.
 x11rb = { version = "0.13", default-features = false, features = ["xfixes", "xtest"] }
 
-# Xvfb, fetched by `build.rs`: checked against its pinned sha256 and unpacked from zstd, in Rust
-# so the build needs no `zstd` or `sha256sum` of the host's.
+# The X server's keymaps, packed deflated by `build.rs`.
 [build-dependencies]
-ruzstd = "0.9"
-sha2 = "0.10"
+flate2 = "1"

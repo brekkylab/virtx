@@ -27,7 +27,7 @@ Start a screen, serve it over VNC, and run a command on it
 
 The command runs with `DISPLAY` set to the screen. `ready` is printed on a line of its own once the screen and VNC are up. With a command, this exits when the command does, with its status, and takes the screen down with it; without one, the screen stays up until this is stopped.
 
-A viewer sees the screen and types and clicks into it as a keyboard and mouse would. The cursor shows where the pointer is, a program moving it included: drawn by the viewer when it can, into the screen it is sent otherwise. The clipboard is not shared. Programs that need OpenGL from the X server (GLX) do not start on this screen.
+A viewer sees the screen and types and clicks into it as a keyboard and mouse would. The cursor shows where the pointer is, a program moving it included: drawn by the viewer when it can, into the screen it is sent otherwise. The clipboard is not shared. OpenGL programs (GLX) run too, drawing with the image's own OpenGL.
 
 Usage: display run [OPTIONS] [-- <COMMAND>...]
 

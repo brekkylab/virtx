@@ -212,6 +212,28 @@ fn browser_opens_a_window_on_a_display() {
     sandbox.remove().wait().unwrap();
 }
 
+/// An OpenGL program starts on the screen `display` makes, in a sandbox without a GPU: the X
+/// server has GLX, and the program draws with the image's own Mesa, in software, rendering
+/// directly as it would on a desktop's X server.
+#[test]
+fn display_runs_an_opengl_program() {
+    let client = common::client();
+    common::alpine(&client);
+    let sandbox = client
+        .create_sandbox(&SandboxCreateArgs::new(ALPINE).abin("display").gpu(false))
+        .wait()
+        .unwrap();
+    let install = "apk add --no-cache mesa-utils mesa-dri-gallium >/dev/null";
+    let (lines, code) = run(&sandbox, &["sh", "-c", install]);
+    assert_eq!(code, 0, "{lines:?}");
+    let (lines, code) = run(&sandbox, &["display", "run", "--", "glxinfo", "-B"]);
+    assert_eq!(code, 0, "{lines:?}");
+    let has = |text: &str| lines.iter().any(|line| line.contains(text));
+    assert!(has("direct rendering: Yes"), "{lines:?}");
+    assert!(has("OpenGL renderer string: llvmpipe"), "{lines:?}");
+    sandbox.remove().wait().unwrap();
+}
+
 /// `docread` reads a PDF's table with its models, and draws text in a font the PDF does not embed
 /// with the fonts beside it, not boxes: the PDF is written here, a ruled table in Helvetica.
 #[test]

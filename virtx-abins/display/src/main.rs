@@ -52,8 +52,8 @@ enum Cli {
     ///
     /// A viewer sees the screen and types and clicks into it as a keyboard and mouse would. The
     /// cursor shows where the pointer is, a program moving it included: drawn by the viewer
-    /// when it can, into the screen it is sent otherwise. The clipboard is not shared. Programs
-    /// that need OpenGL from the X server (GLX) do not start on this screen.
+    /// when it can, into the screen it is sent otherwise. The clipboard is not shared. OpenGL
+    /// programs (GLX) run too, drawing with the image's own OpenGL.
     #[command(after_long_help = "Examples:\n  \
         display run -- xterm\n  \
         display run --size 1920x1080 --password secret -- firefox https://example.com\n  \

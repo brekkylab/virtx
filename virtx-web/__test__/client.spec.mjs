@@ -83,11 +83,11 @@ test("a sandbox's job is started, its log iterated and its end answered", async 
     }
     assert.deepEqual(
       entries.filter((entry) => 'stdout' in entry).map((entry) => entry.stdout),
-      ['out\n'],
+      ['out'],
     )
     assert.deepEqual(
       entries.filter((entry) => 'stderr' in entry).map((entry) => entry.stderr),
-      ['err\n'],
+      ['err'],
     )
     assert.equal(entries.at(-1).end.code, 3)
 

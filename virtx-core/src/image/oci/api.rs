@@ -255,6 +255,7 @@ impl<'a> Registry<'a> {
     }
 
     /// Start uploading a blob to `name`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn start_upload(&self, name: &str) -> Result<Upload, Error> {
         let path = format!("{name}/blobs/uploads/");
         let response = self

@@ -46,6 +46,34 @@ test('a closed client refuses its calls', async () => {
   await other.close()
 })
 
+test("the last close ends a job's log still being read", async () => {
+  const client = fixture()
+  if (!(await client.listImage()).some((image) => image.reference.endsWith(ALPINE))) {
+    await client.pullImage(ALPINE).complete()
+  }
+  const sandbox = await client.createSandbox(ALPINE)
+  const { id } = sandbox
+  const job = await sandbox.exec(['sh', '-c', 'echo up; sleep 600'])
+  const log = job.log()
+  assert.equal((await log.next()).value.stdout, 'up')
+  const waiting = log.next()
+  const other = client.clone()
+  await client.close()
+  assert.ok(Array.isArray(await other.listVolume()), 'another hold keeps the client')
+  await other.close()
+  try {
+    await assert.rejects(waiting, {
+      name: 'VirtxError',
+      source: 'transport',
+      message: 'the call ended before it finished',
+    })
+  } finally {
+    const cleanup = fixture()
+    await (await cleanup.getSandbox(id)).remove()
+    await cleanup.close()
+  }
+})
+
 test("a volume's files are written and read as bytes and text", async () => {
   const client = fixture()
   const volume = await client.createVolume()

@@ -123,6 +123,10 @@ meson setup build --prefix="$STAGE" --libdir=lib --buildtype=release \
     -Dauto_features=disabled -Dtests=false -Dudev=false >/dev/null
 ninja -C build -j "$JOBS" install >/dev/null
 
+cd "$WORK/src/Vulkan-Headers-vulkan-sdk-1.4.363.0"
+cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX="$STAGE" >/dev/null
+cmake --install build >/dev/null
+
 # The X libraries venus's X11 presentation calls, each as a trampoline that loads it from the
 # image on the first call to any of its functions (see the top of this script), all in one
 # static archive. Mesa and the loader find them by pkg-config, so each one's .pc is the
@@ -150,9 +154,9 @@ done
 # * libxcb-present's one data symbol, which venus passes to ask for the extension. libxcb knows
 #   an extension by this object, so venus's own copy asks the X server for Present once more
 #   than the library's would, and nothing else differs.
-# * alib_x11_load(), which Mesa's X11 WSI calls before it first touches a connection
-#   (3rdparty/_patches/mesa/0002-wsi-x11-alib-libs.patch): each library loaded as its
-#   trampolines load it, so that one the image lacks makes presentation refused, where the
+# * A wrapper for each of the X11 WSI's entry points, the only calls that reach an X library,
+#   which Mesa is linked to call in their place (--wrap, below): it loads every library as the
+#   trampolines would, so that one the image lacks makes presentation refused, where a
 #   trampoline would abort.
 {
     cat <<'C'
@@ -162,6 +166,9 @@ done
 #include <stdio.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
+#define VK_USE_PLATFORM_XCB_KHR
+#define VK_USE_PLATFORM_XLIB_KHR
+#include <vulkan/vulkan.h>
 
 xcb_extension_t xcb_present_id = { "Present", 0 };
 
@@ -185,15 +192,67 @@ static void load(void)
     loaded = true;
 }
 
-bool alib_x11_load(void)
+static bool x11_loaded(void)
 {
     pthread_once(&once, load);
     return loaded;
 }
+
+#define WRAP __attribute__((visibility("hidden")))
+
+WRAP VkResult __real_wsi_CreateXcbSurfaceKHR(VkInstance, const VkXcbSurfaceCreateInfoKHR *,
+                                             const VkAllocationCallbacks *, VkSurfaceKHR *);
+WRAP VkResult __wrap_wsi_CreateXcbSurfaceKHR(VkInstance instance,
+                                             const VkXcbSurfaceCreateInfoKHR *info,
+                                             const VkAllocationCallbacks *alloc,
+                                             VkSurfaceKHR *surface)
+{
+    if (!x11_loaded())
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return __real_wsi_CreateXcbSurfaceKHR(instance, info, alloc, surface);
+}
+
+WRAP VkResult __real_wsi_CreateXlibSurfaceKHR(VkInstance, const VkXlibSurfaceCreateInfoKHR *,
+                                              const VkAllocationCallbacks *, VkSurfaceKHR *);
+WRAP VkResult __wrap_wsi_CreateXlibSurfaceKHR(VkInstance instance,
+                                              const VkXlibSurfaceCreateInfoKHR *info,
+                                              const VkAllocationCallbacks *alloc,
+                                              VkSurfaceKHR *surface)
+{
+    if (!x11_loaded())
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return __real_wsi_CreateXlibSurfaceKHR(instance, info, alloc, surface);
+}
+
+WRAP VkBool32 __real_wsi_GetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice, uint32_t,
+                                                                    xcb_connection_t *,
+                                                                    xcb_visualid_t);
+WRAP VkBool32 __wrap_wsi_GetPhysicalDeviceXcbPresentationSupportKHR(VkPhysicalDevice device,
+                                                                    uint32_t queue_family,
+                                                                    xcb_connection_t *conn,
+                                                                    xcb_visualid_t visual)
+{
+    return x11_loaded() &&
+           __real_wsi_GetPhysicalDeviceXcbPresentationSupportKHR(device, queue_family, conn,
+                                                                 visual);
+}
+
+WRAP VkBool32 __real_wsi_GetPhysicalDeviceXlibPresentationSupportKHR(VkPhysicalDevice, uint32_t,
+                                                                     Display *, VisualID);
+WRAP VkBool32 __wrap_wsi_GetPhysicalDeviceXlibPresentationSupportKHR(VkPhysicalDevice device,
+                                                                     uint32_t queue_family,
+                                                                     Display *dpy,
+                                                                     VisualID visual)
+{
+    return x11_loaded() &&
+           __real_wsi_GetPhysicalDeviceXlibPresentationSupportKHR(device, queue_family, dpy,
+                                                                  visual);
+}
 C
 } >"$X11/alib-x11.c"
 for src in "$X11"/*.tramp.S "$X11"/*.init.c "$X11/alib-x11.c"; do
-    cc -c -fPIC -O2 $(PKG_CONFIG_PATH= pkg-config --cflags xcb) "$src" -o "$src.o"
+    cc -c -fPIC -O2 -I"$STAGE/include" $(PKG_CONFIG_PATH= pkg-config --cflags xcb x11) "$src" \
+        -o "$src.o"
 done
 ar rcs "$STAGE/lib/libalib-x11.a" "$X11"/*.o
 for name in xcb x11-xcb xcb-dri3 xcb-present xcb-randr xcb-shm xcb-sync xcb-xfixes xshmfence x11; do
@@ -202,10 +261,6 @@ for name in xcb x11-xcb xcb-dri3 xcb-present xcb-randr xcb-shm xcb-sync xcb-xfix
         "$(PKG_CONFIG_PATH= pkg-config --variable=pcfiledir "$name")/$name.pc" \
         >"$STAGE/lib/pkgconfig/$name.pc"
 done
-
-cd "$WORK/src/Vulkan-Headers-vulkan-sdk-1.4.363.0"
-cmake -S . -B build -G Ninja -DCMAKE_INSTALL_PREFIX="$STAGE" >/dev/null
-cmake --install build >/dev/null
 
 # The loader comes before the image's own on LD_LIBRARY_PATH, so it exports every window
 # system's entry point a distribution's loader does: a program linked against one, GTK 4 for
@@ -222,6 +277,14 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build -j "$JOBS" >/dev/null
 cmake --install build >/dev/null
 
+# The X11 WSI's entry points go through the wrappers beside the trampolines. Mesa's dispatch
+# tables reference each from another object, which is what --wrap redirects, and a link
+# without the wrappers fails on their __real_ references, so venus cannot be built without them.
+WRAPPED="wsi_CreateXcbSurfaceKHR wsi_CreateXlibSurfaceKHR
+    wsi_GetPhysicalDeviceXcbPresentationSupportKHR wsi_GetPhysicalDeviceXlibPresentationSupportKHR"
+MESA_LINK=$LINK
+for sym in $WRAPPED; do MESA_LINK="$MESA_LINK -Wl,--wrap=$sym"; done
+
 cd "$WORK/src/mesa-26.2.6"
 for patch in /build/patches/mesa/*.patch; do
     patch -p1 -s <"$patch"
@@ -234,7 +297,7 @@ meson setup build --prefix="$STAGE" --libdir=lib --buildtype=release -Db_ndebug=
     -Dgbm=disabled -Dllvm=disabled -Dzlib=disabled -Dshader-cache=disabled \
     -Dvideo-codecs= -Dtools= -Dbuild-tests=false \
     -Dvulkan-icd-dir="$STAGE/icd" \
-    -Dc_link_args="$LINK" -Dcpp_link_args="$LINK" >/dev/null
+    -Dc_link_args="$MESA_LINK" -Dcpp_link_args="$MESA_LINK" >/dev/null
 ninja -C build -j "$JOBS" install >/dev/null
 
 # The real files under the names the guest uses: a link would not survive every host the

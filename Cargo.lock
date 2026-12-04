@@ -4165,6 +4165,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtx-web"
+version = "0.2.1"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "serde_json",
+ "virtx-core",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "vm-fdt"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

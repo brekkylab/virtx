@@ -672,6 +672,51 @@ fn clippy_client() -> anyhow::Result<()> {
             "warnings",
         ],
         "clippy of virtx over an opened library",
+    )?;
+    clippy_web()
+}
+
+/// The target the client is built for in a browser.
+const WEB_TARGET: &str = "wasm32-unknown-unknown";
+
+/// Clippy of the client as a browser builds it: `virtx-core` with `client` alone, and
+/// `virtx-web` over it, for [`WEB_TARGET`]. Left out, saying so, where that target is not
+/// installed -- except under CI, where that is a runner without what it needs.
+fn clippy_web() -> anyhow::Result<()> {
+    let installed = Command::new("rustup")
+        .current_dir(root_path())
+        .args(["target", "list", "--installed"])
+        .output()
+        .context("running rustup")?;
+    if !String::from_utf8_lossy(&installed.stdout)
+        .lines()
+        .any(|target| target == WEB_TARGET)
+    {
+        let why = format!("no {WEB_TARGET} target: rustup target add {WEB_TARGET}");
+        ensure!(
+            env::var_os("CI").is_none(),
+            "clippy of the client in a browser: {why}"
+        );
+        eprintln!("xtask: clippy of the client in a browser left out: {why}");
+        return Ok(());
+    }
+    cargo_in_root(
+        &[
+            "clippy",
+            "-p",
+            "virtx-core",
+            "--no-default-features",
+            "--features",
+            "client",
+            "-p",
+            "virtx-web",
+            "--target",
+            WEB_TARGET,
+            "--",
+            "-D",
+            "warnings",
+        ],
+        "clippy of the client in a browser",
     )
 }
 
@@ -698,11 +743,12 @@ fn clippy_servers(gpu: bool) -> anyhow::Result<()> {
     cargo_in_root(&clippy, what)
 }
 
-/// The Python and the JavaScript beside the crates: `virtx-py`, `virtx-node` and the packages'
-/// scripts under `scripts/packages`. ruff lints and checks the format of the Python (`ruff.toml`);
-/// biome the JavaScript (`biome.json`), handed the two directories it lints, since from the root
-/// it would walk the submodules too and warn of MoltenVK's broken links; and tsc type-checks
-/// `virtx-node/index.d.ts` and the regression cases in `virtx-node/__test__/*.types.ts`. Each
+/// The Python and the JavaScript beside the crates: `virtx-py`, `virtx-node`, `virtx-web` and the
+/// packages' scripts under `scripts/packages`. ruff lints and checks the format of the Python
+/// (`ruff.toml`); biome the JavaScript (`biome.json`), handed the directories it lints, since from
+/// the root it would walk the submodules too and warn of MoltenVK's broken links; and tsc
+/// type-checks `virtx-node/index.d.ts` and the regression cases in
+/// `virtx-node/__test__/*.types.ts`, and `virtx-web/index.d.ts` as a browser has it. Each
 /// tool is the version its lockfile pins: ruff `virtx-py`'s dev group, biome and tsc
 /// `virtx-node`'s devDependencies.
 ///
@@ -772,6 +818,7 @@ fn lint_bindings() -> anyhow::Result<()> {
                 "ci",
                 "--error-on-warnings",
                 "virtx-node",
+                "virtx-web",
                 "scripts/packages",
             ],
         ]
@@ -782,6 +829,11 @@ fn lint_bindings() -> anyhow::Result<()> {
         NPM,
         &[&exec[..], &["tsc", "-p", "virtx-node/tsconfig.json"]].concat(),
         "tsc of the Node declarations and type regressions",
+    )?;
+    tool(
+        NPM,
+        &[&exec[..], &["tsc", "-p", "virtx-web/tsconfig.json"]].concat(),
+        "tsc of the browser's declarations",
     )
 }
 

@@ -112,6 +112,14 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 tempfile = "3"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
 
+# The GPU's tests on Windows: the machine's process found among this one's children, and the
+# memory it has committed.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+] }
+
 # The tests that boot machines: its own `main`, which becomes the machine when spawned to be one.
 [[test]]
 name = "machine"

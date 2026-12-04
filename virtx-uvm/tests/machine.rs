@@ -3038,6 +3038,146 @@ async fn gpu_sandboxes_made_at_once_each_compute_their_own(home: Home) {
     join_all(made.into_iter().map(close)).await;
 }
 
+/// What the guest maps of its GPU's memory and lets go of, the host lets go of with it, and
+/// refuses none of the commands that say so: 100 MiB mapped, filled and freed eight times
+/// through a 256 MiB window, then a process that ends holding 100 MiB, after which 200 MiB
+/// fits. On a Windows host venus once refused each unmap of a blob, and the blob's release
+/// after it, both of which the guest's driver logs (#408).
+async fn a_gpu_sandbox_s_mappings_are_let_go_of_with_no_command_refused(home: Home) {
+    let sandbox = gpu_sandbox(&home, Some(256), None).await;
+    build_gpu_tool(&sandbox).await;
+    let steps: [(&[&str], &str); 3] = [
+        (&["/root/gpu", "cycle", "100", "8"], "cycled 8"),
+        (&["/root/gpu", "leave", "100"], "left 100"),
+        (&["/root/gpu", "cycle", "200", "1"], "cycled 1"),
+    ];
+    for (args, said) in steps {
+        let (lines, code) = run(&sandbox, args, None).await.unwrap();
+        assert_eq!((code, lines), (0, vec![said.to_owned()]), "{args:?}");
+    }
+    let (lines, code) = run(&sandbox, &["dmesg"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:#?}");
+    let refused: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("*ERROR* response"))
+        .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    close(sandbox).await;
+}
+
+/// What a guest process leaves on its GPU goes when the process does: one that maps and fills
+/// 128 MiB and ends holding it, its device and its instance, run four times, leaves the
+/// machine's process holding no more than before. vkr destroys what a context still holds as
+/// the context goes, which on a Windows host it once skipped, so that each such process's
+/// memory stayed until the machine ended (#409).
+///
+/// Windows only, where the measure is the machine's commit charge: Windows commits the
+/// guest's RAM and the GPU's window whole as the machine starts, so only the host's own
+/// allocations move it.
+#[cfg(windows)]
+async fn what_a_gpu_sandbox_s_process_leaves_on_its_gpu_goes_when_it_ends(home: Home) {
+    const MIB: usize = 128;
+    let sandbox = gpu_sandbox(&home, None, None).await;
+    build_gpu_tool(&sandbox).await;
+    let machine = machine_process();
+    let leave = || async {
+        let (lines, code) = run(&sandbox, &["/root/gpu", "leave", "128"], None)
+            .await
+            .unwrap();
+        assert_eq!((code, lines), (0, vec![format!("left {MIB}")]));
+    };
+    // Once first, for what the host sets up on a machine's first device and keeps.
+    leave().await;
+    let before = committed(machine);
+    for _ in 0..4 {
+        leave().await;
+    }
+    // The host lets go on a thread of its own, after the process has ended.
+    let ended = committed(machine);
+    until("back within one process's memory of before", || {
+        committed(machine) < before + (MIB << 20)
+    })
+    .await;
+    eprintln!(
+        "committed: {} MiB before four processes each left {MIB} MiB, {} MiB as the last \
+         ended, {} MiB once let go of",
+        before >> 20,
+        ended >> 20,
+        committed(machine) >> 20
+    );
+    close(sandbox).await;
+}
+
+/// The one machine this process started, on Windows: the child of this process that runs
+/// this same program.
+#[cfg(windows)]
+fn machine_process() -> u32 {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let ours = std::process::id();
+    let program = env::current_exe().unwrap();
+    let program = program.file_name().unwrap();
+    let mut machines = Vec::new();
+    // SAFETY: a snapshot of the system's processes, walked with an entry of the size it is
+    // told, and closed once walked.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        assert_ne!(
+            snapshot,
+            INVALID_HANDLE_VALUE,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let name = &entry.szExeFile;
+            let name = OsString::from_wide(&name[..name.iter().position(|c| *c == 0).unwrap()]);
+            if entry.th32ParentProcessID == ours && name == program {
+                machines.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    assert_eq!(machines.len(), 1, "{machines:?}");
+    machines[0]
+}
+
+/// What the process `pid` has committed, in bytes: its private bytes, as Task Manager's
+/// "Commit size".
+#[cfg(windows)]
+fn committed(pid: u32) -> usize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // SAFETY: a handle opened and closed here, and counters of the size the call is told.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let read = K32GetProcessMemoryInfo(
+            process,
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        );
+        let error = std::io::Error::last_os_error();
+        CloseHandle(process);
+        assert_ne!(read, 0, "{error}");
+        counters.PrivateUsage
+    }
+}
+
 async fn a_parked_sandbox_holds_its_volume_against_removal(home: Home) {
     home.volumes.create("data").unwrap();
     let mounting = SandboxCreateArgs {
@@ -3541,6 +3681,11 @@ fn main() -> ExitCode {
             a_gpu_sandbox_s_mappings_end_at_its_memory,
             a_parked_gpu_sandbox_boots_again_with_its_gpu,
             gpu_sandboxes_made_at_once_each_compute_their_own,
+            a_gpu_sandbox_s_mappings_are_let_go_of_with_no_command_refused,
+        ]);
+        #[cfg(windows)]
+        alone.extend(tests![
+            what_a_gpu_sandbox_s_process_leaves_on_its_gpu_goes_when_it_ends
         ]);
     }
     // The rest run beside each other, each over a home of its own: the slowest first, so the

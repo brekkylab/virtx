@@ -8,6 +8,10 @@
  *   gpu maps <MiB> <count>     allocates and maps <count> host-visible buffers of <MiB> each,
  *                              holding every mapping; prints `map <i> alloc=<r> map=<r>` for
  *                              each until one fails
+ *   gpu cycle <MiB> <count>    allocates, maps and fills a host-visible buffer of <MiB>, then
+ *                              unmaps and frees it, <count> times; prints `cycled <count>`
+ *   gpu leave <MiB>            allocates, maps and fills a host-visible buffer of <MiB> and
+ *                              ends holding it, its device and its instance; prints `left <MiB>`
  *
  * Exits 0 when it ran to the end, whatever `maps` found; anything else is a failure to say.
  */
@@ -308,6 +312,39 @@ static int maps(unsigned mib, unsigned count) {
     return 0;
 }
 
+static int cycle(unsigned mib, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        VkBuffer b;
+        VkDeviceMemory memory;
+        void *mapped = NULL;
+        VkResult alloc, map;
+        buffer((VkDeviceSize)mib << 20, &b, &memory, &mapped, &alloc, &map);
+        if (alloc != VK_SUCCESS || map != VK_SUCCESS) {
+            fprintf(stderr, "cycle %u: alloc=%d map=%d\n", i, (int)alloc, (int)map);
+            return 4;
+        }
+        memset(mapped, 0xa5, (size_t)mib << 20);
+        vkUnmapMemory(device, memory);
+        vkDestroyBuffer(device, b, NULL);
+        vkFreeMemory(device, memory, NULL);
+    }
+    printf("cycled %u\n", count);
+    return 0;
+}
+
+static int leave(unsigned mib) {
+    VkBuffer b;
+    VkDeviceMemory memory;
+    void *mapped = NULL;
+    VkResult alloc, map;
+    buffer((VkDeviceSize)mib << 20, &b, &memory, &mapped, &alloc, &map);
+    CHECK(alloc);
+    CHECK(map);
+    memset(mapped, 0xa5, (size_t)mib << 20);
+    printf("left %u\n", mib);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "compute")) {
         open_gpu();
@@ -321,6 +358,15 @@ int main(int argc, char **argv) {
         open_gpu();
         return maps((unsigned)atoi(argv[2]), (unsigned)atoi(argv[3]));
     }
-    fprintf(stderr, "usage: gpu compute <spv> | gpu heaps | gpu maps <MiB> <count>\n");
+    if (argc == 4 && !strcmp(argv[1], "cycle")) {
+        open_gpu();
+        return cycle((unsigned)atoi(argv[2]), (unsigned)atoi(argv[3]));
+    }
+    if (argc == 3 && !strcmp(argv[1], "leave")) {
+        open_gpu();
+        return leave((unsigned)atoi(argv[2]));
+    }
+    fprintf(stderr, "usage: gpu compute <spv> | gpu heaps | gpu maps <MiB> <count> | "
+                    "gpu cycle <MiB> <count> | gpu leave <MiB>\n");
     return 1;
 }

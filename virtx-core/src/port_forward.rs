@@ -1115,16 +1115,24 @@ mod tests {
         let client = Arc::new(Client::over(
             http_over_x::Client::embed(axum::Router::new()),
         ));
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let local = free.local_addr().unwrap().to_string();
-        drop(free);
-        let args = PortForwarderArgs::new("s", 5173).url(url).local(&local);
+        // A free port of the forwarder's own: one found free here and asked for could be taken
+        // by another test before the forwarder binds it.
+        let args = PortForwarderArgs::new("s", 5173)
+            .url(&url)
+            .local("127.0.0.1:0");
         let (forward, forwarding) = PortForwarder::open(client, args);
         let _forwarding = tokio::spawn(forwarding);
-        assert_eq!(forward.opened().await.unwrap(), local);
+        let local: SocketAddr = forward.opened().await.unwrap().parse().unwrap();
+        assert_eq!(local.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(local, served.local_addr().unwrap(), "not the server's own");
 
         let mut stream = TcpStream::connect(&local).await.unwrap();
-        let (mut reached, _) = served.accept().await.unwrap();
+        // Looked for a minute: a connection the forwarder failed to carry never reaches it.
+        let reaching = tokio::time::timeout(Duration::from_secs(60), served.accept());
+        let Ok(reached) = reaching.await else {
+            panic!("not reached: {:?}", forward.last_error());
+        };
+        let (mut reached, _) = reached.unwrap();
         stream.write_all(b"up").await.unwrap();
         let mut said = [0u8; 2];
         reached.read_exact(&mut said).await.unwrap();

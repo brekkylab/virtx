@@ -27,8 +27,9 @@ pub fn framebuffer_path(display: u16) -> PathBuf {
 }
 
 /// The Xvfb this program runs, as `build.rs` took it from `xtask/scripts/build-xvfb.sh`'s build:
-/// static, so it needs nothing of the image, with its fonts inside it. It has GLX, whose DRI
-/// driver is built into it too: a GLX program draws with the OpenGL of its own image.
+/// static, with its fonts inside it, so it needs nothing of the image but `/bin/sh`, which it
+/// runs xkbcomp with. It has GLX, whose DRI driver is built into it too: a GLX program draws
+/// with the OpenGL of its own image.
 const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Xvfb"));
 
 /// The keymap compiler the X server runs for each keyboard's keymap, static too.

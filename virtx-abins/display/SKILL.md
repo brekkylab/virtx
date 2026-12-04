@@ -7,7 +7,7 @@ Run GUI programs on a screen in memory, watched and driven over VNC
 
 A screen is an X display, `:99` unless `--display` says otherwise. `run` keeps one up for as long as it runs; `shot` reads it from any other command on the same machine meanwhile.
 
-The X server comes with this program. An image needs the GUI program and the X libraries it links, and no X server, VNC server or screenshot tool of its own.
+The X server comes with this program. An image needs the GUI program and the X libraries it links, and no X server, VNC server or screenshot tool of its own. It needs `/bin/sh`, which the X server compiles its keymap with: without one, the screen does not start.
 
 Usage: display <COMMAND>
 

@@ -39,7 +39,8 @@ const NAME: &str = env!("CARGO_BIN_NAME");
 /// as long as it runs; `shot` reads it from any other command on the same machine meanwhile.
 ///
 /// The X server comes with this program. An image needs the GUI program and the X libraries it
-/// links, and no X server, VNC server or screenshot tool of its own.
+/// links, and no X server, VNC server or screenshot tool of its own. It needs `/bin/sh`, which
+/// the X server compiles its keymap with: without one, the screen does not start.
 #[derive(Debug, clap::Parser)]
 #[command(arg_required_else_help = true)]
 enum Cli {

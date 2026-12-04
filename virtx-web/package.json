@@ -1,6 +1,6 @@
 {
   "name": "@brekkylab/virtx-web",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "microVM sandbox for AI agents, from the browser: reach a virtx server and run commands in its sandboxes, with virtx-node's API.",
   "license": "Apache-2.0",
   "keywords": [

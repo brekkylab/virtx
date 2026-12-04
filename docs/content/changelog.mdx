@@ -6,8 +6,99 @@ tableOfContents:
 ---
 
 import { Aside } from "@astrojs/starlight/components";
+import portForwarding from "../images/port-forwarding.svg";
 
 What changed in each release of VirtX, newest first. Each release's full notes, the pull requests behind them and the files to download are on [GitHub releases](https://github.com/brekkylab/virtx/releases).
+
+## v0.3.0
+
+*December 4, 2026*
+
+### Reaching the ports a client opens
+
+A client opens a sandbox's ports as it makes it, each on one side, and a `PortForwarder` carries either. See [Networks and ports](/docs/tutorials/networks-ports/).
+
+- **A port in the sandbox** (`ports=[5900]`) is a service listening in the guest. `PortForwarder.open(sandbox, 5900)` answers a local address, such as `127.0.0.1:54123`, that any TCP client connects to.
+- **A port on local** (`ports=[PortSpec(9222, on="local")]`) is a service on your machine. The sandbox's processes reach it at `10.0.2.2:9222` while `PortForwarder.open(sandbox, 9222, on="local")` is held, with or without `network`.
+
+<img src={portForwarding.src} width={portForwarding.width} height={portForwarding.height} alt="Port forwarding: a port in the sandbox reached from your machine, and a port on local reached from the sandbox, each through a PortForwarder and the virtx server." />
+
+Both go through the server's own address, over stdio and over HTTP alike, so the server's machine needs no other port open. What they make possible:
+
+- [Driving your browser from a sandbox](/docs/guides/your-browser/): an agent drives the Chrome you are signed in to, through its debugging port on local.
+- [Driving an Android device from a sandbox](/docs/guides/android/): `adb` in a sandbox uses an emulator or phone on your machine, through the `adb` server's port on local.
+- [Running GUI programs](/docs/guides/gui-programs/): a VNC viewer watches and drives a program on `display`'s screen, through port 5900 in the sandbox.
+
+<Aside type="caution" title="Breaking changes">
+
+`PortForwarder.open` takes the sandbox and the port's number, in place of a client and the port `create_sandbox` answered or its `url`; it is awaited in Python and answers a promise in Node.js, and its `address` and `host` are one `local`. A port's `protocol`, `address` and `inbound` rules are gone, with `PortProtocol`, `InboundRule` and `InboundError`. ([#395](https://github.com/brekkylab/virtx/pull/395), [#402](https://github.com/brekkylab/virtx/pull/402))
+
+</Aside>
+
+### Features
+
+#### Clients, images and servers
+- Packages: sandboxes kept under a name, for each user of an app to make and reach with a grant alone. ([#411](https://github.com/brekkylab/virtx/pull/411))
+- `virtx-web`: virtx-node's API for a browser, over `virtx-core` built for wasm32 (not yet published to npm; built from source). ([#448](https://github.com/brekkylab/virtx/pull/448))
+- Build of `libvirtx_core` at virtx-py's and virtx-node's install, over one shared cargo build. ([#378](https://github.com/brekkylab/virtx/pull/378))
+- Binding wakes on the blocking pool, with no runtime worker held up by many streams answering at once. ([#386](https://github.com/brekkylab/virtx/pull/386))
+- Retry of the `virtx-stdio` download through a brief failure of the release server. ([#437](https://github.com/brekkylab/virtx/pull/437))
+- Build steps in the image's history, and its base in the OCI base labels. ([#356](https://github.com/brekkylab/virtx/pull/356))
+- Image listings with one request for tags and their manifests. ([#376](https://github.com/brekkylab/virtx/pull/376))
+- Removal of a project from a `virtx-server-tcp` server, whatever its home holds. ([#373](https://github.com/brekkylab/virtx/pull/373))
+
+#### Sandboxes, network and ports
+- A port in the sandbox: access through a `PortForwarder` alone, with no protocol, public address or inbound rules. ([#395](https://github.com/brekkylab/virtx/pull/395))
+- A port on local: a service on the client's machine, at `10.0.2.2` for the sandbox's processes through a `PortForwarder`. ([#402](https://github.com/brekkylab/virtx/pull/402))
+- Sandbox network on a virtio-net interface. ([#394](https://github.com/brekkylab/virtx/pull/394))
+- Decision over, and notice of, each outbound flow of its sandboxes for a server built over virtx. ([#384](https://github.com/brekkylab/virtx/pull/384))
+- 32-bit x86 programs in an x86_64 sandbox. ([#441](https://github.com/brekkylab/virtx/pull/441))
+- Docker with its defaults in a sandbox, through the iptables rules of a container engine. ([#430](https://github.com/brekkylab/virtx/pull/430))
+- Machine restore from the first snapshot of its shape on x86_64 Linux, and removal of unrestorable snapshots. ([#403](https://github.com/brekkylab/virtx/pull/403))
+- A single mount of a sandbox's disk at its guest's start. ([#398](https://github.com/brekkylab/virtx/pull/398))
+- Guest without a bounce buffer, and disk mounts without a wait on a flush. ([#380](https://github.com/brekkylab/virtx/pull/380))
+
+#### Built-in programs
+- `browser`: an abin for driving Chrome. ([#366](https://github.com/brekkylab/virtx/pull/366))
+- `docread` on docling, with models for a PDF's layout and tables. ([#365](https://github.com/brekkylab/virtx/pull/365))
+
+#### GPU and graphics
+- Vulkan programs on `display`'s screen in a GPU sandbox, and GTK 4 programs there. ([#429](https://github.com/brekkylab/virtx/pull/429))
+- 32-bit Vulkan programs on the host's GPU, through a 32-bit build of `/alib`. ([#444](https://github.com/brekkylab/virtx/pull/444))
+- Microsecond pickup of the guest's commands by venus's ring thread on Windows. ([#410](https://github.com/brekkylab/virtx/pull/410))
+- Cleanup of a guest process's GPU leftovers with its venus context on Windows. ([#409](https://github.com/brekkylab/virtx/pull/409))
+
+### Fixes
+- Sandbox network without a permanent freeze under a heavy download on macOS. ([#439](https://github.com/brekkylab/virtx/pull/439))
+- Whole delivery of a port forwarder's connections over stdio, last bytes and end included. ([#435](https://github.com/brekkylab/virtx/pull/435))
+- Sandbox boot on an image whose recipe ends in `WORKDIR`. ([#401](https://github.com/brekkylab/virtx/pull/401))
+- Immediate reuse or removal of a released disk, volume or image, even during another machine's spawn. ([#413](https://github.com/brekkylab/virtx/pull/413))
+- Machine process without its server's other descriptors. ([#374](https://github.com/brekkylab/virtx/pull/374))
+- No machine descriptor for a volume's file its guest is done with. ([#432](https://github.com/brekkylab/virtx/pull/432))
+- Machine start with console ports named after the guest agent's first look. ([#381](https://github.com/brekkylab/virtx/pull/381))
+- Venus blob mapping through the context of origin, and fence retirement under a lock, on Windows. ([#408](https://github.com/brekkylab/virtx/pull/408))
+- TypeScript types of Node's `VirtxError` for the arguments `index.js` takes. ([#406](https://github.com/brekkylab/virtx/pull/406))
+- `browser`'s ended-session warning for the session of agent-browser. ([#445](https://github.com/brekkylab/virtx/pull/445))
+- jsonwebtoken 12 and curve25519-dalek 5.1, past RUSTSEC-2026-0620. ([#414](https://github.com/brekkylab/virtx/pull/414))
+
+### Docs
+- Tutorials for virtx's features and guides for tasks with it. ([#367](https://github.com/brekkylab/virtx/pull/367))
+- SDK reference with errors on every page, installation, changelog and numbered troubleshooting. ([#405](https://github.com/brekkylab/virtx/pull/405))
+- Description of virtx as a microVM sandbox for AI agents in README, docs, skill, plugins and package listings. ([#379](https://github.com/brekkylab/virtx/pull/379))
+- Ports with their `url` in the docs of get, list and find, as in the stdio server's answers. ([#407](https://github.com/brekkylab/virtx/pull/407))
+
+### CI, tests and maintenance
+- Removal of the none, host and public network policy from `virtx-uvm`. ([#363](https://github.com/brekkylab/virtx/pull/363))
+- A sandbox's holdings for its machine, kept and released with that machine. ([#396](https://github.com/brekkylab/virtx/pull/396))
+- Wire over `http-over-x`. ([#412](https://github.com/brekkylab/virtx/pull/412))
+- Dependency updates. ([#362](https://github.com/brekkylab/virtx/pull/362))
+- Guest agent unit tests for its `shown()` check. ([#431](https://github.com/brekkylab/virtx/pull/431))
+- Machine tests' Docker Hub pulls through its mirror. ([#428](https://github.com/brekkylab/virtx/pull/428))
+- Sync-while-closing machine test independent of the host disk's speed. ([#427](https://github.com/brekkylab/virtx/pull/427))
+- CI tests without recompilation of the compile step's output, and parallel machine-booting tests. ([#351](https://github.com/brekkylab/virtx/pull/351))
+- CI tests' wait for `guest` through failed reads of GitHub's API. ([#446](https://github.com/brekkylab/virtx/pull/446))
+- Windows CI machine prefault on virtual runners alone, and GPU tests for a shared host. ([#400](https://github.com/brekkylab/virtx/pull/400))
+- astral-sh/setup-uv 10.4.0. ([#397](https://github.com/brekkylab/virtx/pull/397))
 
 ## v0.2.1
 

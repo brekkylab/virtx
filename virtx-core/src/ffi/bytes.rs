@@ -5,44 +5,7 @@ use std::{ffi::c_int, ptr, slice};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{VIRTX_ERROR, VIRTX_OK};
-use crate::{Error, Source};
-
-/// Why a call failed, as C reads it: `{"message": "...", "source": "server"}`, `source` where
-/// it failed (`server`, `job`, `transport` or `client`), with `"status": 404` beside it when
-/// the server refused the request with that HTTP status, `"code"` the protocol's where it
-/// answered its error as the protocol does (`not_found`, `in_use`), `"written"` where that error
-/// had it, and `"body"` where the refusal had a body that was not a JSON error.
-#[derive(Debug, Serialize)]
-pub(crate) struct Failure {
-    message: String,
-    source: Source,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    written: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<String>,
-}
-
-impl From<Error> for Failure {
-    fn from(error: Error) -> Failure {
-        let status = error.status();
-        let body = match &error {
-            Error::Refusal { body, .. } => body.clone(),
-            _ => None,
-        };
-        Failure {
-            message: error.to_string(),
-            source: error.source_kind(),
-            status,
-            code: error.code().map(str::to_owned),
-            written: error.written(),
-            body,
-        }
-    }
-}
+use crate::{Error, error::Failure};
 
 /// Bytes this library wrote, for C to free with `virtx_bytes_free`.
 #[repr(C)]

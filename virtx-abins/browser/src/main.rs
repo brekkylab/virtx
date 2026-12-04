@@ -205,6 +205,38 @@ mod tests {
     }
 
     #[test]
+    fn a_session_flag_with_an_equals_sign_keeps_the_name_before_it() {
+        assert_eq!(
+            session(&args(&["--session", "first", "--session=second"]), None).as_deref(),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn a_session_flag_after_an_equals_sign_still_names_the_session() {
+        assert_eq!(
+            session(&args(&["--session=first", "--session", "second"]), None).as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn session_flags_with_only_equals_signs_leave_the_default() {
+        assert_eq!(
+            session(&args(&["--session=first", "--session=second"]), None).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn an_equals_sign_with_no_name_leaves_the_default() {
+        assert_eq!(
+            session(&args(&["--session="]), None).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
     fn a_session_flag_after_a_double_dash_names_nothing() {
         assert_eq!(
             session(&args(&["eval", "--", "--session", "work"]), None).as_deref(),

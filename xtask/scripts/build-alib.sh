@@ -265,10 +265,12 @@ done
 # The loader comes before the image's own on LD_LIBRARY_PATH, so it exports every window
 # system's entry point a distribution's loader does: a program linked against one, GTK 4 for
 # Wayland's, fails to start on any it lacks, whichever window system it runs on. None of them
-# links anything; the X ones want X's headers, Wayland's none.
+# links anything; the X ones want X's headers, Wayland's none. It looks for drivers, layers and
+# settings under /etc, as a distribution's does: left to itself it would look under the stage's
+# etc/ first, a path of this build's that is /tmp/stage in the guest.
 cd "$WORK/src/Vulkan-Loader-vulkan-sdk-1.4.363.0"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$STAGE" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_INSTALL_PREFIX="$STAGE" -DCMAKE_INSTALL_LIBDIR=lib -DSYSCONFDIR=/etc \
     -DCMAKE_PREFIX_PATH="$STAGE" \
     -DCMAKE_SHARED_LINKER_FLAGS="$LINK" \
     -DBUILD_WSI_XCB_SUPPORT=ON -DBUILD_WSI_XLIB_SUPPORT=ON -DBUILD_WSI_XLIB_XRANDR_SUPPORT=OFF \

@@ -11,9 +11,11 @@ use futures_util::StreamExt;
 
 use tokio::process::Command;
 
-use super::{Client, args::*};
+use serde::Deserialize;
+
+use super::Client;
 use crate::{
-    Auth, Error,
+    Auth, Error, PortSpec,
     ffi::{
         Runtime, VIRTX_OK, VirtxBytes, VirtxFuture, VirtxStream, done, encode, failure, json,
         release, retain, share, start_on_thread, write,
@@ -23,11 +25,122 @@ use crate::{
         ImageBuildArgs, ImageDownloadArgs, ImagePullArgs, ImagePushArgs, ImageRemoveArgs,
         ImageTagArgs, ImageUntagArgs, ImageUploadArgs,
     },
-    package::PackageSandboxCreateArgs,
-    project::ProjectCreateArgs,
+    package::{PackagePutArgs, PackageSandboxCreateArgs},
+    project::{ProjectCreateArgs, Role},
     sandbox::{SandboxCreateArgs, SandboxExecArgs, SandboxResizeArgs},
-    volume::VolumeCreateArgs,
+    volume::{MountSource, VolumeCreateArgs},
 };
+
+/// What names a project or a volume: `{"name": "..."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Name {
+    name: String,
+}
+
+/// What names a project's members, or one of them, and the role to give them:
+/// `{"project": "...", "user": "...", "role": "owner" or "member"}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Member {
+    project: String,
+    user: Option<String>,
+    role: Option<Role>,
+}
+
+/// What names a sandbox or an image job: `{"id": "..."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Id {
+    id: String,
+}
+
+/// A package, by its id or its name: `{"package": "..."}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageNamed {
+    package: String,
+}
+
+/// What keeping a package takes: `{"name": "...", "args": {...}}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackagePut {
+    name: String,
+    args: PackagePutArgs,
+}
+
+/// What making a sandbox of a package takes: `{"package": "...", "name": "...", "ports":
+/// [...]}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageSandboxCreate {
+    package: String,
+    name: Option<String>,
+    #[serde(default)]
+    ports: Vec<PortSpec>,
+}
+
+/// What resizing a sandbox takes: `{"id": "...", "vcpus": n, "memory_mib": n,
+/// "disk_gib": n}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxResize {
+    id: String,
+    vcpus: Option<u8>,
+    memory_mib: Option<u32>,
+    disk_gib: Option<u32>,
+}
+
+/// What reading an image job's log takes: `{"id": "...", "after": n}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageJobLogArgs {
+    id: String,
+    after: Option<u64>,
+}
+
+/// What names a volume's mounts, or one of them, and what mounting one takes:
+/// `{"volume": "...", "path": "...", "source": {...}}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mount {
+    volume: String,
+    #[serde(default)]
+    path: String,
+    source: Option<MountSource>,
+}
+
+/// What starting a process takes: its sandbox beside what `SandboxExecArgs` holds.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exec {
+    sandbox: String,
+    cmd: Vec<String>,
+    #[serde(default)]
+    stdin: bool,
+    timeout_ms: Option<u64>,
+}
+
+/// What names a sandbox's jobs, or one of them, and what each request to one takes beside:
+/// `{"sandbox": "...", "job": "...", "signal": "...", "data": "...", "eof": bool,
+/// "after": n}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    sandbox: String,
+    job: Option<String>,
+    signal: Option<String>,
+    data: Option<String>,
+    #[serde(default)]
+    eof: bool,
+    after: Option<u64>,
+}
+
+/// The argument that names no `field`, which the call takes.
+fn missing(field: &str) -> Error {
+    Error::Client(format!("missing field `{field}`"))
+}
 
 /// A `Client`, as C holds it.
 pub struct VirtxClient(pub(crate) Runtime<Client>);
@@ -57,8 +170,7 @@ pub unsafe extern "C" fn virtx_client_spawn(
         Runtime::open(|| {
             let mut command = Command::new(program);
             command.args(args);
-            Client::spawn(command)
-                .map_err(|e| Error::Client(format!("starting the server: {e}")))
+            Client::spawn(command).map_err(|e| Error::Client(format!("starting the server: {e}")))
         })
     })();
     unsafe { share(opened.map(VirtxClient), client, error) }
@@ -293,9 +405,7 @@ pub unsafe extern "C" fn virtx_client_push_image(
 ///
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_list_image_job(
-    client: *mut VirtxClient,
-) -> *mut VirtxFuture {
+pub unsafe extern "C" fn virtx_client_list_image_job(client: *mut VirtxClient) -> *mut VirtxFuture {
     unsafe { &(*client).0 }.future(|client| async move { client.list_image_job().await })
 }
 
@@ -328,8 +438,7 @@ pub unsafe extern "C" fn virtx_client_remove_image_job(
     args_len: usize,
 ) -> *mut VirtxFuture {
     let args = unsafe { json::<Id>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.remove_image_job(args?.id).await })
+    unsafe { &(*client).0 }.future(|client| async move { client.remove_image_job(args?.id).await })
 }
 
 /// The log of the image job `id`, given `{"id": "...", "after": n}`, `after` optional: from
@@ -503,9 +612,7 @@ pub unsafe extern "C" fn virtx_client_upload_image(
 ///
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_prune_image(
-    client: *mut VirtxClient,
-) -> *mut VirtxFuture {
+pub unsafe extern "C" fn virtx_client_prune_image(client: *mut VirtxClient) -> *mut VirtxFuture {
     unsafe { &(*client).0 }.future(|client| async move { client.prune_image().await })
 }
 
@@ -517,9 +624,7 @@ pub unsafe extern "C" fn virtx_client_prune_image(
 ///
 /// `client` is as in `virtx_client_list_volume`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_list_project(
-    client: *mut VirtxClient,
-) -> *mut VirtxFuture {
+pub unsafe extern "C" fn virtx_client_list_project(client: *mut VirtxClient) -> *mut VirtxFuture {
     unsafe { &(*client).0 }.future(|client| async move { client.list_project().await })
 }
 
@@ -536,8 +641,7 @@ pub unsafe extern "C" fn virtx_client_create_project(
     args_len: usize,
 ) -> *mut VirtxFuture {
     let args = unsafe { json::<ProjectCreateArgs>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.create_project(args?.name).await })
+    unsafe { &(*client).0 }.future(|client| async move { client.create_project(args?.name).await })
 }
 
 /// Answers with the project `name` names, a project of the user's by name or any by its id,
@@ -569,8 +673,7 @@ pub unsafe extern "C" fn virtx_client_remove_project(
     args_len: usize,
 ) -> *mut VirtxFuture {
     let args = unsafe { json::<Name>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.remove_project(args?.name).await })
+    unsafe { &(*client).0 }.future(|client| async move { client.remove_project(args?.name).await })
 }
 
 /// Given `{"project": "..."}`, answers with the project's members, as
@@ -645,9 +748,7 @@ pub unsafe extern "C" fn virtx_client_remove_project_member(
 ///
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_list_volume(
-    client: *mut VirtxClient,
-) -> *mut VirtxFuture {
+pub unsafe extern "C" fn virtx_client_list_volume(client: *mut VirtxClient) -> *mut VirtxFuture {
     unsafe { &(*client).0 }.future(|client| async move { client.list_volume().await })
 }
 
@@ -665,8 +766,7 @@ pub unsafe extern "C" fn virtx_client_create_volume(
     args_len: usize,
 ) -> *mut VirtxFuture {
     let args = unsafe { json::<VolumeCreateArgs>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.create_volume(args?.name).await })
+    unsafe { &(*client).0 }.future(|client| async move { client.create_volume(args?.name).await })
 }
 
 /// Answers with the volume `name`, given `{"name": "..."}`, as `virtx_client_list_volume`
@@ -698,8 +798,7 @@ pub unsafe extern "C" fn virtx_client_remove_volume(
     args_len: usize,
 ) -> *mut VirtxFuture {
     let args = unsafe { json::<Name>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.remove_volume(args?.name).await })
+    unsafe { &(*client).0 }.future(|client| async move { client.remove_volume(args?.name).await })
 }
 
 /// Given `{"volume": "..."}`, answers with the volume's mounts, as
@@ -1071,9 +1170,7 @@ pub unsafe extern "C" fn virtx_client_copy_file(
 ///
 /// `client` is one `virtx_client_spawn` or `virtx_client_connect` wrote, still held.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_list_sandbox(
-    client: *mut VirtxClient,
-) -> *mut VirtxFuture {
+pub unsafe extern "C" fn virtx_client_list_sandbox(client: *mut VirtxClient) -> *mut VirtxFuture {
     unsafe { &(*client).0 }.future(|client| async move { client.list_sandbox().await })
 }
 
@@ -1108,9 +1205,7 @@ pub unsafe extern "C" fn virtx_client_create_sandbox(
 ///
 /// `client` is as in `virtx_client_list_volume`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_list_package(
-    client: *mut VirtxClient,
-) -> *mut VirtxFuture {
+pub unsafe extern "C" fn virtx_client_list_package(client: *mut VirtxClient) -> *mut VirtxFuture {
     unsafe { &(*client).0 }.future(|client| async move { client.list_package().await })
 }
 
@@ -1150,8 +1245,7 @@ pub unsafe extern "C" fn virtx_client_get_package(
     args_len: usize,
 ) -> *mut VirtxFuture {
     let args = unsafe { json::<PackageNamed>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.get_package(args?.package).await })
+    unsafe { &(*client).0 }.future(|client| async move { client.get_package(args?.package).await })
 }
 
 /// Removes the package `package` names, given `{"package": "..."}`. Answers with `null`.
@@ -1244,8 +1338,7 @@ pub unsafe extern "C" fn virtx_client_find_sandbox(
     args_len: usize,
 ) -> *mut VirtxFuture {
     let args = unsafe { json::<Name>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.find_sandbox(args?.name).await })
+    unsafe { &(*client).0 }.future(|client| async move { client.find_sandbox(args?.name).await })
 }
 
 /// Resizes the sandbox `id`, given `{"id": "...", "vcpus": n, "memory_mib": n,
@@ -1291,8 +1384,7 @@ pub unsafe extern "C" fn virtx_client_remove_sandbox(
     args_len: usize,
 ) -> *mut VirtxFuture {
     let args = unsafe { json::<Id>(args, args_len) };
-    unsafe { &(*client).0 }
-        .future(|client| async move { client.remove_sandbox(args?.id).await })
+    unsafe { &(*client).0 }.future(|client| async move { client.remove_sandbox(args?.id).await })
 }
 
 /// Given `{"sandbox": "..."}`, answers with its jobs, each as `virtx_client_exec_sandbox`
@@ -1585,5 +1677,38 @@ mod tests {
         let message = unsafe { std::slice::from_raw_parts(error.data, error.len) };
         assert!(String::from_utf8_lossy(message).contains("in the clear"));
         unsafe { virtx_bytes_free(error) };
+    }
+
+    #[test]
+    fn a_request_s_arguments_read_with_their_defaults() {
+        let mount: Mount = serde_json::from_str(r#"{"volume": "v"}"#).unwrap();
+        assert_eq!((mount.volume.as_str(), mount.path.as_str()), ("v", ""));
+        assert!(mount.source.is_none());
+
+        let exec: Exec = serde_json::from_str(r#"{"sandbox": "s", "cmd": ["true"]}"#).unwrap();
+        assert_eq!(
+            (exec.sandbox.as_str(), exec.cmd.as_slice()),
+            ("s", &["true".to_owned()][..])
+        );
+        assert!(!exec.stdin && exec.timeout_ms.is_none());
+
+        let job: Job = serde_json::from_str(r#"{"sandbox": "s", "job": "j"}"#).unwrap();
+        assert_eq!(job.job.as_deref(), Some("j"));
+        assert!(!job.eof && job.signal.is_none() && job.data.is_none() && job.after.is_none());
+
+        let log: ImageJobLogArgs = serde_json::from_str(r#"{"id": "j", "after": 3}"#).unwrap();
+        assert_eq!((log.id.as_str(), log.after), ("j", Some(3)));
+    }
+
+    #[test]
+    fn a_request_s_arguments_with_a_member_misspelled_or_missing_are_refused() {
+        assert!(serde_json::from_str::<Name>(r#"{"nmae": "v"}"#).is_err());
+        assert!(serde_json::from_str::<Name>(r#"{"name": "v", "extra": 1}"#).is_err());
+        assert!(serde_json::from_str::<Id>("{}").is_err());
+        assert!(serde_json::from_str::<Exec>(r#"{"sandbox": "s"}"#).is_err());
+        assert!(
+            serde_json::from_str::<Exec>(r#"{"sandbox": "s", "cmd": [], "timeout": 1}"#).is_err()
+        );
+        assert!(serde_json::from_str::<Job>(r#"{"sandbox": "s", "signal": 9}"#).is_err());
     }
 }

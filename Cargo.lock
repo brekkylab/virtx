@@ -4057,7 +4057,6 @@ dependencies = [
  "http-body",
  "http-body-util",
  "http-over-x",
- "js-sys",
  "libc",
  "reqwest",
  "serde",
@@ -4069,8 +4068,6 @@ dependencies = [
  "tokio",
  "uuid",
  "virtx-core",
- "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]

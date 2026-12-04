@@ -1,9 +1,8 @@
 //! [`Client`] and its methods, one a request.
 
-
+use std::sync::{PoisonError, RwLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{io, path::PathBuf};
-use std::sync::{PoisonError, RwLock};
 
 use bytes::Bytes;
 use futures_util::Stream;

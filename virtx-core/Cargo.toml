@@ -61,12 +61,6 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"], o
 # session's tasks run between C calls, not only inside one.
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"], optional = true }
 
-# The client in a browser: its calls exported to JavaScript, each a promise.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = { version = "0.3", optional = true }
-wasm-bindgen = { version = "0.2", optional = true }
-wasm-bindgen-futures = { version = "0.4", optional = true }
-
 [target.'cfg(unix)'.dependencies]
 # `signal(SIGPIPE, SIG_DFL)`, so `virtx images | head` ends quietly.
 libc = { version = "0.2", optional = true }
@@ -89,8 +83,9 @@ virtx-core = { path = ".", features = ["server"] }
 [features]
 # The types (`image`, `volume`, the methods' args and outputs) are always built. `client` adds
 # the wire's client end, `server` its server end, and `ffi` the C ABI over a client, which is
-# what `libvirtx_core` is built for, and `web` the same calls in a browser. `cli` adds the `virtx` command, which the bindings run
-# through `virtx_cli_main`.
+# what `libvirtx_core` is built for. `cli` adds the `virtx` command, which the bindings run
+# through `virtx_cli_main`. `client` builds for `wasm32-unknown-unknown` too, without what needs
+# a host of its own: a server spawned, an image to or from a file, a port forwarded.
 default = ["ffi", "cli"]
 client = [
     "http-over-x/client",
@@ -110,10 +105,6 @@ client = [
 ]
 server = ["http-over-x/server"]
 ffi = ["client"]
-# The client in a browser (`wasm32-unknown-unknown`), what `libvirtx_core` is built as there: the
-# C ABI's calls, by the same names and the same JSON, exported to JavaScript. What needs a host
-# of its own -- a server spawned, an image to or from a file, a port forwarded -- is not in it.
-web = ["client", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 # For other crates' tests alone: `Client::embed`, a client of a server served in the test's own
 # process. Taken only as a dev-dependency's feature, it is in no build but a test's.
 test-util = ["client", "http-over-x/server"]

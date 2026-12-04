@@ -1,6 +1,6 @@
 [package]
 name = "virtx-web"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "virtx-core's client in a browser: its calls by name exported to JavaScript, which the web package's classes call."
 license = "Apache-2.0"

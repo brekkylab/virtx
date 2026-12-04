@@ -562,6 +562,7 @@ impl Sandbox {
             client_ports: client_ports.as_ref().map(|ports| ports.relay().clone()),
             // Set as each of its machines boots ([`Sandbox::wake`]).
             sandbox_disk: None,
+            root_disk: None,
         };
         let disk_gib = args.disk_gib.unwrap_or(DEFAULT_DISK_GIB);
         let exited = record.as_ref().is_some_and(|record| record.exited);
@@ -1093,7 +1094,17 @@ impl Sandbox {
             let (source, held) = served.unzip();
             *booting.served.lock().unwrap() = Some(source.is_some());
             config.sandbox_disk = Some(SandboxDisk { source });
+            let (root, root_held) =
+                crate::disks::serve_root(&config.rootfs).map_err(|e| Error::Io {
+                    context: format!("serving the root filesystem of sandbox {}", booting.id),
+                    source: e,
+                })?;
+            config.root_disk = root;
             config.spec.outward = crate::outward::given(&booting.root);
+            let held: Option<crate::disks::Held> = match (held, root_held) {
+                (None, None) => None,
+                both => Some(Box::new(both)),
+            };
             Ok::<_, Error>((Machine::start(config, &vm)?, held))
         });
         let (machine, held) = machine.await??;

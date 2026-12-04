@@ -266,6 +266,7 @@ impl Store {
             if here {
                 return Ok(());
             }
+            whole_layer(from)?;
             // Named by the layer, not by `from`: the other store's path is not the asker's.
             fs::copy(from, &part).map_err(|e| Error::io(format!("copying layer {layer}"), e))?;
         }
@@ -318,6 +319,7 @@ impl Store {
 
     pub fn get_layer(&self, layer: &Digest) -> Result<Option<FsTree>> {
         let path = self.layer_path(layer);
+        whole_layer(&path)?;
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -363,7 +365,9 @@ impl Store {
 
         let mut tree = FsTree::new();
         for layer in layers {
-            tree.stack(FsTree::from_erofs_meta(&self.layer_path(layer))?);
+            let path = self.layer_path(layer);
+            whole_layer(&path)?;
+            tree.stack(FsTree::from_erofs_meta(&path)?);
         }
         // The images behind the merged one, in the order it addressed them -- which is the
         // disk's, and so the descriptor's.
@@ -384,6 +388,86 @@ impl Store {
                 .map_err(|e| Error::io(format!("writing {}", disk.display()), e))
         })?;
         Ok(disk)
+    }
+
+    /// File the root filesystem of `layers` from `meta`, the merged metadata image another
+    /// host's [`insert_rootfs`](Store::insert_rootfs) made of them, and `behind`, the layers
+    /// that image points into, in its order: as `insert_rootfs` makes it, with no layer's
+    /// metadata read, so that it can be filed over layers not all in their files yet. One
+    /// already made is left as it is.
+    pub fn insert_rootfs_from(
+        &self,
+        layers: &[Digest],
+        meta: &Path,
+        behind: &[Digest],
+    ) -> Result<PathBuf> {
+        if let Some(missing) = layers.iter().find(|layer| !self.contains_layer(layer)) {
+            return Err(Error::Missing(missing.clone()));
+        }
+        if let Some(stray) = behind.iter().find(|layer| !layers.contains(layer)) {
+            return Err(Error::io(
+                "filing a root filesystem",
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("it points into {stray}, which is not one of its layers"),
+                ),
+            ));
+        }
+        let (here, disk) = self.rootfs_paths(layers);
+        if here.is_file() && disk.is_file() {
+            return Ok(disk);
+        }
+        write_atomically(&here, |file| {
+            let mut from = File::open(meta)
+                .map_err(|e| Error::io(format!("opening {}", meta.display()), e))?;
+            io::copy(&mut from, file)
+                .map_err(|e| Error::io(format!("copying {}", meta.display()), e))?;
+            Ok(())
+        })?;
+        let behind: Vec<PathBuf> = behind.iter().map(|layer| self.layer_path(layer)).collect();
+        let extents: Vec<&Path> = iter::once(here.as_path())
+            .chain(behind.iter().map(PathBuf::as_path))
+            .collect();
+        let text = vmdk::descriptor(&extents)
+            .map_err(|e| Error::io(format!("describing {}", disk.display()), e))?;
+        write_atomically(&disk, |file| {
+            file.write_all(text.as_bytes())
+                .map_err(|e| Error::io(format!("writing {}", disk.display()), e))
+        })?;
+        Ok(disk)
+    }
+
+    /// The merged metadata image of the root filesystem of `layers` and the layers it points
+    /// into, in its order, if it was made: what [`insert_rootfs_from`](Store::insert_rootfs_from)
+    /// files it from on another host.
+    pub fn rootfs_behind(&self, layers: &[Digest]) -> Result<Option<(PathBuf, Vec<Digest>)>> {
+        let (meta, disk) = self.rootfs_paths(layers);
+        let text = match fs::read_to_string(&disk) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(format!("reading {}", disk.display()), e)),
+        };
+        let extents = vmdk::extents(&text)
+            .map_err(|e| Error::io(format!("reading {}", disk.display()), e))?;
+        let behind = extents
+            .iter()
+            .skip(1)
+            .map(|(path, _)| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|hex| format!("sha256:{hex}").parse::<Digest>().ok())
+                    .ok_or_else(|| {
+                        Error::io(
+                            format!("reading {}", disk.display()),
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("{} is no layer", path.display()),
+                            ),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some((meta, behind)))
     }
 
     /// The disk of the root filesystem of `layers`, if it was made and its layers are all
@@ -1071,6 +1155,14 @@ impl Store {
             .join(format!("{:x}", Sha256::digest(list)));
         (base.with_extension("erofs"), base.with_extension("vmdk"))
     }
+}
+
+/// The layer file at `path` all in its file, as the embedder's disks keep layers
+/// ([`Disks::whole_layer`](crate::disks::Disks::whole_layer)), before it is read here.
+fn whole_layer(path: &Path) -> Result<()> {
+    crate::disks::disks()
+        .whole_layer(path)
+        .map_err(|e| Error::io(format!("making {} whole", path.display()), e))
 }
 
 /// Write `path` with `write`, and only then give it that name: a write that stops part-way
@@ -1771,6 +1863,75 @@ mod tests {
         assert!(store.remove_rootfs(&layers).unwrap());
         assert!(!store.remove_rootfs(&layers).unwrap());
         assert!(store.get_rootfs(&layers).is_none());
+    }
+
+    /// A root filesystem filed from another host's metadata image reads no layer's metadata:
+    /// it is filed over layers whose files hold nothing yet, and once they hold their bytes it
+    /// reads as the one made there.
+    #[test]
+    fn a_rootfs_filed_from_another_host_s_metadata_reads_as_made_there() {
+        let (there, here) = (Scratch::new("rootfs-there"), Scratch::new("rootfs-here"));
+        let mut lower = tree(b"lower");
+        lower
+            .insert(
+                b"bin/tool",
+                Entry::File {
+                    meta: Meta::default(),
+                    data: vec![7; 5000],
+                },
+            )
+            .unwrap();
+        let upper = tree(b"upper");
+        let layers = [
+            there.0.insert_layer(&lower).unwrap(),
+            there.0.insert_layer(&upper).unwrap(),
+        ];
+        let made = there.0.insert_rootfs(&layers).unwrap();
+        let (meta, behind) = there.0.rootfs_behind(&layers).unwrap().unwrap();
+        assert!(
+            behind.iter().all(|layer| layers.contains(layer)),
+            "{behind:?}"
+        );
+
+        // Here, each layer a file of its size and nothing in it.
+        for layer in &layers {
+            let path = here.0.layer_path(layer);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let size = fs::metadata(there.0.layer_path(layer)).unwrap().len();
+            File::create(&path).unwrap().set_len(size).unwrap();
+        }
+        let disk = here.0.insert_rootfs_from(&layers, &meta, &behind).unwrap();
+        assert_eq!(here.0.get_rootfs(&layers), Some(disk.clone()));
+        assert_eq!(here.0.rootfs_behind(&layers).unwrap().unwrap().1, behind);
+
+        for layer in &layers {
+            fs::copy(there.0.layer_path(layer), here.0.layer_path(layer)).unwrap();
+        }
+        assert_eq!(read_disk(&disk), read_disk(&made));
+    }
+
+    #[test]
+    fn a_rootfs_is_not_filed_pointing_into_a_layer_not_its_own() {
+        let scratch = Scratch::new("rootfs-stray");
+        let store = &scratch.0;
+        let (one, two) = (
+            store.insert_layer(&tree(b"one")).unwrap(),
+            store.insert_layer(&tree(b"two")).unwrap(),
+        );
+        store.insert_rootfs(std::slice::from_ref(&one)).unwrap();
+        let (meta, _) = store
+            .rootfs_behind(std::slice::from_ref(&one))
+            .unwrap()
+            .unwrap();
+        let other = Scratch::new("rootfs-stray-other");
+        other.0.link_layer(&store.layer_path(&one), &one).unwrap();
+        assert!(
+            other
+                .0
+                .insert_rootfs_from(std::slice::from_ref(&one), &meta, &[two])
+                .is_err()
+        );
+        assert!(other.0.get_rootfs(std::slice::from_ref(&one)).is_none());
     }
 
     /// A root filesystem points into its layers' files, so one with a layer gone is not

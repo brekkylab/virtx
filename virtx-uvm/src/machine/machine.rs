@@ -78,6 +78,20 @@ pub struct MachineConfig {
     /// alone.
     #[serde(default)]
     pub sandbox_disk: Option<SandboxDisk>,
+
+    /// Whether [`rootfs`](Self::rootfs) is read in the machine's process through the embedder's
+    /// [`Disks`](crate::disks::Disks), served as it answered. `None`: its VMDK, which libkrun
+    /// reads itself.
+    #[serde(default)]
+    pub root_disk: Option<RootDisk>,
+}
+
+/// A root filesystem served by the embedder's disks, as its machine is handed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootDisk {
+    /// What the machine reads it through, as
+    /// [`Disks::serve_root`](crate::disks::Disks::serve_root) answered.
+    pub source: PathBuf,
 }
 
 /// A sandbox's upper disk, as its machine is handed it.
@@ -1003,6 +1017,9 @@ mod tests {
             sandbox_disk: Some(SandboxDisk {
                 source: Some(PathBuf::from("/run/disk.sock")),
             }),
+            root_disk: Some(RootDisk {
+                source: PathBuf::from("/run/root.sock"),
+            }),
         };
         let read: MachineConfig =
             serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
@@ -1014,6 +1031,7 @@ mod tests {
         assert_eq!(read.spec.network, sent.spec.network);
         assert_eq!(read.ports, sent.ports);
         assert_eq!(read.sandbox_disk, sent.sandbox_disk);
+        assert_eq!(read.root_disk, sent.root_disk);
         // All of the relay but its key, which goes in the process's environment.
         let relay = read.client_ports.unwrap();
         assert_eq!(relay.address, "127.0.0.1:4000".parse().unwrap());

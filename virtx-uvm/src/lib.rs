@@ -37,8 +37,8 @@ pub use image::{
 };
 pub use machine::{
     CLIENT_ACCEPTED, CLIENT_GREETING, ClientRelay, Error as MachineError, Machine, MachineConfig,
-    MachineSpec, Paused, Ports, Publication, SandboxDisk, VolumeMount, enter as enter_machine,
-    wire,
+    MachineSpec, Paused, Ports, Publication, RootDisk, SandboxDisk, VolumeMount,
+    enter as enter_machine, wire,
 };
 /// What every image, layer and blob here is named by.
 pub use oci_spec::image::Digest;

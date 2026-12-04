@@ -177,10 +177,20 @@ async fn step_further(
         ports: Vec::new(),
         client_ports: None,
         sandbox_disk: None,
+        root_disk: None,
     };
     let vm = vm.to_vec();
-    let machine =
-        Arc::new(tokio::task::spawn_blocking(move || Machine::start(config, &vm)).await??);
+    // Its root filesystem as the embedder's disks serve it, if they do, held with the machine.
+    let machine = tokio::task::spawn_blocking(move || -> Result<Machine> {
+        let mut config = config;
+        let (root, held) = crate::disks::serve_root(&config.rootfs).map_err(|e| Error::Io {
+            context: "serving a build step's root filesystem".into(),
+            source: e,
+        })?;
+        config.root_disk = root;
+        Ok(Machine::start(config, &vm)?.holding(held))
+    });
+    let machine = Arc::new(machine.await??);
     // Killed when this is dropped before the command has ended -- a build cancelled -- which
     // the thread waiting on the machine below would not see.
     struct Kill(Arc<Machine>);

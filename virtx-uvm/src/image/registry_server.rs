@@ -690,6 +690,13 @@ impl RegistryServer {
     async fn get_blob(&self, digest: &str, with_body: bool) -> Result<Response<Body>> {
         let blob = blob_digest(digest)?;
         let path = self.store.layer_path(&blob);
+        // All in its file before it is served, where the embedder's disks keep layers lazily.
+        let whole = path.clone();
+        tokio::task::spawn_blocking(move || crate::disks::disks().whole_layer(&whole))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|whole| whole)
+            .map_err(on_file("making whole", &path))?;
         let (len, body) = match tokio::fs::File::open(&path).await {
             Ok(file) => (
                 file.metadata()

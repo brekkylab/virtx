@@ -162,7 +162,6 @@ jobs:
   # none, so it answers first. Its clippy is Linux's without `gpu`; each platform's build job
   # lints its own host's code with `gpu`.
   check:
-    if: false
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -207,7 +206,6 @@ jobs:
   # The guest kernel for every platform of the architecture, abin and alib. Tarred before it is
   # handed on: an artifact keeps no file modes, and abin's programs have to stay executable.
   guest:
-    if: false
     name: guest (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -339,7 +337,6 @@ jobs:
   # macOS has none: no runner here can test it, and the machines virtx is written on are
   # Macs. Its build lints it, on `main` and for a release.
   lint-windows:
-    if: false
     name: lint (windows-x86_64)
     runs-on: windows-2025
     timeout-minutes: 60
@@ -384,7 +381,6 @@ jobs:
       - run: cargo xtask clippy --gpu
 
   lint-linux:
-    if: false
     name: lint (${{ matrix.release }})
     strategy:
       fail-fast: false
@@ -769,6 +765,7 @@ jobs:
   build-web:
     name: build (web)
     needs: version
+    if: inputs.full
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -919,7 +916,6 @@ jobs:
   # Like the Windows tests, it starts with the run rather than after `guest`: it compiles all
   # of it while `guest` builds, then takes the kernel and abin once `guest` has ended.
   tests-linux:
-    if: false
     name: tests (linux-x86_64)
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -1014,7 +1010,7 @@ jobs:
   # compile happen while the kernel is built, not after.
   tests-windows:
     name: tests (windows-x86_64)
-    if: false
+    if: ${{ !github.event.pull_request.head.repo.fork }}
     runs-on: [self-hosted, windows, x64, whp]
     timeout-minutes: 60
     defaults:

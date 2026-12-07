@@ -22,8 +22,8 @@ Whether an inode is a symlink is recorded from the attributes `entry_from_handle
 When upstream's Windows passthrough refuses to open a symlink for its contents.
 ---
  src/devices/src/virtio/fs/windows/fs_utils.rs |   1 +
- .../src/virtio/fs/windows/passthrough.rs      | 116 ++++++++++++++++--
- 2 files changed, 108 insertions(+), 9 deletions(-)
+ .../src/virtio/fs/windows/passthrough.rs      | 118 ++++++++++++++++--
+ 2 files changed, 109 insertions(+), 10 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/windows/fs_utils.rs b/src/devices/src/virtio/fs/windows/fs_utils.rs
 index 1a95441a..cc378c6c 100644
@@ -38,7 +38,7 @@ index 1a95441a..cc378c6c 100644
              2 | 3 | 15 | 267 => libc::ENOENT, // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ERROR_INVALID_DRIVE / ERROR_DIRECTORY
              5 => libc::EACCES,                // ERROR_ACCESS_DENIED
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index baf07965..7c270283 100644
+index baf07965..eccc0621 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
 @@ -29,10 +29,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
@@ -137,11 +137,14 @@ index baf07965..7c270283 100644
          let flags = OpenFlags {
              desired_access,
              create_disposition: FILE_OPEN,
-@@ -1935,6 +1955,8 @@ impl FileSystem for PassthroughFs {
+@@ -1933,8 +1953,10 @@ impl FileSystem for PassthroughFs {
+                 parent_inode: fuse::ROOT_ID,
+                 file_index: file_info.FileId as u64,
                  volume_serial: self.root_volume_serial,
-                 // openat() refuses a reparse point as the shared root.
+-                // openat() refuses a reparse point as the shared root.
++                // openat() opens what a junction or a symlink at the root names, so the root
++                // is neither.
                  is_mount_point: false,
-+                // openat() opens what a link at the root names.
 +                is_symlink: false,
                  path: RwLock::new(Arc::new(root_path.clone())),
                  wide_path: RwLock::new(Arc::new(path_to_wide(&root_path))),

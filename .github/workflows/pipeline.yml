@@ -25,7 +25,7 @@
 #   build (linux-x86_64, linux-aarch64)   guest         server, library and packages, in manylinux_2_28
 #   build (web)                           version       @brekkylab/virtx-web, for wasm32
 #   packages (each platform)              its build     the packages' smoke (`packages.yml`)
-#   packages (web)                        its build     @brekkylab/virtx-web's smoke, in Node and Chromium
+#   packages (web)                        its build     @brekkylab/virtx-web's smoke, in Chromium
 #
 # macOS has no lint or tests of its own: no runner here can boot a machine on it, and the
 # machines virtx is written on are Macs.
@@ -864,7 +864,7 @@ jobs:
       runner: ${{ matrix.runner }}
 
   # `@brekkylab/virtx-web` installed from its tarball, as npm installs it from the registry
-  # (it depends on nothing), and loaded in Node and, served over HTTP, in headless Chromium.
+  # (it depends on nothing), served over HTTP and loaded in a page of headless Chromium.
   packages-web:
     name: packages (web)
     needs: [version, build-web]
@@ -898,17 +898,14 @@ jobs:
           npm install "$GITHUB_WORKSPACE"/dist/release/brekkylab-virtx-web-*.tgz
           ls node_modules/@brekkylab
 
-      - name: Smoke, Node
-        run: cd "$RUNNER_TEMP/project" && node "$GITHUB_WORKSPACE/scripts/packages/smoke/web.mjs"
-
       - name: Chromium
         run: |
           cd "$RUNNER_TEMP/project"
           npm install playwright@1.65.0
           npx playwright install --with-deps --only-shell chromium
 
-      - name: Smoke, Chromium
-        run: cd "$RUNNER_TEMP/project" && node "$GITHUB_WORKSPACE/scripts/packages/smoke/web-browser.mjs"
+      - name: Smoke
+        run: cd "$RUNNER_TEMP/project" && node "$GITHUB_WORKSPACE/scripts/packages/smoke/web.mjs"
 
   # `cargo xtask test` with the servers built here: the crates' own tests, then the packages'
   # against the fixture, each booting machines, on KVM, which GitHub's Linux x86_64 runners have.

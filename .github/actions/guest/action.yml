@@ -1,7 +1,7 @@
 # The guest parts `guest` built for this run -- its kernel, abin and alib, as `guest-<arch>.tar`
 # in the working directory -- from the run's artifact. A job that does not wait for `guest`
-# (`tests (windows-x86_64)`, which compiles its tests meanwhile) waits here instead, and ends if
-# `guest` does not end well rather than leaving it to time out.
+# (`tests (linux-x86_64)` and `tests (windows-x86_64)`, which compile their tests meanwhile)
+# waits here instead, and ends if `guest` does not end well rather than leaving it to time out.
 name: guest
 description: The guest parts this run's `guest` job built, from its artifact
 
@@ -25,14 +25,26 @@ runs:
       env:
         ARCH: ${{ inputs.arch }}
         GH_TOKEN: ${{ inputs.token }}
+      # A read of the run's jobs that fails, as GitHub's API answers 5xx now and then, is tried
+      # again, up to 60 times in a row (about five minutes): a read that keeps failing, as a 403,
+      # a 404 or a missing token does, ends the job rather than leaving it to time out.
       run: |
+        failed=0
         while :; do
-          guest=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
-            --paginate --jq ".jobs[] | select(.name | endswith(\"guest ($ARCH)\")) | .conclusion")
-          case "$guest" in
-            success) break ;;
-            failure | cancelled | skipped) echo "::error::guest ($ARCH) ended $guest"; exit 1 ;;
-          esac
+          if guest=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --paginate --jq ".jobs[] | select(.name | endswith(\"guest ($ARCH)\")) | .conclusion"); then
+            failed=0
+            case "$guest" in
+              success) break ;;
+              failure | cancelled | skipped) echo "::error::guest ($ARCH) ended $guest"; exit 1 ;;
+            esac
+          else
+            failed=$((failed + 1))
+            if [ "$failed" -ge 60 ]; then
+              echo "::error::reading this run's jobs failed $failed times in a row"; exit 1
+            fi
+            echo "reading this run's jobs failed; trying again"
+          fi
           sleep 5
         done
 

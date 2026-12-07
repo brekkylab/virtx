@@ -2,6 +2,7 @@ import asyncio
 import json
 import socket
 import time
+import urllib.request
 
 import pytest
 import virtx
@@ -21,6 +22,20 @@ def test_a_second_library_is_refused() -> None:
     with pytest.raises(VirtxError, match="is open already"):
         virtx.load("/nonexistent/libvirtx_core")
     assert virtx.library_path() is not None
+
+
+def test_a_package_is_read_past_a_way_in_or_a_limit_it_does_not_know() -> None:
+    answered = {
+        "id": "p",
+        "name": "app",
+        "sandbox": {"image": {"type": "tag", "tag": ALPINE}},
+        "access": [{"type": "public"}],
+        "origins": [],
+        "limits": {"sandboxes": 2, "per_ip": 1},
+    }
+    package = virtx.Package.from_dict(None, answered)  # type: ignore[arg-type]
+    assert package.access == [virtx.OtherAccess("public")]
+    assert package.limits == virtx.PackageLimits(sandboxes=2)
 
 
 def test_an_image_is_named_by_its_spelling() -> None:
@@ -154,3 +169,86 @@ def test_virtx_error_keeps_body() -> None:
     assert str(err_with_status_and_body) == "service unavailable"
     assert err_with_status_and_body.status == 503
     assert err_with_status_and_body.body == "<html>error</html>"
+
+
+async def test_a_package_is_kept_makes_a_sandbox_and_is_removed(client: Client) -> None:
+    await alpine(client)
+    name = unique("package")
+    access = [virtx.JwtAccess("https://idp.example", "app", claims={"r": 1})]
+    package = await client.put_package(
+        name,
+        ALPINE,
+        max={"vcpus": 8},
+        access=access,
+        origins=["https://app.example"],
+        limits=virtx.PackageLimits(per_subject=1),
+    )
+    assert isinstance(package, virtx.Package)
+    assert (package.name, package.sandbox["image"], package.max) == (
+        name,
+        {"type": "tag", "tag": ALPINE},
+        {"vcpus": 8},
+    )
+    assert package.access == access
+    assert package.limits == virtx.PackageLimits(per_subject=1)
+    assert (await client.get_package(package.id)).name == name
+    assert package.id in [kept.id for kept in await client.list_package()]
+
+    adb = virtx.PortSpec(5037, on="local")
+    made = await package.create_sandbox(name=unique("of-package"), ports=[adb])
+    assert isinstance(made, virtx.Sandbox)
+    assert [(port.port, port.on) for port in made.ports] == [(5037, "local")]
+    await made.remove()
+    await package.remove()
+    with pytest.raises(VirtxError) as refused:
+        await client.get_package(package.id)
+    assert refused.value.status == 404
+
+
+async def test_an_app_client_reaches_the_sandbox_a_package_lets_it_make(tcp_client: Client) -> None:
+    await alpine(tcp_client)
+    package = await tcp_client.put_package(unique("members"), ALPINE)
+    url = fixture("VIRTX_TEST_URL")
+    # An app names its package's project by the project's id.
+    project = (await tcp_client.get_project(fixture("VIRTX_TEST_PROJECT"))).id
+    with pytest.raises(VirtxError) as refused:
+        await virtx.AppClient.create(url, project, package.name, None)
+    assert refused.value.status == 401
+    await package.remove()
+
+    # The fixture's own issuer lets bob in, a member of another project.
+    signs_in = await asyncio.to_thread(urllib.request.urlopen, f"{url}auth")
+    oidc = json.loads(signs_in.read())["oidc"]
+    issuer = oidc["issuer"]
+    access = virtx.JwtAccess(issuer, oidc["client_id"], jwks=f"{issuer}/keys")
+    package = await tcp_client.put_package(unique("jwt"), ALPINE, access=[access])
+    bob = BearerAuth(json.loads(fixture("VIRTX_TEST_USERS"))["bob"])
+    adb = virtx.PortSpec(5037, on="local")
+    async with await virtx.AppClient.create(url, project, package.name, bob, ports=[adb]) as app:
+        assert [(port.port, port.on) for port in app.sandbox.ports] == [(5037, "local")]
+        assert await app.sandbox.exec(["true"]).complete() == 0
+        id = app.sandbox.id
+    assert (await tcp_client.get_sandbox(id)).id == id, "closed, it stays"
+
+    app = await virtx.AppClient.open(url, project, bob, id)
+    assert app.sandbox.id == id
+    await app.remove()
+    with pytest.raises(VirtxError) as gone:
+        await tcp_client.get_sandbox(id)
+    assert gone.value.status == 404, "removed, it is deleted"
+    with pytest.raises(VirtxError) as refused:
+        await virtx.AppClient.open(url, project, bob, id)
+    assert refused.value.status == 403
+    await package.remove()
+
+
+async def test_a_member_finds_a_package_s_sandboxes(tcp_client: Client) -> None:
+    await alpine(tcp_client)
+    package = await tcp_client.put_package(unique("found"), ALPINE)
+    made = await package.create_sandbox()
+    found = await package.list_sandbox()
+    assert [sandbox.id for sandbox in found] == [made.id]
+    assert all(isinstance(sandbox, virtx.Sandbox) for sandbox in found)
+    assert [s.id for s in await tcp_client.list_package_sandbox(package.name)] == [made.id]
+    await made.remove()
+    await package.remove()

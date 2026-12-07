@@ -33,7 +33,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{FuturesUnordered, SplitSink, SplitStream},
+};
 use http_over_x::{WebSocket, websocket::Message};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -56,6 +59,9 @@ const CHUNK: usize = 64 << 10;
 
 /// How long reaching what a connection is carried to may take before it is closed.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a WebSocket of `virtx.tcp` that has sent its close waits for the server's.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// Why a connection through a forwarder failed: its WebSocket refused, the server not reached,
 /// the WebSocket closed before the port sent a byte, with the reason the server gave if it gave
@@ -571,7 +577,8 @@ async fn carry(
             },
         }
     };
-    let _ = sink.send(Message::Close(None)).await;
+    drop(tcp);
+    close(sink, messages).await;
     if answered {
         return Ok(());
     }
@@ -728,7 +735,25 @@ async fn carry_halves(mut tcp: TcpStream, socket: WebSocket) {
             },
         }
     }
+    drop(tcp);
+    close(sink, messages).await;
+}
+
+/// Close the WebSocket `sink` and `messages` are the halves of once the server has read all that
+/// was sent on it: over stdio, a WebSocket is a stream of the HTTP/2 connection, which, dropped
+/// before the server has ended its side, is reset, and what it had not yet sent is lost with it.
+/// The server's close comes after all it has read, and what comes before it is the server's
+/// alone; a server that sends none in [`CLOSE_WAIT`] is not waited for.
+async fn close(mut sink: SplitSink<WebSocket, Message>, mut messages: SplitStream<WebSocket>) {
     let _ = sink.send(Message::Close(None)).await;
+    let closed = async {
+        while let Some(Ok(message)) = messages.next().await {
+            if let Message::Close(_) = message {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_WAIT, closed).await;
 }
 
 #[cfg(test)]
@@ -983,6 +1008,80 @@ mod tests {
         assert_eq!(forward.last_error(), None);
     }
 
+    /// Over stdio, where a WebSocket is a stream of the one HTTP/2 connection, what a connection
+    /// says just before it closes reaches the server whole, connection after connection, on a
+    /// runtime with threads, as the library's is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn over_stdio_a_connections_last_bytes_reach_the_server() {
+        let (heard, mut hearing) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/sandboxes/{sandbox}/ports/{port}",
+            axum::routing::any(move |upgrade: WebSocketUpgrade| {
+                let heard = heard.clone();
+                async move {
+                    upgrade
+                        .protocols([TCP_SUBPROTOCOL])
+                        .on_upgrade(move |mut socket| async move {
+                            let mut said = Vec::new();
+                            while let Some(Ok(ws::Message::Binary(bytes))) = socket.recv().await {
+                                said.extend_from_slice(&bytes);
+                            }
+                            let _ = heard.send(said);
+                        })
+                }
+            }),
+        );
+        let client = Client::over(http_over_x::Client::embed(app));
+        let (forward, forwarding) = PortForwarder::open(&client, PortForwarderArgs::new("s", 7000));
+        let said = async {
+            let address = forward.opened().await.unwrap();
+            for _ in 0..200 {
+                let mut stream = TcpStream::connect(&address).await.unwrap();
+                stream.write_all(b"bye").await.unwrap();
+                drop(stream);
+                assert_eq!(hearing.recv().await.unwrap(), b"bye");
+            }
+        };
+        tokio::select! {
+            () = said => {}
+            () = forwarding => panic!("ended"),
+        }
+    }
+
+    /// Over stdio, a connection that ends has its end at once, even where the server never
+    /// answers the forwarder's Close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn over_stdio_a_connections_end_does_not_wait_for_the_servers_close() {
+        let app = axum::Router::new().route(
+            "/sandboxes/{sandbox}/ports/{port}",
+            axum::routing::any(|upgrade: WebSocketUpgrade| async move {
+                upgrade
+                    .protocols([TCP_SUBPROTOCOL])
+                    .on_upgrade(move |mut socket| async move {
+                        // What the connection said, then the WebSocket held and not read.
+                        let _ = socket.recv().await;
+                        std::future::pending::<()>().await;
+                    })
+            }),
+        );
+        let client = Client::over(http_over_x::Client::embed(app));
+        let (forward, forwarding) = PortForwarder::open(&client, PortForwarderArgs::new("s", 7000));
+        let ended = async {
+            let address = forward.opened().await.unwrap();
+            let mut stream = TcpStream::connect(&address).await.unwrap();
+            stream.write_all(b"bye").await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            let read =
+                tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest)).await;
+            assert!(matches!(read, Ok(Ok(0))), "{read:?}");
+        };
+        tokio::select! {
+            () = ended => {}
+            () = forwarding => panic!("ended"),
+        }
+    }
+
     #[tokio::test]
     async fn a_connection_goes_with_the_auth_current_when_it_is_made() {
         let client = Client::connect(&serve(Some("later")).await, Auth::None).unwrap();
@@ -1016,16 +1115,24 @@ mod tests {
         let client = Arc::new(Client::over(
             http_over_x::Client::embed(axum::Router::new()),
         ));
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let local = free.local_addr().unwrap().to_string();
-        drop(free);
-        let args = PortForwarderArgs::new("s", 5173).url(url).local(&local);
+        // A free port of the forwarder's own: one found free here and asked for could be taken
+        // by another test before the forwarder binds it.
+        let args = PortForwarderArgs::new("s", 5173)
+            .url(&url)
+            .local("127.0.0.1:0");
         let (forward, forwarding) = PortForwarder::open(client, args);
         let _forwarding = tokio::spawn(forwarding);
-        assert_eq!(forward.opened().await.unwrap(), local);
+        let local: SocketAddr = forward.opened().await.unwrap().parse().unwrap();
+        assert_eq!(local.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_ne!(local, served.local_addr().unwrap(), "not the server's own");
 
         let mut stream = TcpStream::connect(&local).await.unwrap();
-        let (mut reached, _) = served.accept().await.unwrap();
+        // Looked for a minute: a connection the forwarder failed to carry never reaches it.
+        let reaching = tokio::time::timeout(Duration::from_secs(60), served.accept());
+        let Ok(reached) = reaching.await else {
+            panic!("not reached: {:?}", forward.last_error());
+        };
+        let (mut reached, _) = reached.unwrap();
         stream.write_all(b"up").await.unwrap();
         let mut said = [0u8; 2];
         reached.read_exact(&mut said).await.unwrap();
@@ -1105,9 +1212,10 @@ mod tests {
         use super::*;
 
         /// A server whose sandbox `s` has the port 9222 on local: each WebSocket to it is said one
-        /// connection at once, and once that is answered it is sent `hi`, and what comes back is
-        /// sent to `answered`. Every WebSocket opened is counted in `opened`; another port, or
-        /// another sandbox, is `404`.
+        /// connection at once, and once that is answered it is sent `hi` and the connection's end,
+        /// and what comes back before the target's end, or the WebSocket's, is sent to
+        /// `answered`. Every WebSocket opened is counted in `opened`; another port, or another
+        /// sandbox, is `404`.
         fn app(opened: Arc<AtomicUsize>, answered: mpsc::UnboundedSender<Vec<u8>>) -> Router {
             Router::new().route(
                 "/sandboxes/{id}/client-ports/{port}",
@@ -1133,10 +1241,22 @@ mod tests {
                                         _ => return,
                                     }
                                     let hi = WsMessage::Binary(b"hi".to_vec().into());
-                                    let _ = socket.send(hi).await;
-                                    if let Some(Ok(WsMessage::Binary(bytes))) = socket.recv().await {
-                                        let _ = answered.send(bytes.to_vec());
+                                    let end = WsMessage::Binary(Vec::new().into());
+                                    if socket.send(hi).await.is_err()
+                                        || socket.send(end).await.is_err()
+                                    {
+                                        return;
                                     }
+                                    let mut back = Vec::new();
+                                    while let Some(Ok(WsMessage::Binary(bytes))) =
+                                        socket.recv().await
+                                    {
+                                        if bytes.is_empty() {
+                                            break;
+                                        }
+                                        back.extend_from_slice(&bytes);
+                                    }
+                                    let _ = answered.send(back);
                                 })
                         }
                     },
@@ -1156,9 +1276,9 @@ mod tests {
             base
         }
 
-        /// Each connection said is carried between its WebSocket and the target, and another
-        /// WebSocket waits for the next, over HTTP and over stdio alike; the forwarder answers the
-        /// target as its local end.
+        /// Each connection said is carried between its WebSocket and the target, each end with
+        /// it, and another WebSocket waits for the next, over HTTP and over stdio alike; the
+        /// forwarder answers the target as its local end.
         #[tokio::test]
         async fn each_connection_said_is_carried_to_the_target() {
             for over_stdio in [false, true] {
@@ -1183,10 +1303,11 @@ mod tests {
                 let carried = async {
                     assert_eq!(forward.opened().await.unwrap(), at);
                     let (mut reached, _) = target.accept().await.unwrap();
-                    let mut said = [0u8; 2];
-                    reached.read_exact(&mut said).await.unwrap();
-                    assert_eq!(&said, b"hi");
+                    let mut said = Vec::new();
+                    reached.read_to_end(&mut said).await.unwrap();
+                    assert_eq!(said, b"hi");
                     reached.write_all(b"back").await.unwrap();
+                    drop(reached);
                     answers.recv().await.unwrap()
                 };
                 tokio::select! {
@@ -1198,6 +1319,81 @@ mod tests {
                     "no other WebSocket waits for the next"
                 );
                 assert_eq!(forward.last_error(), None);
+            }
+        }
+
+        /// Over stdio, where a WebSocket is a stream of the one HTTP/2 connection, a target that
+        /// answers and closes at once has its answer and its end carried to the server whole,
+        /// connection after connection, on a runtime with threads, as the library's is.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn over_stdio_a_targets_last_answer_reaches_the_server() {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = target.local_addr().unwrap().to_string();
+            let (answered, mut answers) = mpsc::unbounded_channel();
+            let client = Client::over(http_over_x::Client::embed(app(Arc::default(), answered)));
+            let args = PortForwarderArgs::new("s", 9222)
+                .on(PortSide::Local)
+                .local(&at);
+            let (_forward, forwarding) = PortForwarder::open(&client, args);
+            let carried = async {
+                for _ in 0..200 {
+                    let (mut reached, _) = target.accept().await.unwrap();
+                    reached.read_to_end(&mut Vec::new()).await.unwrap();
+                    reached.write_all(b"back").await.unwrap();
+                    drop(reached);
+                    assert_eq!(answers.recv().await.unwrap(), b"back");
+                }
+            };
+            tokio::select! {
+                () = carried => {}
+                () = forwarding => panic!("ended"),
+            }
+        }
+
+        /// Over stdio, a target whose WebSocket fails has its end at once, even where the server
+        /// never answers the forwarder's Close.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn over_stdio_a_targets_end_does_not_wait_for_the_servers_close() {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = target.local_addr().unwrap().to_string();
+            let said = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/sandboxes/{id}/client-ports/{port}",
+                any(move |upgrade: WebSocketUpgrade| {
+                    let first = said.fetch_add(1, SeqCst) == 0;
+                    async move {
+                        upgrade
+                            .protocols(["virtx.tcp"])
+                            .on_upgrade(move |mut socket| async move {
+                                // On the first WebSocket, a connection said and, once answered,
+                                // text, which no TCP is; then every WebSocket held and not read.
+                                if first {
+                                    let said = WsMessage::Binary(Vec::new().into());
+                                    let _ = socket.send(said).await;
+                                    let _ = socket.recv().await;
+                                    let _ = socket.send(WsMessage::Text("no".into())).await;
+                                }
+                                std::future::pending::<()>().await;
+                            })
+                    }
+                }),
+            );
+            let client = Client::over(http_over_x::Client::embed(app));
+            let args = PortForwarderArgs::new("s", 9222)
+                .on(PortSide::Local)
+                .local(&at);
+            let (_forward, forwarding) = PortForwarder::open(&client, args);
+            let ended = async {
+                let (mut reached, _) = target.accept().await.unwrap();
+                let mut rest = Vec::new();
+                let read =
+                    tokio::time::timeout(Duration::from_secs(2), reached.read_to_end(&mut rest))
+                        .await;
+                assert!(matches!(read, Ok(Ok(0))), "{read:?}");
+            };
+            tokio::select! {
+                () = ended => {}
+                () = forwarding => panic!("ended"),
             }
         }
 

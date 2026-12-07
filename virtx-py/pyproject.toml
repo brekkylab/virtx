@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "virtx"
-version = "0.2.1"
+version = "0.3.0"
 # The repository's README, linked here: setuptools reads nothing outside this directory.
 readme = "README.md"
 description = "microVM sandbox for AI agents: run commands in an isolated Linux VM from Python, with no Docker or daemon to set up."

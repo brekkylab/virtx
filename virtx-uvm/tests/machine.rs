@@ -1217,13 +1217,20 @@ async fn a_command_reading_a_file_past_its_memory_again_and_again_is_not_killed(
 async fn a_machine_s_process_leads_a_process_group_of_its_own(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     assert_eq!(run(&sandbox, &["true"], None).await.unwrap().1, 0);
+    let (pid, group) = machine();
+    assert_eq!(group, pid);
+    close(sandbox).await;
+}
+
+/// The one machine this process started: its pid and its process group.
+#[cfg(unix)]
+fn machine() -> (String, String) {
     let ps = std::process::Command::new("ps")
         .args(["-A", "-ww", "-o", "pid=,ppid=,pgid=,args="])
         .output()
         .unwrap();
     let ps = String::from_utf8(ps.stdout).unwrap();
     let ours = std::process::id().to_string();
-    // Each machine this process started: its pid and its process group.
     let machines: Vec<_> = ps
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>())
@@ -1231,9 +1238,50 @@ async fn a_machine_s_process_leads_a_process_group_of_its_own(home: Home) {
         .map(|fields| (fields[0].to_owned(), fields[2].to_owned()))
         .collect();
     assert_eq!(machines.len(), 1, "{ps}");
-    let (pid, group) = &machines[0];
-    assert_eq!(group, pid);
+    machines.into_iter().next().unwrap()
+}
+
+/// A machine's process holds a descriptor for none of a volume's files its guest is done
+/// with: not one for each file the guest has made or listed, of which a package manager makes
+/// tens of thousands, not one for an entry of a listing the guest was never sent, and not one
+/// for each directory it listed.
+#[cfg(unix)]
+async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = SandboxCreateArgs {
+        volumes: vec![SandboxVolume {
+            volume: "data".to_owned(),
+            path: "/data".to_owned(),
+            readonly: false,
+        }],
+        ..small()
+    };
+    let sandbox = home.sandbox(&args, None).await;
+    let (pid, _) = machine();
+    // What the process holds open: on Linux its descriptors, and on macOS what `lsof` lists.
+    let open = || match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(fds) => fds.count(),
+        Err(_) => {
+            let lsof = std::process::Command::new("lsof")
+                .args(["-n", "-P", "-p", pid.as_str()])
+                .output()
+                .unwrap();
+            String::from_utf8(lsof.stdout).unwrap().lines().count()
+        }
+    };
+    let before = open();
+    // `find` stats each entry as it reads a directory, so the kernel asks for each part of
+    // the listing with the entries' attributes, and lists each directory it finds.
+    let many = "mkdir /data/many && cd /data/many && seq 20000 | xargs touch \
+        && seq 2000 | sed s/^/d/ | xargs mkdir \
+        && for i in 1 2 3; do find /data/many > /dev/null; done";
+    assert_eq!(run(&sandbox, &["sh", "-c", many], None).await.unwrap().1, 0);
+    let after = open();
     close(sandbox).await;
+    assert!(
+        after < before + 100,
+        "{before} open before 20000 files and 2000 directories were made and listed, {after} after"
+    );
 }
 
 /// A machine's process holds what it was handed and none of its starter's other descriptors:
@@ -2278,6 +2326,42 @@ async fn a_sandbox_s_port_on_local_is_reached_while_it_is_taken(home: Home) {
     close(sandbox).await;
 }
 
+/// A container engine in a sandbox adds its rules with the image's iptables and ip6tables, over
+/// nf_tables or legacy: Docker's masquerade, its `addrtype` and `conntrack` matches, a published
+/// port's DNAT, and rules in the raw, mangle and filter tables with `-j REJECT`.
+async fn a_sandbox_s_iptables_adds_the_rules_a_container_engine_does(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let rules = "apk add --no-cache -q iptables iptables-legacy >/dev/null || exit 9
+        for t in iptables-nft iptables-legacy ip6tables-nft ip6tables-legacy; do
+            case $t in
+                ip6*) net=fd00:dead::/64 ip=fd00:dead::2 to=[fd00:dead::2]:80 ;;
+                *) net=172.17.0.0/16 ip=172.17.0.2 to=172.17.0.2:80 ;;
+            esac
+            $t -t nat -A POSTROUTING -s $net ! -o docker0 -j MASQUERADE || exit 1
+            $t -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j RETURN || exit 1
+            $t -t nat -A PREROUTING -p tcp --dport 8080 -j DNAT --to-destination $to || exit 1
+            $t -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
+            $t -A FORWARD -i docker0 -o docker0 -j REJECT || exit 1
+            $t -t raw -A PREROUTING -d $ip ! -i docker0 -j DROP || exit 1
+            $t -t mangle -A PREROUTING -i docker0 -j MARK --set-mark 1 || exit 1
+            echo $t
+        done";
+    let (lines, code) = run(&sandbox, &["sh", "-c", rules], None).await.unwrap();
+    assert_eq!(
+        (lines, code),
+        (
+            vec![
+                "iptables-nft".into(),
+                "iptables-legacy".into(),
+                "ip6tables-nft".into(),
+                "ip6tables-legacy".into(),
+            ],
+            0
+        )
+    );
+    close(sandbox).await;
+}
+
 async fn a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config(home: Home) {
     let mut args = SandboxCreateArgs::new(DEBIAN);
     args.memory_mib = Some(1024);
@@ -2449,6 +2533,433 @@ async fn a_sandbox_s_machine_has_the_cpus_and_memory_asked_for(home: Home) {
     }
 }
 
+/// A second machine of a shape is restored from the snapshot the first took as its agent waited,
+/// beside the sandboxes' disks, on x86_64 Linux; and comes up its own: its randomness not the
+/// first's, and its clock the host's rather than the snapshot's.
+async fn a_machine_is_restored_from_the_snapshot_its_shape_s_first_took(home: Home) {
+    let script = [
+        "sh",
+        "-c",
+        "head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \\n'; echo; date +%s",
+    ];
+    let first = home.sandbox(&small(), None).await;
+    let (a, code) = run(&first, &script, None).await.unwrap();
+    assert_eq!(code, 0, "{a:?}");
+    let second = home.sandbox(&small(), None).await;
+    let (b, code) = run(&second, &script, None).await.unwrap();
+    assert_eq!(code, 0, "{b:?}");
+
+    assert_ne!(a[0], b[0], "each machine's randomness its own");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let guest: i64 = b[1].parse().unwrap();
+    assert!(
+        (guest - now).abs() <= 5,
+        "the guest's clock {guest}, the host's {now}"
+    );
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let taken = walkdir(&home.root).into_iter().any(|path| {
+            path.ends_with("state")
+                && path
+                    .ancestors()
+                    .nth(3)
+                    .is_some_and(|p| p.ends_with("snapshots"))
+        });
+        assert!(taken, "a snapshot under {:?}", home.root);
+    }
+    close(first).await;
+    close(second).await;
+}
+
+/// The one entry of `dir`.
+fn only_entry(dir: &std::path::Path) -> PathBuf {
+    let entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    entries.into_iter().next().unwrap()
+}
+
+/// A snapshot taken removes, beside it, those no machine here can be restored from and none has
+/// been for an hour -- another binary's or host's, one whose root image is gone -- and keeps one
+/// whose image is there, or one restored from within the hour.
+async fn a_snapshot_taken_removes_those_no_machine_here_can_restore(home: Home) {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let first = home.sandbox(&small(), None).await;
+    let snapshots = home.root.join("snapshots");
+    let ours = only_entry(&snapshots);
+    let image = PathBuf::from(
+        String::from_utf8(std::fs::read(only_entry(&ours).join("rootfs")).unwrap()).unwrap(),
+    );
+    assert!(image.exists(), "{image:?}");
+    let gone = home.root.join("gone.vmdk");
+    let now = std::time::SystemTime::now();
+    let old = now - Duration::from_secs(2 * 60 * 60);
+    let plant = |dir: PathBuf, rootfs: &std::path::Path, at| {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state"), "").unwrap();
+        std::fs::write(dir.join("rootfs"), rootfs.to_str().unwrap()).unwrap();
+        std::fs::File::open(&dir).unwrap().set_modified(at).unwrap();
+        dir
+    };
+    let image_gone = plant(ours.join("0000000000000001"), &gone, old);
+    let image_there = plant(ours.join("0000000000000002"), &image, old);
+    let image_gone_lately = plant(ours.join("0000000000000003"), &gone, now);
+    let other_host = plant(snapshots.join("0000000000000004").join("1"), &image, old);
+    let other_lately = plant(snapshots.join("0000000000000005").join("1"), &image, now);
+
+    // Another shape, whose snapshot is taken.
+    let second = home.sandbox(&small().memory_mib(2048), None).await;
+    let (lines, code) = run(&second, &["true"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+
+    assert!(!image_gone.exists());
+    assert!(image_there.exists());
+    assert!(image_gone_lately.exists());
+    assert!(!other_host.parent().unwrap().exists());
+    assert!(other_lately.exists());
+    close(first).await;
+    close(second).await;
+}
+
+/// A shape whose restores end before their agent is ready -- three, with none ready since --
+/// boots without its snapshot from then on, and takes none; a restore that comes up forgets
+/// those lost before it.
+async fn a_shape_whose_restores_do_not_come_up_boots_without_its_snapshot(home: Home) {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let first = home.sandbox(&small(), None).await;
+    let taken = only_entry(&only_entry(&home.root.join("snapshots")));
+    // Processes no longer running: no pid reaches this high.
+    let lost = |n: i32| {
+        std::fs::File::create(taken.join(format!("restoring-{}", i32::MAX - n))).unwrap();
+    };
+    let restoring = || {
+        std::fs::read_dir(&taken)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_str().unwrap().starts_with("restoring-")
+            })
+            .count()
+    };
+
+    lost(1);
+    lost(2);
+    let second = home.sandbox(&small(), None).await;
+    assert_eq!(restoring(), 0);
+    assert!(taken.join("state").exists());
+
+    lost(3);
+    lost(4);
+    lost(5);
+    let third = home.sandbox(&small(), None).await;
+    let (lines, code) = run(&third, &["true"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    assert!(taken.join("broken").exists());
+    assert!(!taken.join("state").exists());
+    let fourth = home.sandbox(&small(), None).await;
+    let (lines, code) = run(&fourth, &["true"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    assert!(!taken.join("state").exists());
+    for sandbox in [first, second, third, fourth] {
+        close(sandbox).await;
+    }
+}
+
+/// An image of the same layers as another but an environment of its own comes up with its own,
+/// though the other's machine took the snapshot of their shape first.
+async fn an_image_s_environment_is_its_own_though_another_has_its_layers(home: Home) {
+    let alpine = home
+        .images
+        .get_tag(&ALPINE.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let (mut config, layers) = home.images.get_image(&alpine).unwrap().unwrap();
+    let mut inner = config.config().clone().unwrap_or_default();
+    let mut env = inner.env().clone().unwrap_or_default();
+    env.push("VIRTX_TEST_ENV=own".to_owned());
+    inner.set_env(Some(env));
+    config.set_config(Some(inner));
+    let image = home.images.insert_image(&config, &layers).unwrap();
+    let reference = "localhost/virtx-test/environment:1";
+    home.images
+        .insert_tag(&reference.parse().unwrap(), &image)
+        .unwrap();
+    let echo = ["sh", "-c", "echo \"[$VIRTX_TEST_ENV]\""];
+
+    let plain = home.sandbox(&small(), None).await;
+    let (a, code) = run(&plain, &echo, None).await.unwrap();
+    assert_eq!(code, 0, "{a:?}");
+    let mut args = SandboxCreateArgs::new(reference);
+    args.memory_mib = small().memory_mib;
+    let own = home.sandbox(&args, None).await;
+    let (b, code) = run(&own, &echo, None).await.unwrap();
+    assert_eq!(code, 0, "{b:?}");
+    assert_eq!((a, b), (vec!["[]".to_owned()], vec!["[own]".to_owned()]));
+    close(plain).await;
+    close(own).await;
+}
+
+/// A build's machine takes no snapshot: its root image is the step's own, and its disk is in
+/// the temp directory, no home's.
+async fn a_build_s_machine_takes_no_snapshot(home: Home) {
+    let alpine = home
+        .images
+        .get_tag(&ALPINE.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let (mut image, mut layers) = home.images.get_image(&alpine).unwrap().unwrap();
+    let spec = MachineSpec {
+        vcpus: 1,
+        ram_mib: 512,
+        gpu: false,
+        gpu_memory_mib: None,
+        network: false,
+        outward: None,
+    };
+    let started = std::time::SystemTime::now();
+    let step = virtx_core::Step::Run("echo built > /built".into());
+    virtx_uvm::build_step(
+        &home.images,
+        &mut image,
+        &mut layers,
+        &step,
+        &vm(),
+        &spec,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    // Where a snapshot taken beside its disk would be.
+    let snapshots = env::temp_dir().join("snapshots");
+    let taken: Vec<_> = std::fs::read_dir(&snapshots)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|host| {
+            std::fs::read_dir(host.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .filter(|shape| {
+            shape
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| at >= started)
+        })
+        .map(|shape| shape.path())
+        .collect();
+    assert_eq!(taken, Vec::<PathBuf>::new());
+}
+
+/// A machine has the host's clock: the first of its shape, which takes the snapshot as its agent
+/// waits, and one restored from that snapshot a second later.
+async fn a_machine_has_the_host_s_clock(home: Home) {
+    let mut args = SandboxCreateArgs::new(DEBIAN);
+    args.memory_mib = Some(1024);
+    let first = home.sandbox(&args, None).await;
+    // The snapshot older than the bound below by the time the second is restored from it.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let second = home.sandbox(&args, None).await;
+    for sandbox in [&first, &second] {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        let (lines, code) = run(sandbox, &["date", "+%s.%N"], None).await.unwrap();
+        assert_eq!(code, 0, "{lines:?}");
+        let guest: f64 = lines[0].parse().unwrap();
+        assert!(
+            guest >= before - 0.25,
+            "the guest's clock {guest:.3} is {:.3} s behind the host's",
+            before - guest
+        );
+    }
+    close(first).await;
+    close(second).await;
+}
+
+/// A restore that fails to build boots its machine in full instead, and leaves its shape's
+/// snapshot to the next machine of it.
+async fn a_restore_that_fails_boots_in_full_and_leaves_the_snapshot_to_the_next(home: Home) {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let first = home.sandbox(&small(), None).await;
+    let taken = only_entry(&only_entry(&home.root.join("snapshots")));
+    let state = std::fs::read(taken.join("state")).unwrap();
+    std::fs::write(taken.join("state"), b"no state").unwrap();
+    let failed = home.sandbox(&small(), None).await;
+    let (lines, code) = run(&failed, &["true"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    std::fs::write(taken.join("state"), &state).unwrap();
+
+    let second = home.sandbox(&small(), None).await;
+    let (lines, code) = run(&second, &["true"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    assert!(!taken.join("broken").exists());
+    assert!(taken.join("memory").exists());
+    close(first).await;
+    close(failed).await;
+    close(second).await;
+}
+
+/// A sandbox that reaches ports on local and nothing else has a network device a sandbox with
+/// no network has not: each comes up beside the other, whichever is first, restored from a
+/// snapshot of its own shape.
+async fn a_sandbox_with_ports_on_local_alone_comes_up_beside_one_with_no_network(home: Home) {
+    let none = SandboxCreateArgs {
+        network: false,
+        ..small()
+    };
+    let local = SandboxCreateArgs {
+        network: false,
+        ports: vec![PortSpec::new(9222).on(PortSide::Local)],
+        ..small()
+    };
+    let mut made = Vec::new();
+    for args in [&none, &local, &none, &local] {
+        let sandbox = home.sandbox(args, None).await;
+        let (lines, code) = run(&sandbox, &["true"], None).await.unwrap();
+        assert_eq!(code, 0, "{lines:?}");
+        made.push(sandbox);
+    }
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let shapes: Vec<_> = std::fs::read_dir(only_entry(&home.root.join("snapshots")))
+            .unwrap()
+            .map(|shape| shape.unwrap().path())
+            .collect();
+        assert_eq!(shapes.len(), 2, "{shapes:?}");
+        for shape in shapes {
+            let names: Vec<_> = std::fs::read_dir(&shape)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert!(names.contains(&"state".to_owned()), "{names:?}");
+            assert!(
+                !names.iter().any(|name| name.starts_with("restoring-")),
+                "a restore was lost: {names:?}"
+            );
+        }
+    }
+    for sandbox in made {
+        close(sandbox).await;
+    }
+}
+
+/// A shape's snapshot is taken by one machine at a time: one whose taker runs on boots without
+/// taking it, and one whose taker has ended takes it.
+async fn a_shape_s_snapshot_is_taken_by_one_machine_at_a_time(home: Home) {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let first = home.sandbox(&small(), None).await;
+    let taken = only_entry(&only_entry(&home.root.join("snapshots")));
+    std::fs::remove_dir_all(&taken).unwrap();
+    let claim = taken.with_extension("taking");
+    std::fs::create_dir(&claim).unwrap();
+    std::fs::write(claim.join("taken-by"), std::process::id().to_string()).unwrap();
+
+    let second = home.sandbox(&small(), None).await;
+    assert!(!taken.join("state").exists());
+    assert!(claim.exists());
+
+    // No pid reaches this high.
+    std::fs::write(claim.join("taken-by"), (i32::MAX - 1).to_string()).unwrap();
+    let third = home.sandbox(&small(), None).await;
+    assert!(taken.join("state").exists());
+    assert!(!claim.exists());
+    close(first).await;
+    close(second).await;
+    close(third).await;
+}
+
+/// A guest kernel replaced beside the binary is a host of its own: its machines take a snapshot
+/// of their own, and none is restored from the one the kernel before took.
+async fn a_guest_kernel_replaced_takes_a_snapshot_of_its_own(home: Home) {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let first = home.sandbox(&small(), None).await;
+    let kernel = env::current_exe().unwrap().with_file_name("libkrunfw.so.5");
+    let was = std::fs::metadata(&kernel).unwrap().modified().unwrap();
+    let file = std::fs::File::options().write(true).open(&kernel).unwrap();
+    file.set_modified(was + Duration::from_secs(1)).unwrap();
+    let second = home.sandbox(&small(), None).await;
+    file.set_modified(was).unwrap();
+    let (lines, code) = run(&second, &["true"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    let hosts = std::fs::read_dir(home.root.join("snapshots"))
+        .unwrap()
+        .count();
+    assert_eq!(hosts, 2);
+    close(first).await;
+    close(second).await;
+}
+
+/// A restore under way in a process this one may not signal -- another user's -- is not lost.
+async fn a_restore_in_another_user_s_process_is_not_lost(home: Home) {
+    // Root may signal any process.
+    #[cfg(unix)]
+    // SAFETY: only reads the process's user.
+    let root = unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    let root = false;
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || root {
+        return;
+    }
+    let first = home.sandbox(&small(), None).await;
+    let taken = only_entry(&only_entry(&home.root.join("snapshots")));
+    // Root's processes, which run on.
+    let roots: Vec<String> = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let status = std::fs::read_to_string(entry.path().join("status")).ok()?;
+            status
+                .lines()
+                .any(|line| line.starts_with("Uid:\t0\t"))
+                .then(|| pid.to_string())
+        })
+        .take(3)
+        .collect();
+    assert_eq!(roots.len(), 3, "{roots:?}");
+    for pid in &roots {
+        std::fs::File::create(taken.join(format!("restoring-{pid}"))).unwrap();
+    }
+
+    let second = home.sandbox(&small(), None).await;
+    let (lines, code) = run(&second, &["true"], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    assert!(!taken.join("broken").exists());
+    assert!(taken.join("state").exists());
+    close(first).await;
+    close(second).await;
+}
+
+/// Every file under `dir`, at any depth.
+fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walkdir(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
 /// What a sandbox syncs to its disk is flushed there: its disk mounted with barriers.
 async fn a_sandbox_s_sync_flushes_its_disk(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
@@ -2516,6 +3027,31 @@ async fn a_guest_s_kernel_boots_seeded_and_tests_none_of_its_crypto(home: Home) 
             .any(|line| line.contains("0.000000] random: crng init done")),
         "{lines:?}"
     );
+    close(sandbox).await;
+}
+
+/// An i386 ELF that is `exit(42)` through `int 0x80` and nothing else: a 32-bit program that
+/// needs no libc of an image's.
+#[cfg(target_arch = "x86_64")]
+const EXIT_42_I386: [u8; 96] = [
+    0x7f, 0x45, 0x4c, 0x46, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x54, 0x80, 0x04, 0x08, 0x34, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x04, 0x08,
+    0x00, 0x80, 0x04, 0x08, 0x60, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+    0x00, 0x10, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xbb, 0x2a, 0x00, 0x00, 0x00, 0xcd, 0x80,
+];
+
+/// A 32-bit program runs in an x86_64 guest, as the 32-bit half of Steam and of Wine does: the
+/// guest kernel takes i386 ELF.
+#[cfg(target_arch = "x86_64")]
+async fn a_32_bit_program_runs_in_an_x86_64_guest(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let octal: String = EXIT_42_I386.iter().map(|b| format!("\\{b:03o}")).collect();
+    let script =
+        format!("printf '{octal}' > /root/exit42 && chmod +x /root/exit42 && exec /root/exit42");
+    let (lines, code) = run(&sandbox, &["sh", "-c", &script], None).await.unwrap();
+    assert_eq!(code, 42, "{lines:?}");
     close(sandbox).await;
 }
 
@@ -2618,6 +3154,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
         ports: Vec::new(),
         client_ports: None,
         sandbox_disk: None,
+        snapshots: None,
     };
     let started = tokio::task::spawn_blocking(move || Machine::start(config, &vm()))
         .await
@@ -3394,18 +3931,13 @@ fn main() -> ExitCode {
     } else {
         &[ALPINE, DEBIAN]
     };
+    // Through Docker Hub's mirror, as a server with `registry_mirror` pulls: Docker Hub's own
+    // limit on anonymous pulls is per address, which a runner shares with its whole network.
     runtime.block_on(async {
-        let registry = RegistryClient::new(images.clone(), None);
+        let registry = RegistryClient::new(images.clone(), None).with_mirror(Some("mirror.gcr.io"));
         for name in pulled {
             let reference = name.parse().unwrap();
-            let (_, _, manifest) = registry.pull_manifest(&reference).await.unwrap();
-            let (_, config) = registry.pull_config(&reference, &manifest).await.unwrap();
-            let mut layers = Vec::new();
-            for descriptor in manifest.layers() {
-                let tree = registry.pull_layer(&reference, descriptor).await.unwrap();
-                layers.push(images.insert_layer(&tree).unwrap());
-            }
-            let image = images.insert_image(&config, &layers).unwrap();
+            let (_, image) = registry.pull(&reference, |_| {}).await.unwrap();
             images.insert_tag(&reference, &image).unwrap();
         }
     });
@@ -3420,12 +3952,15 @@ fn main() -> ExitCode {
     // machines it started, the descriptors they hold -- or at the host's GPU, so it runs with
     // no other test beside it.
     let mut alone = Vec::from(tests![
-        a_machine_boots_only_with_room_given_back_as_it_goes_down
+        a_machine_boots_only_with_room_given_back_as_it_goes_down,
+        // It changes the guest kernel every other machine boots.
+        a_guest_kernel_replaced_takes_a_snapshot_of_its_own,
     ]);
     #[cfg(unix)]
     alone.extend(tests![
         a_machine_s_process_leads_a_process_group_of_its_own,
-        a_machine_s_process_holds_none_of_its_starter_s_descriptors
+        a_machine_s_process_holds_none_of_its_starter_s_descriptors,
+        a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with
     ]);
     if gpu {
         alone.extend(tests![
@@ -3442,6 +3977,16 @@ fn main() -> ExitCode {
     // run does not end waiting on one.
     let mut beside = Vec::from(tests![
         a_guest_that_halts_ends_its_machine_and_its_jobs,
+        a_shape_whose_restores_do_not_come_up_boots_without_its_snapshot,
+        an_image_s_environment_is_its_own_though_another_has_its_layers,
+        a_build_s_machine_takes_no_snapshot,
+        a_machine_has_the_host_s_clock,
+        a_restore_that_fails_boots_in_full_and_leaves_the_snapshot_to_the_next,
+        a_sandbox_with_ports_on_local_alone_comes_up_beside_one_with_no_network,
+        a_shape_s_snapshot_is_taken_by_one_machine_at_a_time,
+        a_restore_in_another_user_s_process_is_not_lost,
+        a_snapshot_taken_removes_those_no_machine_here_can_restore,
+        a_machine_is_restored_from_the_snapshot_its_shape_s_first_took,
         a_command_reading_a_file_past_its_memory_again_and_again_is_not_killed,
         a_sandbox_closed_while_its_machine_stops_leaves_nothing,
         a_fork_bomb_leaves_the_sandbox_answering,
@@ -3505,11 +4050,16 @@ fn main() -> ExitCode {
     beside.extend(tests![
         a_guest_s_kernel_boots_seeded_and_tests_none_of_its_crypto
     ]);
+    // A guest is the host's architecture, and only an x86_64 one runs i386 programs.
+    #[cfg(target_arch = "x86_64")]
+    beside.extend(tests![a_32_bit_program_runs_in_an_x86_64_guest]);
     // The Windows guest kernel has no ACPI, so its guest halts rather than powers off, and is
-    // ended only once it has been silent, as one that halts.
+    // ended only once it has been silent, as one that halts. Nor has it netfilter, which
+    // libkrunfw's patch for iptables leaves out of the Windows config.
     if cfg!(not(windows)) {
         beside.extend(tests![
-            a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs
+            a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs,
+            a_sandbox_s_iptables_adds_the_rules_a_container_engine_does
         ]);
     }
     let filter = filter(env::args().skip(1));

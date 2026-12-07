@@ -24,11 +24,11 @@ from .image import (
     ImageUploadOutput,
     Recipe,
     RegistryAuth,
-    image_name,
 )
 from .job import StartedJob
+from .package import Package, PackageAccess, PackageLimits
 from .project import Project
-from .sandbox import PortSpec, Sandbox, SandboxVolume
+from .sandbox import PortSpec, Sandbox, SandboxVolume, create_args
 from .volume import Volume
 
 T = TypeVar("T")
@@ -416,6 +416,82 @@ class Client:
         output = await self._call("virtx_client_get_volume", _args(name=name))
         return Volume.from_dict(self, output)
 
+    async def list_package(self) -> list[Package]:
+        """Every package in the project."""
+        items = await self._call("virtx_client_list_package")
+        return [Package.from_dict(self, item) for item in items]
+
+    async def put_package(
+        self,
+        name: str,
+        image: str | ImageName,
+        *,
+        network: bool = True,
+        ports: Iterable[int | PortSpec] = (),
+        vcpus: int | None = None,
+        memory_mib: int | None = None,
+        disk_gib: int | None = None,
+        gpu: bool | None = None,
+        gpu_memory_mib: int | None = None,
+        volumes: Iterable[SandboxVolume | Mapping[str, Any]] = (),
+        abins: Iterable[str] = (),
+        max: Mapping[str, int] | None = None,
+        access: Iterable[PackageAccess] = (),
+        origins: Iterable[str] = (),
+        limits: PackageLimits | None = None,
+    ) -> Package:
+        """Keep the package ``name``, made or replaced in whole: each sandbox made of it made of
+        ``image`` as ``create_sandbox`` makes one with the rest, but a name, which each is given
+        as it is made. ``max`` is how large one its access let in may resize theirs, as
+        ``{"vcpus": n, "memory_mib": n, "disk_gib": n}``; ``access`` who beside the project's
+        members may make one, each a ``JwtAccess``, with which its volumes are mounted
+        read-only; ``origins`` the web pages they may do so from, and reach it from; and
+        ``limits`` how many of theirs may live at once. The image and the volumes have to be on
+        the server already."""
+        sandbox = create_args(
+            image,
+            network=network,
+            ports=ports,
+            vcpus=vcpus,
+            memory_mib=memory_mib,
+            disk_gib=disk_gib,
+            gpu=gpu,
+            gpu_memory_mib=gpu_memory_mib,
+            volumes=volumes,
+            abins=abins,
+        )
+        package = {
+            "sandbox": sandbox,
+            "max": dict(max) if max is not None else None,
+            "access": [way.to_dict() for way in access],
+            "origins": list(origins),
+            "limits": limits.to_dict() if limits is not None else None,
+        }
+        request = _args(name=name, args={k: v for k, v in package.items() if v is not None})
+        return Package.from_dict(self, await self._call("virtx_client_put_package", request))
+
+    async def get_package(self, package: str) -> Package:
+        """The package ``package`` names: by its id, or its name in the project."""
+        output = await self._call("virtx_client_get_package", _args(package=package))
+        return Package.from_dict(self, output)
+
+    async def create_package_sandbox(
+        self, package: str, *, name: str | None = None, ports: Iterable[PortSpec] = ()
+    ) -> Sandbox:
+        """Make a sandbox of the package ``package`` names, by its id or its name, named ``name``
+        where one is given, with ``ports`` on local, each ``on="local"``, beside those the
+        package gives it in the sandbox."""
+        request = _args(package=package, name=name, ports=[p.to_dict() for p in ports] or None)
+        output = await self._call("virtx_client_create_package_sandbox", request)
+        return Sandbox.from_dict(self, output)
+
+    async def list_package_sandbox(self, package: str) -> list[Sandbox]:
+        """The sandboxes made of the package ``package`` names that this client's credentials
+        made: a member's, every one; one its access let in, those of the same issuer and subject.
+        A server over stdio answers none of this."""
+        items = await self._call("virtx_client_list_package_sandbox", _args(package=package))
+        return [Sandbox.from_dict(self, item) for item in items]
+
     async def list_sandbox(self) -> list[Sandbox]:
         """Every sandbox the server holds."""
         items = await self._call("virtx_client_list_sandbox")
@@ -450,20 +526,21 @@ class Client:
 
         ``image`` has to be on the server already, pulled or built: this does not pull it, and a
         tag the server has no image by is refused with ``404``."""
-        request = _args(
-            image=image_name(image).to_dict(),
+        request = create_args(
+            image,
             name=name,
             network=network,
-            ports=[p.to_dict() if isinstance(p, PortSpec) else p for p in ports],
+            ports=ports,
             vcpus=vcpus,
             memory_mib=memory_mib,
             disk_gib=disk_gib,
             gpu=gpu,
             gpu_memory_mib=gpu_memory_mib,
-            volumes=[v.to_dict() if isinstance(v, SandboxVolume) else dict(v) for v in volumes],
-            abins=list(abins),
+            volumes=volumes,
+            abins=abins,
         )
-        return Sandbox.from_dict(self, await self._call("virtx_client_create_sandbox", request))
+        output = await self._call("virtx_client_create_sandbox", json.dumps(request).encode())
+        return Sandbox.from_dict(self, output)
 
     async def get_sandbox(self, id: str) -> Sandbox:
         """The sandbox ``id``."""

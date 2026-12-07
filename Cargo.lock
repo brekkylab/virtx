@@ -1471,7 +1471,8 @@ dependencies = [
 [[package]]
 name = "http-over-x"
 version = "0.1.0"
-source = "git+https://github.com/ailoy-co/http-over-x?rev=048f3840507eb246551e86df57da8ec013a3d030#048f3840507eb246551e86df57da8ec013a3d030"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12af71d535da400351177a1b44ede5cd0482dbd68055a0b9d4f2e3f90f3d5e1b"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -3271,6 +3272,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.151"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4004,7 +4015,7 @@ checksum = "091f1f09cfbf2a78563b562e7a949465cce1aef63b6065645188d995162f8868"
 
 [[package]]
 name = "virtx"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "futures-core",
  "libloading",
@@ -4018,21 +4029,21 @@ dependencies = [
 
 [[package]]
 name = "virtx-cabi"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "virtx-core",
 ]
 
 [[package]]
 name = "virtx-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "virtx-core",
 ]
 
 [[package]]
 name = "virtx-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4050,6 +4061,7 @@ dependencies = [
  "libc",
  "reqwest",
  "serde",
+ "serde_ignored",
  "serde_json",
  "sha2 0.10.9",
  "sse-stream",
@@ -4074,6 +4086,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "uuid",
  "virtx-core",
  "virtx-uvm",
 ]
@@ -4150,6 +4163,18 @@ dependencies = [
  "uuid",
  "virtx-core",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "virtx-web"
+version = "0.3.0"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "serde_json",
+ "virtx-core",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

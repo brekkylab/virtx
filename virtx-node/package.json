@@ -1,6 +1,6 @@
 {
   "name": "@brekkylab/virtx",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "microVM sandbox for AI agents: run commands in an isolated Linux VM from Node.js, with no Docker or daemon to set up.",
   "license": "Apache-2.0",
   "keywords": [

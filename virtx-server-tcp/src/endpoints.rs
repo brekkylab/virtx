@@ -32,8 +32,9 @@ use tokio::task::AbortHandle;
 use http_over_x::{described_type, from_body, sse::Log, sse::accepts_event_stream};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use virtx_core::{
-    DEFAULT_PROJECT, ImageBuildArgs, ImageJob, ImageJobEnd, ImageJobEntry, ImageJobKind,
-    ImagePruneOutput, ImagePullArgs, ImagePushArgs, ProjectCreateArgs, ProjectListOutputItem,
+    DEFAULT_PROJECT, ImageBuildArgs, ImageJob, ImageJobEnd, ImageJobEntry, ImageJobKind, ImageName,
+    ImagePruneOutput, ImagePullArgs, ImagePushArgs, Package, PackagePutArgs,
+    PackageSandboxCreateArgs, ProjectCreateArgs, ProjectListOutputItem,
     ProjectMemberListOutputItem, ProjectMemberSetArgs, Role, SandboxCreateArgs, SandboxExecArgs,
     SandboxExecItem, SandboxResizeArgs, SandboxSignalArgs, SandboxStdinArgs, Step,
     VolumeCreateArgs, VolumeListOutputItem, VolumeMountCreateArgs, VolumeMountListOutputItem,
@@ -47,10 +48,11 @@ use virtx_uvm::{
     UnknownSandbox, VolumeError, VolumeStore, based_on, build_step, park_after, signal_number,
 };
 
-use virtx_uvm::ProjectError;
+use virtx_uvm::{PackageStore, ProjectError, ProjectId};
 
 use crate::access::Access;
 use crate::access::Principal;
+use crate::grant::{Grant, Grants, Maker};
 use crate::project::Project;
 
 /// An image job, with the entries its log carries.
@@ -66,6 +68,8 @@ const IMAGE_JOB_KEPT: Duration = Duration::from_secs(60);
 /// What one project's requests reach: the stores, and the sandboxes and jobs its members made
 /// from them, which are theirs together.
 pub struct Home {
+    /// The project it is the home of.
+    project: ProjectId,
     images: ImageStore,
     registry: Arc<RegistryServer>,
     /// What its image jobs -- a pull, a push, a build's base -- connect to registries through.
@@ -77,6 +81,13 @@ pub struct Home {
     /// The home, under whose `sandbox/` the sandboxes keep their upper disks.
     pub root: PathBuf,
     volumes: VolumeStore,
+    packages: PackageStore,
+    /// The grant of each sandbox made of its packages: who it is given to. One is kept before
+    /// its sandbox is made, and taken away after it is removed, so that none is made without
+    /// one; one whose sandbox is gone is taken away as the home is made.
+    grants: Grants,
+    /// Held while the grants are counted toward a package's limits and one is kept.
+    granting: Arc<Mutex<()>>,
     /// The files of the volumes and sandboxes, over WebDAV.
     files: Files,
     /// This binary, as each machine is spawned.
@@ -99,19 +110,22 @@ pub struct Home {
 }
 
 impl Home {
-    /// The images in `images`, which `registry` answers for, and the volumes and the
-    /// sandboxes' upper disks under `root`, with each sandbox a server before it kept there
+    /// Project `project`'s home: the images in `images`, which `registry` answers for, and the
+    /// volumes, packages, who made each sandbox of one, and the sandboxes' upper disks under `root`, with each sandbox a server before it kept there
     /// known again, parked ([`Sandbox::kept`]). Its image jobs connect to registries on public
     /// addresses alone, through [`PublicRegistries`] with none named, unless the [`Access`] it
     /// is made for says otherwise ([`Access::through`]). `registry` is this home's alone: it is
     /// backed as the home is ([`backed_by`](Home::backed_by)). Blocking work, as knowing each
     /// sandbox again is.
     pub fn new(
+        project: ProjectId,
         images: ImageStore,
         registry: Arc<RegistryServer>,
         root: &Path,
     ) -> anyhow::Result<Home> {
         let volumes = VolumeStore::new(root)?;
+        let packages = PackageStore::new(root)?;
+        registry.keeping(packages.kept_tags());
         let vm: Vec<OsString> = vec![
             std::env::current_exe()?.into(),
             crate::serve::MACHINE_SUBCOMMAND.into(),
@@ -129,7 +143,15 @@ impl Home {
             .into_iter()
             .map(|sandbox| (sandbox.id().to_owned(), sandbox))
             .collect();
+        // Those of sandboxes whose making was cut short.
+        let grants = Grants::new(root)?;
+        for grant in grants.list()? {
+            if !Sandbox::is_under(root, &grant.sandbox) {
+                grants.take_away(&grant.sandbox)?;
+            }
+        }
         Ok(Home {
+            project,
             images,
             registry,
             registries: Arc::new(PublicRegistries::default()),
@@ -138,6 +160,9 @@ impl Home {
             files: Files::new(volumes.clone()).backed_by(backing.clone()),
             root: root.to_owned(),
             volumes,
+            packages,
+            grants,
+            granting: Arc::default(),
             vm,
             sandboxes: Mutex::new(sandboxes),
             unknown: Mutex::new(unknown),
@@ -332,6 +357,12 @@ impl Home {
         &self.images
     }
 
+    /// Delete the snapshots its machines no longer need, as [`Sandbox::sweep_snapshots`] says.
+    /// Blocking work.
+    pub fn sweep_snapshots(&self) {
+        Sandbox::sweep_snapshots(&self.root, &self.vm);
+    }
+
     /// What answers this home's `/images/oci/v2/`.
     pub fn registry(&self) -> &Arc<RegistryServer> {
         &self.registry
@@ -457,6 +488,171 @@ impl Home {
                 scope.spawn(|| sandbox.leave());
             }
         });
+    }
+
+    /// Remove sandbox `id`, its disk kept beyond this machine first, and take away its grant:
+    /// refused, and nothing removed, where the backend refuses; `404` for an id no sandbox here
+    /// has. Blocks until its machine has stopped.
+    pub async fn remove_sandbox(&self, id: &str) -> Result<(), Refused> {
+        let here = self.sandboxes.lock().unwrap().contains_key(id)
+            || self.unknown.lock().unwrap().contains_key(id);
+        if !here {
+            return Err(not_found(format!("no sandbox here has the id {id}")));
+        }
+        if let Some(backend) = self.backing.get() {
+            match backend.remove(Stored::Disk(id)).await {
+                Ok(()) | Err(Refusal::Unknown(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let unknown = self.unknown.lock().unwrap().remove(id);
+        if let Some(unknown) = unknown {
+            tokio::task::spawn_blocking(move || unknown.remove()).await?;
+        } else {
+            let removed = self.sandboxes.lock().unwrap().remove(id);
+            let removed =
+                removed.ok_or_else(|| not_found(format!("no sandbox here has the id {id}")))?;
+            tokio::task::spawn_blocking(move || removed.close()).await?;
+        }
+        let grants = self.grants.clone();
+        let taken = id.to_owned();
+        tokio::task::spawn_blocking(move || grants.take_away(&taken))
+            .await?
+            .map_err(|e| internal(format!("taking away sandbox {id}'s grant: {e}")))
+    }
+
+    /// The package `named` names here, by its id or its name: `404` where none does.
+    pub(crate) async fn package(&self, named: &str) -> Result<Package, Refused> {
+        let (packages, looked) = (self.packages.clone(), named.to_owned());
+        tokio::task::spawn_blocking(move || packages.get(&looked))
+            .await??
+            .ok_or_else(|| not_found(format!("no package here is {named}")))
+    }
+
+    /// A sandbox made of `package` by `maker`, as `args` asks, granted to them: `400`
+    /// for a name asked by one its access let in, and `429` `quota` past its limits for one.
+    /// Its grant is kept under the id it is then made under, counted with the others in one
+    /// go, so that no two makings both find the last room.
+    pub(crate) async fn make_of(
+        &self,
+        package: &Package,
+        maker: Maker,
+        args: PackageSandboxCreateArgs,
+    ) -> Result<virtx_core::Sandbox, Refused> {
+        if matches!(maker, Maker::LetIn { .. }) && args.name.is_some() {
+            return Err(invalid(
+                "name: a sandbox's name is its project's members' to give",
+            ));
+        }
+        let made = virtx_uvm::package_sandbox_args(package, args)?;
+        let max = package.max.clone().unwrap_or_default();
+        let mut grant = Grant {
+            sandbox: String::new(),
+            package: package.id.clone(),
+            maker,
+            max: SandboxResizeArgs {
+                vcpus: Some(max.vcpus.or(made.vcpus).unwrap_or(DEFAULT_VCPUS)),
+                memory_mib: Some(
+                    max.memory_mib
+                        .or(made.memory_mib)
+                        .unwrap_or(DEFAULT_MEMORY_MIB),
+                ),
+                disk_gib: Some(
+                    max.disk_gib
+                        .or(made.disk_gib)
+                        .unwrap_or(virtx_uvm::DEFAULT_DISK_GIB),
+                ),
+            },
+            origins: package.origins.clone(),
+        };
+        let (grants, granting, root) = (
+            self.grants.clone(),
+            Arc::clone(&self.granting),
+            self.root.clone(),
+        );
+        let (limits, name) = (package.limits.unwrap_or_default(), package.name.clone());
+        let id = tokio::task::spawn_blocking(move || {
+            let _granting = granting.lock().unwrap();
+            let kept = grants
+                .list()
+                .map_err(|e| internal(format!("reading the grants: {e}")))?;
+            // A member counts toward none of the package's limits.
+            if let Some(subject) = grant.maker.subject() {
+                let of = (kept.iter())
+                    .filter(|kept| kept.package == grant.package)
+                    .filter_map(|kept| kept.maker.subject());
+                let (all, theirs) = of.fold((0, 0), |(all, theirs), of| {
+                    (all + 1, theirs + u32::from(of == subject))
+                });
+                if limits.sandboxes.is_some_and(|most| all >= most)
+                    || limits.per_subject.is_some_and(|most| theirs >= most)
+                {
+                    return Err(refused(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "quota",
+                        format!("package {name} has as many sandboxes as its limits let it"),
+                    )
+                    .with("reason", "sandboxes"));
+                }
+            }
+            grant.sandbox =
+                Sandbox::free_id(&root, |id| kept.iter().any(|kept| kept.sandbox == id));
+            grants
+                .keep(&grant)
+                .map_err(|e| internal(format!("keeping the sandbox's grant: {e}")))?;
+            Ok(grant.sandbox)
+        })
+        .await??;
+        let made = self.create(made, Some(&id)).await;
+        if made.is_err() {
+            let grants = self.grants.clone();
+            let taken = id.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || grants.take_away(&taken)).await? {
+                eprintln!("taking away the grant of sandbox {id}, not made: {e}");
+            }
+        }
+        made
+    }
+
+    /// The sandboxes made of `package` that `maker` made, as `GET /sandboxes/` answers each, by
+    /// id: for one its access let in, those of the same issuer and subject; for a member, every
+    /// one.
+    pub(crate) async fn made_of(
+        &self,
+        package: &Package,
+        maker: &Maker,
+    ) -> Result<Vec<virtx_core::Sandbox>, Refused> {
+        let grants = self.grants().await?;
+        let theirs = |grant: &Grant| match maker {
+            Maker::Member { .. } => true,
+            Maker::LetIn { .. } => grant.maker.subject() == maker.subject(),
+        };
+        let sandboxes = self.sandboxes.lock().unwrap();
+        let unknown = self.unknown.lock().unwrap();
+        let answer = |grant: &Grant| match sandboxes.get(&grant.sandbox) {
+            Some(held) => Some(held.answer()),
+            None => unknown.get(&grant.sandbox).map(UnknownSandbox::answer),
+        };
+        Ok((grants.iter())
+            .filter(|grant| grant.package == package.id && theirs(grant))
+            .filter_map(answer)
+            .collect())
+    }
+
+    /// The grant of each sandbox made of a package here, by the sandbox's id.
+    async fn grants(&self) -> Result<Vec<Grant>, Refused> {
+        let grants = self.grants.clone();
+        tokio::task::spawn_blocking(move || grants.list())
+            .await?
+            .map_err(|e| internal(format!("reading the grants: {e}")))
+    }
+
+    /// The grant of sandbox `id`, if it was made of a package here.
+    pub(crate) async fn grant(&self, id: &str) -> Result<Option<Grant>, Refused> {
+        let (grants, id) = (self.grants.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || grants.find(&id))
+            .await?
+            .map_err(|e| internal(format!("reading a grant: {e}")))
     }
 
     /// The sandbox `id`: refused `409`, `ended`, for one not known again, which takes only its
@@ -652,6 +848,11 @@ pub fn router() -> Router {
         )
         .route("/sandboxes/{id}/jobs/{job}/stdin", post(sandbox_job_stdin))
         .route("/sandboxes/{id}/jobs/{job}/events", get(sandbox_job_events))
+        .route("/packages/", get(package_list))
+        .route(
+            "/packages/{package}",
+            get(package_get).put(package_put).delete(package_remove),
+        )
         .method_not_allowed_fallback(async || {
             refused(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -660,6 +861,24 @@ pub fn router() -> Router {
             )
         })
         .fallback(async || not_found("no endpoint here"))
+}
+
+/// Making a sandbox of a package, as its members or whom its access lets in: answered from the
+/// [`Access`] in its extensions, which reaches the package's home by its id with no member's
+/// token.
+pub fn package_sandboxes() -> Router {
+    Router::new()
+        .route(
+            "/packages/{package}/sandboxes/",
+            post(package_sandbox_create).get(package_sandbox_list),
+        )
+        .method_not_allowed_fallback(async || {
+            refused(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "this path takes no such method",
+            )
+        })
 }
 
 /// The projects, and their members, each request answered as its sender, from the [`Access`] in
@@ -1238,8 +1457,13 @@ async fn image_job_events(
 /// Delete what no reference and no sandbox needs, once it is too old to be what a pull, push
 /// or build in flight is putting together.
 async fn image_prune(Extension(home): Extension<Arc<Home>>) -> Answer {
-    let images = home.images.clone();
-    let pruned = tokio::task::spawn_blocking(move || images.prune(PRUNE_GRACE)).await??;
+    let pruned = tokio::task::spawn_blocking(move || {
+        let pruned = home.images.prune(PRUNE_GRACE);
+        // A snapshot of an image pruned is restored from no more.
+        Sandbox::sweep_snapshots(&home.root, &home.vm);
+        pruned
+    })
+    .await??;
     Ok(json(&ImagePruneOutput {
         images: pruned.images.iter().map(Digest::to_string).collect(),
         reclaimed: pruned.reclaimed,
@@ -1452,41 +1676,33 @@ async fn sandbox_get(
 
 /// `PATCH /sandboxes/{id}`: its vCPUs and memory from its VM's next boot on, its VM parked now
 /// if it is up and nothing uses it, and refused `409`, `in_use`, if something does; its disk
-/// grown, never shrunk, as its VM next boots, without parking it.
+/// grown, never shrunk, as its VM next boots, without parking it. To one its package's access
+/// let in, refused `403` past the package's `max` as it was when the sandbox was made.
 async fn sandbox_resize(
     Extension(home): Extension<Arc<Home>>,
+    grant: Option<Extension<Grant>>,
     Segments(id): Segments<String>,
     Whole(request): Whole,
 ) -> Answer {
     let args: SandboxResizeArgs = body(&request)?;
+    if let Some(Extension(grant)) = grant {
+        let past =
+            |asked: Option<u32>, max: Option<u32>| asked.zip(max).is_some_and(|(a, m)| a > m);
+        if past(args.vcpus.map(u32::from), grant.max.vcpus.map(u32::from))
+            || past(args.memory_mib, grant.max.memory_mib)
+            || past(args.disk_gib, grant.max.disk_gib)
+        {
+            return Err(forbidden("past the largest its grant may resize it to"));
+        }
+    }
     Ok(json(&home.sandbox(&id)?.resize(&args).await?))
 }
 
-/// Remove it, and its disk kept beyond this machine first: refused, and nothing removed, where
-/// the backend refuses.
 async fn sandbox_remove(
     Extension(home): Extension<Arc<Home>>,
     Segments(id): Segments<String>,
 ) -> Answer {
-    let here = home.sandboxes.lock().unwrap().contains_key(&id)
-        || home.unknown.lock().unwrap().contains_key(&id);
-    if !here {
-        return Err(not_found(format!("no sandbox here has the id {id}")));
-    }
-    if let Some(backend) = home.backing.get() {
-        match backend.remove(Stored::Disk(&id)).await {
-            Ok(()) | Err(Refusal::Unknown(_)) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let unknown = home.unknown.lock().unwrap().remove(&id);
-    if let Some(unknown) = unknown {
-        tokio::task::spawn_blocking(move || unknown.remove()).await?;
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    let removed = home.sandboxes.lock().unwrap().remove(&id);
-    let removed = removed.ok_or_else(|| not_found(format!("no sandbox here has the id {id}")))?;
-    tokio::task::spawn_blocking(move || removed.close()).await?;
+    home.remove_sandbox(&id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1616,6 +1832,133 @@ async fn sandbox_job_events(
 }
 
 /// A name for what a client named nothing: eight hex digits for which `taken` is false.
+async fn package_list(Extension(home): Extension<Arc<Home>>) -> Answer {
+    let packages = home.packages.clone();
+    Ok(json(
+        &tokio::task::spawn_blocking(move || packages.list()).await??,
+    ))
+}
+
+/// The package `{package}` names here, by its id or its name.
+async fn package_get(
+    Extension(home): Extension<Arc<Home>>,
+    Segments(named): Segments<String>,
+) -> Answer {
+    Ok(json(&home.package(&named).await?))
+}
+
+/// `PUT /packages/{name}`: refused for an image or a volume not here, as a sandbox's `POST`
+/// is, before it is kept.
+async fn package_put(
+    Extension(home): Extension<Arc<Home>>,
+    Segments(name): Segments<String>,
+    Whole(request): Whole,
+) -> Answer {
+    let args: PackagePutArgs = body(&request)?;
+    let backend = home.backing.get();
+    // The tag is asked of once the packages hold still, as the package is kept.
+    let mut tagged = None;
+    match &args.sandbox.image {
+        ImageName::Tag { tag } => {
+            let reference = reference(tag)?;
+            if let Some(backend) = backend {
+                backend
+                    .want(virtx_uvm::backend::Wanted::Tag(&reference))
+                    .await
+                    .map_err(wanted)?;
+            }
+            tagged = Some(reference);
+        }
+        ImageName::Digest { digest } => {
+            let digest: Digest = digest
+                .parse()
+                .map_err(|e| invalid(format!("sandbox: image: {digest}: {e}")))?;
+            if let Some(backend) = backend {
+                backend
+                    .want(virtx_uvm::backend::Wanted::Image(&digest))
+                    .await
+                    .map_err(wanted)?;
+            }
+            let digest = home.images.get_image_origin(&digest)?.unwrap_or(digest);
+            if home.images.get_image(&digest)?.is_none() {
+                return Err(not_found(format!("no image here is {digest}")));
+            }
+        }
+    }
+    for asked in &args.sandbox.volumes {
+        bring_up(&home, &asked.volume).await?;
+        home.volumes.open(&asked.volume)?;
+    }
+    let (packages, images, vm, project) = (
+        home.packages.clone(),
+        home.images.clone(),
+        home.vm.clone(),
+        home.project,
+    );
+    let put = move || -> Result<_, Refused> {
+        let steady = packages.steady();
+        if let Some(tag) = tagged
+            && images.get_tag(&tag)?.is_none()
+        {
+            return Err(not_found(format!(
+                "no image here is tagged {tag}: pull it first"
+            )));
+        }
+        Ok(steady.put(&name, args, &vm, || {
+            format!("{project}.{}", uuid::Uuid::new_v4().simple())
+        })?)
+    };
+    let (package, made) = tokio::task::spawn_blocking(put).await??;
+    Ok(match made {
+        true => created(format!("/packages/{}", package.id), &package),
+        false => json(&package),
+    })
+}
+
+/// What a backend failing to bring an image here is answered: with no word of why, which can
+/// name what the backend runs on, and logged.
+fn wanted(e: anyhow::Error) -> Refused {
+    eprintln!("bringing an image from where it is kept: {e:#}");
+    internal("the image could not be brought from where it is kept")
+}
+
+/// `DELETE /packages/{package}`: the sandboxes made of it stay, with their grants.
+async fn package_remove(
+    Extension(home): Extension<Arc<Home>>,
+    Segments(named): Segments<String>,
+) -> Answer {
+    let packages = home.packages.clone();
+    let looked = named.clone();
+    match tokio::task::spawn_blocking(move || packages.remove(&looked)).await?? {
+        true => Ok(StatusCode::NO_CONTENT.into_response()),
+        false => Err(not_found(format!("no package here is {named}"))),
+    }
+}
+
+/// `POST /packages/{package}/sandboxes/`, as its member or one its access lets in, as
+/// [`Access::maker`] says.
+async fn package_sandbox_create(
+    Extension(access): Extension<Arc<Access>>,
+    Segments(named): Segments<String>,
+    headers: HeaderMap,
+    Whole(request): Whole,
+) -> Answer {
+    let (home, package, maker) = access.maker(&headers, &named).await?;
+    let args: PackageSandboxCreateArgs = body(&request)?;
+    let sandbox = home.make_of(&package, maker, args).await?;
+    Ok(created(format!("/sandboxes/{}", sandbox.id), &sandbox))
+}
+
+/// `GET /packages/{package}/sandboxes/`: those its sender made, let in as their making is.
+async fn package_sandbox_list(
+    Extension(access): Extension<Arc<Access>>,
+    Segments(named): Segments<String>,
+    headers: HeaderMap,
+) -> Answer {
+    let (home, package, maker) = access.maker(&headers, &named).await?;
+    Ok(json(&home.made_of(&package, &maker).await?))
+}
+
 fn pick(taken: impl Fn(&str) -> bool) -> String {
     loop {
         let name = format!("{:08x}", RandomState::new().build_hasher().finish() as u32);
@@ -1733,9 +2076,14 @@ fn unread_path(rejection: &axum::extract::rejection::PathRejection) -> String {
     }
 }
 
-/// `request` read as a `T`; refused naming the member that does not read and what it takes.
+/// `request` read as a `T`; refused naming the member that does not read and what it takes, or
+/// one it does not know.
 fn body<T: DeserializeOwned>(request: &Bytes) -> Result<T, Refused> {
-    from_body(request).map_err(invalid)
+    let args = from_body(request).map_err(invalid)?;
+    match virtx_core::unknown_member::<T>(request) {
+        Some(member) => Err(invalid(format!("{member}: not a member"))),
+        None => Ok(args),
+    }
 }
 
 /// `value` as a JSON body.
@@ -2180,7 +2528,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let images = ImageStore::new(root.join("images")).unwrap();
         let registry = Arc::new(RegistryServer::new(images.clone(), "/images").unwrap());
-        let home = Arc::new(Home::new(images, registry, &root).unwrap());
+        let home = Arc::new(Home::new(ProjectId::new(), images, registry, &root).unwrap());
         let started = image_job(
             &home,
             ImageJobKind::Build,
@@ -2215,6 +2563,50 @@ mod tests {
 
     /// A write its process closed its stdin under part-way is `409`, `ended`, with how much of
     /// it went in as `written`; no other refusal carries it.
+    /// A grant stands only beside its sandbox: one whose sandbox is gone is taken away as the
+    /// home is made, and one kept for a sandbox whose making then fails is taken away again.
+    #[tokio::test]
+    async fn a_grant_stands_only_beside_its_sandbox() {
+        use virtx_core::{PackagePutArgs, PackageSandboxCreateArgs};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let grants = Grants::new(root).unwrap();
+        let alice = Maker::Member {
+            user: "alice".into(),
+        };
+        grants
+            .keep(&Grant {
+                sandbox: "gone".into(),
+                package: "p".into(),
+                maker: alice.clone(),
+                max: SandboxResizeArgs::default(),
+                origins: Vec::new(),
+            })
+            .unwrap();
+        let images = ImageStore::new(root.join("images")).unwrap();
+        let registry = Arc::new(RegistryServer::new(images.clone(), "/images").unwrap());
+        let home = Home::new(ProjectId::new(), images, registry, root).unwrap();
+        assert!(
+            grants.list().unwrap().is_empty(),
+            "a grant whose sandbox is gone"
+        );
+
+        let args = PackagePutArgs::new(SandboxCreateArgs::new("app:1"));
+        let (package, _) = (home.packages.steady())
+            .put("app", args, &[], || "p".into())
+            .unwrap();
+        let made = home
+            .make_of(&package, alice, PackageSandboxCreateArgs::default())
+            .await;
+        let status = made.err().map(|refused| refused.status());
+        assert_eq!(status, Some(StatusCode::NOT_FOUND), "no image is app:1");
+        assert!(
+            grants.list().unwrap().is_empty(),
+            "the grant of a sandbox not made"
+        );
+    }
+
     #[tokio::test]
     async fn a_write_cut_part_way_says_how_much_went_in() {
         let answered = async |refusal: Refused| {

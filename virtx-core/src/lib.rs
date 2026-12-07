@@ -17,7 +17,7 @@ mod auth;
 pub mod cli;
 #[cfg(feature = "client")]
 mod client;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 mod ensure;
 mod error;
 #[cfg(feature = "ffi")]
@@ -25,27 +25,31 @@ mod ffi;
 mod files;
 mod image;
 mod log_entry;
-#[cfg(feature = "client")]
+mod package;
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 mod port_forward;
 mod project;
 mod sandbox;
+mod unknown;
 mod volume;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 mod warning;
 
 pub use auth::Auth;
 #[cfg(feature = "client")]
 pub use client::Client;
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 pub use ensure::{cache_root, ensure_virtx};
 pub use error::Source;
 #[cfg(feature = "client")]
-pub use error::{Error, Members};
+pub use error::{Error, Failure, Members};
 pub use files::*;
 pub use image::*;
 pub use log_entry::{LogEntry, UnknownEntry};
-#[cfg(feature = "client")]
+pub use package::*;
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 pub use port_forward::{ForwardError, PortForwarder, PortForwarderArgs};
 pub use project::*;
 pub use sandbox::*;
+pub use unknown::unknown_member;
 pub use volume::*;

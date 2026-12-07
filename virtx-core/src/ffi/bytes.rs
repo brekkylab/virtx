@@ -5,44 +5,7 @@ use std::{ffi::c_int, ptr, slice};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{VIRTX_ERROR, VIRTX_OK};
-use crate::{Error, Source};
-
-/// Why a call failed, as C reads it: `{"message": "...", "source": "server"}`, `source` where
-/// it failed (`server`, `job`, `transport` or `client`), with `"status": 404` beside it when
-/// the server refused the request with that HTTP status, `"code"` the protocol's where it
-/// answered its error as the protocol does (`not_found`, `in_use`), `"written"` where that error
-/// had it, and `"body"` where the refusal had a body that was not a JSON error.
-#[derive(Debug, Serialize)]
-pub(crate) struct Failure {
-    message: String,
-    source: Source,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    written: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<String>,
-}
-
-impl From<Error> for Failure {
-    fn from(error: Error) -> Failure {
-        let status = error.status();
-        let body = match &error {
-            Error::Refusal { body, .. } => body.clone(),
-            _ => None,
-        };
-        Failure {
-            message: error.to_string(),
-            source: error.source_kind(),
-            status,
-            code: error.code().map(str::to_owned),
-            written: error.written(),
-            body,
-        }
-    }
-}
+use crate::{Error, Failure};
 
 /// Bytes this library wrote, for C to free with `virtx_bytes_free`.
 #[repr(C)]
@@ -63,13 +26,25 @@ pub unsafe extern "C" fn virtx_bytes_free(bytes: VirtxBytes) {
     }
 }
 
-/// The `len` bytes of JSON at `ptr`, read as a `T`.
-pub(crate) unsafe fn json<T: DeserializeOwned>(ptr: *const u8, len: usize) -> Result<T, Error> {
+/// The `len` bytes at `ptr`, a call's arguments as JSON; a null `ptr` is refused.
+///
+/// # Safety
+///
+/// `ptr` is null, or `len` bytes readable for `'a`.
+pub(crate) unsafe fn args<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], Error> {
     if ptr.is_null() {
         return Err(Error::Client("a JSON argument is null".into()));
     }
-    let bytes = unsafe { slice::from_raw_parts(ptr, len) };
-    serde_json::from_slice(bytes).map_err(|e| Error::Client(e.to_string()))
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// The `len` bytes of JSON at `ptr`, read as a `T`.
+///
+/// # Safety
+///
+/// As [`args`].
+pub(crate) unsafe fn json<T: DeserializeOwned>(ptr: *const u8, len: usize) -> Result<T, Error> {
+    crate::client::read(unsafe { args(ptr, len) }?)
 }
 
 /// `output` as a status, and its JSON or its error's.

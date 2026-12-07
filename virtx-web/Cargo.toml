@@ -1,0 +1,22 @@
+[package]
+name = "virtx-web"
+version = "0.3.0"
+edition = "2024"
+description = "virtx-core's client in a browser: its calls by name exported to JavaScript, which the web package's classes call."
+license = "Apache-2.0"
+repository = "https://github.com/brekkylab/virtx"
+homepage = "https://virtx.sh"
+publish = false
+
+[lib]
+name = "virtx_web"
+crate-type = ["cdylib"]
+
+# Built for `wasm32-unknown-unknown` alone; on any other target the crate is empty.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+virtx-core = { path = "../virtx-core", default-features = false, features = ["client"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+js-sys = "0.3"
+serde_json = "1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"

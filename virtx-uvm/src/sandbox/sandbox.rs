@@ -43,6 +43,9 @@ const MAX_DISK_GIB: u32 = 1024;
 /// The directory under a server's root its sandboxes keep what they make on the host in.
 const SANDBOX: &str = "sandbox";
 
+/// Under a home, where its machines keep the snapshots they are restored from.
+const SNAPSHOTS: &str = "snapshots";
+
 /// The directory beside the server's program its own programs for `/abin` are in, where each
 /// one's `SKILL.md` is in that, and where what each one installs beside itself is: under
 /// `install/<name>/`, at the paths it has in `/abin`.
@@ -243,52 +246,16 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
-    /// Boot a sandbox as `args` asks, of what `images` and `volumes` hold, writing over its
-    /// image to an upper disk it makes under `root`, by running `vm` as its machine's process
-    /// (see [`Machine::start`]). Its machine is stopped once the sandbox has been in use by
-    /// nothing for `park_after`.
-    ///
-    /// It is made under `id` where one is given -- letters, digits, `_` and `-`, the first a
-    /// letter or digit, 64 at most -- and refused [`Exists`](Error::Exists) for one a sandbox
-    /// under `root` has, has made or keeps; under an id it picks otherwise.
-    ///
-    /// `kept`, it is kept past this process: its record is written once it has booted, and a
-    /// making cut short before then leaves nothing. Otherwise it goes with this process.
-    ///
-    /// Where `backing` has a backend, its image is [wanted](crate::StorageBackend::want) and its
-    /// volumes [brought up](crate::StorageBackend::bring_up) before it is made, and its disk is
-    /// [made](crate::StorageBackend::made) there before its machine first boots -- and removed
-    /// from there again where its making fails after.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create(
-        images: &ImageStore,
-        root: &Path,
-        volumes: &VolumeStore,
-        args: &SandboxCreateArgs,
-        vm: Vec<OsString>,
-        park_after: Option<Duration>,
-        id: Option<&str>,
-        kept: bool,
-        backing: &Backing,
-    ) -> Result<Arc<Sandbox>, Error> {
-        // What can be refused without starting anything, first.
+    /// Refuse `args` where a sandbox cannot be made of them whatever is here: what
+    /// [`create`](Sandbox::create) refuses before it starts anything, but for its image and
+    /// volumes, which it looks for. `vm` is the program its machines run as, beside which its
+    /// abins are.
+    pub fn check(args: &SandboxCreateArgs, vm: &[OsString]) -> Result<(), Error> {
         if let Some(name) = args.name.as_deref().filter(|name| !crate::is_name(name)) {
             return Err(Error::Invalid(format!(
                 "name: {name:?} is not a sandbox's name: letters, digits, '.', '_' and '-', not \
                  starting with '.' or '-', 128 at most"
             )));
-        }
-        if let Some(id) = id {
-            if !is_id(id) {
-                return Err(Error::Invalid(format!(
-                    "id: {id:?} is not a sandbox's id: letters, digits, '_' and '-', the first a \
-                     letter or digit, 64 at most"
-                )));
-            }
-            let dir = root.join(SANDBOX);
-            if dir.join(format!("{id}.ext4")).exists() || Record::path(&dir, id).exists() {
-                return Err(exists(id));
-            }
         }
         let mut given = HashSet::new();
         if let Some(spec) =
@@ -362,6 +329,63 @@ impl Sandbox {
                 )));
             }
         }
+
+        Ok(())
+    }
+
+    /// Whether a sandbox under `root` has, has made or keeps `id`: its disk or its record is
+    /// there.
+    pub fn is_under(root: &Path, id: &str) -> bool {
+        let dir = root.join(SANDBOX);
+        dir.join(format!("{id}.ext4")).exists() || Record::path(&dir, id).exists()
+    }
+
+    /// An id for a sandbox to be [made](Sandbox::create) under, as one is picked: none under
+    /// `root` has it, nor is it `taken`.
+    pub fn free_id(root: &Path, taken: impl Fn(&str) -> bool) -> String {
+        pick(|id| Sandbox::is_under(root, id) || taken(id))
+    }
+
+    /// Boot a sandbox as `args` asks, of what `images` and `volumes` hold, writing over its
+    /// image to an upper disk it makes under `root`, by running `vm` as its machine's process
+    /// (see [`Machine::start`]). Its machine is stopped once the sandbox has been in use by
+    /// nothing for `park_after`.
+    ///
+    /// It is made under `id` where one is given -- letters, digits, `_` and `-`, the first a
+    /// letter or digit, 64 at most -- and refused [`Exists`](Error::Exists) for one a sandbox
+    /// under `root` has, has made or keeps; under an id it picks otherwise.
+    ///
+    /// `kept`, it is kept past this process: its record is written once it has booted, and a
+    /// making cut short before then leaves nothing. Otherwise it goes with this process.
+    ///
+    /// Where `backing` has a backend, its image is [wanted](crate::StorageBackend::want) and its
+    /// volumes [brought up](crate::StorageBackend::bring_up) before it is made, and its disk is
+    /// [made](crate::StorageBackend::made) there before its machine first boots -- and removed
+    /// from there again where its making fails after.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create(
+        images: &ImageStore,
+        root: &Path,
+        volumes: &VolumeStore,
+        args: &SandboxCreateArgs,
+        vm: Vec<OsString>,
+        park_after: Option<Duration>,
+        id: Option<&str>,
+        kept: bool,
+        backing: &Backing,
+    ) -> Result<Arc<Sandbox>, Error> {
+        if let Some(id) = id {
+            if !is_id(id) {
+                return Err(Error::Invalid(format!(
+                    "id: {id:?} is not a sandbox's id: letters, digits, '_' and '-', the first a \
+                     letter or digit, 64 at most"
+                )));
+            }
+            if Sandbox::is_under(root, id) {
+                return Err(exists(id));
+            }
+        }
+        Sandbox::check(args, &vm)?;
 
         // Room for its machine before anything of it is made, held for its first boot.
         let room = crate::admit(&machine_spec(args))?;
@@ -541,6 +565,7 @@ impl Sandbox {
             client_ports: client_ports.as_ref().map(|ports| ports.relay().clone()),
             // Set as each of its machines boots ([`Sandbox::wake`]).
             sandbox_disk: None,
+            snapshots: Some(root.join(SNAPSHOTS)),
         };
         let disk_gib = args.disk_gib.unwrap_or(DEFAULT_DISK_GIB);
         let exited = record.as_ref().is_some_and(|record| record.exited);
@@ -1279,7 +1304,7 @@ impl Sandbox {
                     }
                 }
                 CtrlResp::Told(message) => crate::outward::told(&self.id, &self.root, message),
-                CtrlResp::Ready(_) | CtrlResp::Log { .. } | CtrlResp::Pong => {}
+                CtrlResp::Ready(_) | CtrlResp::Log { .. } | CtrlResp::Pong | CtrlResp::Waiting => {}
             }
         }
         // Gone, and what ran in it with it: killed, as far as anything in it can tell. Parked,
@@ -1541,6 +1566,16 @@ impl Sandbox {
     pub fn sweep(root: &Path) {
         Upper::sweep(&root.join(SANDBOX));
         Abin::sweep(&Abin::dir(root));
+    }
+
+    /// Delete the snapshots under `root` its machines, each a process of `vm`, no longer need:
+    /// those none can be restored from, those none has been restored from for a day, and the
+    /// least lately used past what a home's may hold. A snapshot taken does the same.
+    pub fn sweep_snapshots(root: &Path, vm: &[OsString]) {
+        let host = vm
+            .first()
+            .and_then(|program| crate::machine::snapshot::host(Path::new(program)));
+        crate::machine::snapshot::sweep(&root.join(SNAPSHOTS), host.as_deref());
     }
 
     /// Each sandbox kept under `root` past the process that made it or last knew it, that no

@@ -23,7 +23,9 @@
 #   build (macos-aarch64,                 guest         server, library and packages; macOS' clippy
 #     windows-x86_64)                                   too
 #   build (linux-x86_64, linux-aarch64)   guest         server, library and packages, in manylinux_2_28
+#   build (web)                           version       @brekkylab/virtx-web, for wasm32
 #   packages (each platform)              its build     the packages' smoke (`packages.yml`)
+#   packages (web)                        its build     @brekkylab/virtx-web's smoke, in Node
 #
 # macOS has no lint or tests of its own: no runner here can boot a machine on it, and the
 # machines virtx is written on are Macs.
@@ -33,7 +35,7 @@
 # Linux container, which neither macOS's runners, without Docker, nor Windows', with Windows
 # containers, can run; abin's C is cross-compiled by a shell script, and alib is built in a
 # container of each C library's image), and each platform's build, `packages-<platform>`, which
-# `packages.yml` tries and `release` attaches. A cache only ever saves time here: a miss builds
+# `packages.yml` tries and `release` attaches, and `packages-web`, which `packages (web)` tries. A cache only ever saves time here: a miss builds
 # the thing again.
 #
 # # Platforms
@@ -136,7 +138,9 @@ jobs:
           node=$(jq -r .version virtx-node/package.json)
           wrong=""
           [ "$node" = "$version" ] || wrong="$wrong virtx-node/package.json=$node"
-          for f in virtx-rs/Cargo.toml virtx-cabi/Cargo.toml virtx-py/pyproject.toml; do
+          web=$(jq -r .version virtx-web/package.json)
+          [ "$web" = "$version" ] || wrong="$wrong virtx-web/package.json=$web"
+          for f in virtx-rs/Cargo.toml virtx-cabi/Cargo.toml virtx-web/Cargo.toml virtx-py/pyproject.toml; do
             [ "$(toml "$f")" = "$version" ] || wrong="$wrong $f=$(toml "$f")"
           done
           # The `virtx-core` a published `virtx` depends on is the one released with it.
@@ -756,6 +760,70 @@ jobs:
           overwrite: true
           retention-days: 1
 
+  # `@brekkylab/virtx-web`: one package for every platform, the module built for wasm32 with the
+  # `wasm-bindgen` CLI of the crate's version in `Cargo.lock`, which `virtx-web/build.cjs` checks.
+  build-web:
+    name: build (web)
+    needs: version
+    if: inputs.full
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # cargo reads the manifests of libkrun's, rutabaga_gfx's and smoltcp's crates, which it takes
+      # by path from their submodules, whatever package it is asked for.
+      - run: git submodule update --init --depth 1 3rdparty/libkrun 3rdparty/rutabaga_gfx 3rdparty/smoltcp
+
+      - id: toolchain
+        run: |
+          echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "bindgen=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"/\1/p;}' Cargo.lock)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: build-web
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: wasm-bindgen
+        env:
+          BINDGEN: ${{ steps.toolchain.outputs.bindgen }}
+        run: |
+          [ -n "$BINDGEN" ] || { echo "::error::Cargo.lock has no wasm-bindgen"; exit 1; }
+          cargo install wasm-bindgen-cli --version "$BINDGEN" --locked
+
+      - uses: ./.github/actions/pack
+        with:
+          platform: web
+          target: wasm32-unknown-unknown
+          out: dist/release
+
+      # Nor does the module name where it was built.
+      - name: The package's module
+        run: |
+          mkdir -p "$RUNNER_TEMP/web"
+          tar -xzf dist/release/brekkylab-virtx-web-*.tgz -C "$RUNNER_TEMP/web"
+          f="$RUNNER_TEMP/web/package/pkg/virtx_web_bg.wasm"
+          for p in "$HOME" "$GITHUB_WORKSPACE"; do
+            if grep -qaF "$p" "$f"; then
+              echo "::error::$f names $p, where it was built"; fail=1
+              LC_ALL=C grep -aoE '[[:print:]]{4,}' "$f" | grep -F "$p" | head -5
+            fi
+          done
+          exit ${fail:-0}
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: packages-web
+          path: dist/release/
+          overwrite: true
+          retention-days: 1
+
   # Two callers, so each waits only for its own builds; Linux's run below the build's glibc.
   packages-native:
     name: packages (${{ matrix.release }})
@@ -794,6 +862,44 @@ jobs:
       version: ${{ needs.version.outputs.version }}
       platform: ${{ matrix.platform }}
       runner: ${{ matrix.runner }}
+
+  # `@brekkylab/virtx-web` installed from its tarball, as npm installs it from the registry
+  # (it depends on nothing), and loaded in Node.
+  packages-web:
+    name: packages (web)
+    needs: [version, build-web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: packages-web
+          path: dist/release
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+
+      - name: What the build handed on
+        working-directory: dist/release
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          ls -la
+          [ -f "brekkylab-virtx-web-$VERSION.tgz" ] || { echo "::error::no brekkylab-virtx-web-$VERSION.tgz"; exit 1; }
+          [ "$(ls | wc -l)" = 1 ] || { echo "::error::not the web package alone"; exit 1; }
+
+      - name: Install
+        run: |
+          mkdir -p "$RUNNER_TEMP/project" && cd "$RUNNER_TEMP/project"
+          echo '{"name":"project","private":true,"type":"module"}' > package.json
+          npm install "$GITHUB_WORKSPACE"/dist/release/brekkylab-virtx-web-*.tgz
+          ls node_modules/@brekkylab
+
+      - name: Smoke
+        run: cd "$RUNNER_TEMP/project" && node "$GITHUB_WORKSPACE/scripts/packages/smoke/web.mjs"
 
   # `cargo xtask test` with the servers built here: the crates' own tests, then the packages'
   # against the fixture, each booting machines, on KVM, which GitHub's Linux x86_64 runners have.

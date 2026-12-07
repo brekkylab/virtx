@@ -20,8 +20,9 @@
 #
 # A release published with GITHUB_TOKEN runs no workflow, so a person publishes it.
 #
-# Secrets: `NPM_TOKEN` (may publish `@brekkylab/virtx` and `@brekkylab/virtx-*`), `PYPI_TOKEN`
-# (for `virtx`) and `CARGO_REGISTRY_TOKEN` (may publish `virtx-core` and `virtx`).
+# Secrets: `NPM_TOKEN` (may publish `@brekkylab/virtx` and `@brekkylab/virtx-*`: the platform
+# packages and `@brekkylab/virtx-web`), `PYPI_TOKEN` (for `virtx`) and `CARGO_REGISTRY_TOKEN`
+# (may publish `virtx-core` and `virtx`).
 name: publish
 
 on:
@@ -106,15 +107,17 @@ jobs:
       - name: The release's packages
         run: cd dist && grep -E '\.(tgz|whl)$' SHA256SUMS | sha256sum --check
 
-      # Each package is the root's name or one of its platform packages, at the tag's version;
-      # the root names every platform package among them and nothing else; and each passes npm's
-      # dry run.
+      # Each package is the root's name, one of its platform packages or `-web`, at the tag's
+      # version; the root names every platform package among them and nothing else; and each
+      # passes npm's dry run.
       - name: npm packages
         run: |
           version=${TAG#v}
           name=$(jq -r .name virtx-node/package.json)
           root="./dist/brekkylab-virtx-$version.tgz"
           [ -f "$root" ] || { echo "::error::$root is not among the release's packages"; exit 1; }
+          web="./dist/brekkylab-virtx-web-$version.tgz"
+          [ -f "$web" ] || { echo "::error::$web is not among the release's packages"; exit 1; }
           packed=""
           for tgz in ./dist/*.tgz; do
             manifest=$(tar -xzOf "$tgz" package/package.json)
@@ -124,6 +127,7 @@ jobs:
               *) echo "::error::$tgz is $pkg, not $name or a platform package of it at $version"; exit 1 ;;
             esac
             [ "$tgz" != "$root" ] || [ "$pkg" = "$name@$version" ] || { echo "::error::$root is $pkg"; exit 1; }
+            [ "$tgz" != "$web" ] || [ "$pkg" = "$name-web@$version" ] || { echo "::error::$web is $pkg"; exit 1; }
             packed="$packed $pkg"
             npm publish "$tgz" --access public --dry-run
           done
@@ -134,8 +138,9 @@ jobs:
               *) echo "::error::$name names $dep, which is not among the release's packages"; exit 1 ;;
             esac
           done
+          # `-web` is a package of its own, which the root does not install.
           for pkg in $packed; do
-            [ "$pkg" = "$name@$version" ] && continue
+            case "$pkg" in "$name@$version" | "$name-web@$version") continue ;; esac
             case "$deps" in
               *" $pkg "*) ;;
               *) echo "::error::$name does not name $pkg, so npm would install it nowhere"; exit 1 ;;

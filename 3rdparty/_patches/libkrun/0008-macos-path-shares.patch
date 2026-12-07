@@ -30,10 +30,10 @@ When upstream's macOS passthrough opens files on a share without volfs.
  1 file changed, 97 insertions(+), 9 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
-index 2c54d34e..8043ce37 100644
+index 90a7465b..a7823f3c 100644
 --- a/src/devices/src/virtio/fs/macos/passthrough.rs
 +++ b/src/devices/src/virtio/fs/macos/passthrough.rs
-@@ -59,6 +59,9 @@ struct InodeData {
+@@ -61,6 +61,9 @@ struct InodeData {
      // Each guest process that maps a file keeps its own handle open, so the read-only handles of
      // an inode share one host file instead of holding one descriptor each.
      read_only_file: Mutex<Weak<RwLock<File>>>,
@@ -43,7 +43,7 @@ index 2c54d34e..8043ce37 100644
  }
  
  enum InodeHandle {
-@@ -168,6 +171,10 @@ fn einval() -> io::Error {
+@@ -170,6 +173,10 @@ fn einval() -> io::Error {
      linux_error(io::Error::from_raw_os_error(libc::EINVAL))
  }
  
@@ -54,7 +54,7 @@ index 2c54d34e..8043ce37 100644
  fn item_to_value(item: &[u8], radix: u32) -> Option<u32> {
      match std::str::from_utf8(item) {
          Ok(val) => match u32::from_str_radix(val, radix) {
-@@ -657,6 +664,12 @@ pub struct PassthroughFs {
+@@ -659,6 +666,12 @@ pub struct PassthroughFs {
      // `cfg.writeback` is true and `init` was called with `FsOptions::WRITEBACK_CACHE`.
      writeback: AtomicBool,
      announce_submounts: AtomicBool,
@@ -67,7 +67,7 @@ index 2c54d34e..8043ce37 100644
      cfg: Config,
  }
  
-@@ -689,10 +702,38 @@ impl PassthroughFs {
+@@ -701,10 +714,38 @@ impl PassthroughFs {
  
              writeback: AtomicBool::new(false),
              announce_submounts: AtomicBool::new(false),
@@ -106,7 +106,7 @@ index 2c54d34e..8043ce37 100644
      fn inode_to_handle(&self, inode: Inode, supports_fd: bool) -> io::Result<InodeHandle> {
          debug!("inode_to_handle: inode={inode}");
          let data = self
-@@ -703,8 +744,11 @@ impl PassthroughFs {
+@@ -715,8 +756,11 @@ impl PassthroughFs {
              .cloned()
              .ok_or_else(ebadf)?;
  
@@ -120,7 +120,7 @@ index 2c54d34e..8043ce37 100644
          debug!("inode_to_handle: path={}", cstr.to_string_lossy());
  
          if supports_fd {
-@@ -731,13 +775,22 @@ impl PassthroughFs {
+@@ -743,13 +787,22 @@ impl PassthroughFs {
              .cloned()
              .ok_or_else(ebadf)?;
  
@@ -150,7 +150,7 @@ index 2c54d34e..8043ce37 100644
          debug!("name_to_path: path={}", cstr.to_string_lossy());
          Ok(cstr)
      }
-@@ -1385,6 +1438,22 @@ impl FileSystem for PassthroughFs {
+@@ -1397,6 +1450,22 @@ impl FileSystem for PassthroughFs {
          };
          let st = fstat(&ctx, self.cfg.ownership(), f.as_raw_fd(), true)?;
  
@@ -173,7 +173,7 @@ index 2c54d34e..8043ce37 100644
          // Safe because this doesn't modify any memory and there is no need to check the return
          // value because this system call always succeeds. We need to clear the umask here because
          // we want the client to be able to set all the bits in the mode.
-@@ -1406,6 +1475,7 @@ impl FileSystem for PassthroughFs {
+@@ -1418,6 +1487,7 @@ impl FileSystem for PassthroughFs {
                  refcount: AtomicU64::new(2),
                  unlinked_fd: AtomicI64::new(-1),
                  read_only_file: Mutex::new(Weak::new()),
@@ -181,7 +181,7 @@ index 2c54d34e..8043ce37 100644
              }),
          );
  
-@@ -1486,9 +1556,19 @@ impl FileSystem for PassthroughFs {
+@@ -1498,9 +1568,19 @@ impl FileSystem for PassthroughFs {
          };
          let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
  
@@ -201,7 +201,7 @@ index 2c54d34e..8043ce37 100644
              data.inode
          } else {
              // There is a possible race here where 2 threads end up adding the same file
-@@ -1508,6 +1588,7 @@ impl FileSystem for PassthroughFs {
+@@ -1520,6 +1600,7 @@ impl FileSystem for PassthroughFs {
                      refcount: AtomicU64::new(1),
                      unlinked_fd: AtomicI64::new(-1),
                      read_only_file: Mutex::new(Weak::new()),
@@ -209,7 +209,7 @@ index 2c54d34e..8043ce37 100644
                  }),
              );
  
-@@ -2148,8 +2229,15 @@ impl FileSystem for PassthroughFs {
+@@ -2160,8 +2241,15 @@ impl FileSystem for PassthroughFs {
                  }
              }
  

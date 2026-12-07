@@ -1,18 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: grf53 <grf0503@gmail.com>
 Date: Thu, 5 Nov 2026 14:22:20 +0900
-Subject: windows-virtiofs: four fixes in the Windows virtio-fs passthrough, LX symlink data first
+Subject: windows-virtiofs: five fixes in the Windows virtio-fs passthrough, LX symlink data first
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 ## Why virtx needs it
 
 A Windows host could not run a Linux rootfs over virtio-fs.
-readlink answered the LX symlink's version field with its target, getxattr refused security.capability and failed every execve, symlink() needed a privilege and could not hold an absolute target, and rename left every cached inode at its old path.
+readlink answered the LX symlink's version field with its target, symlink() needed a privilege and could not hold an absolute target, and rename left every cached inode at its old path.
 A share's root could not be a mount point, and a path with forward slashes reached NtCreateFile unconverted.
 
 ## What it changes
 
-Four bugs in the Windows virtio-fs passthrough, all invisible to a CI job that
-never boots a guest. The first two are on the path every `execve` takes.
+Three bugs in the Windows virtio-fs passthrough, all invisible to a CI job that
+never boots a guest. The first is on the path every `execve` takes.
 
 - **`read_lx_symlink_by_handle` returned the reparse data from offset 8**, but
   an LX symlink's data opens with a 4-byte version field and the target follows
@@ -20,11 +23,6 @@ never boots a guest. The first two are on the path every `execve` takes.
   kernel looked that up, and the host rejected the name — surfacing in the guest
   as the unmapped Windows error 123 wearing the Linux errno of the same number,
   `ENOMEDIUM`.
-- **`getxattr` answered `EACCES` for `security.capability`**, to stop the guest
-  reading the attributes that back the emulation. But the guest kernel reads
-  that attribute itself on every `execve`, and anything other than `ENODATA`
-  there fails the exec. The macOS backend hides only its own mode-encoding
-  xattr, which is what this now does too.
 - **`symlink()` created a native NT symlink**, through
   `std::os::windows::fs::symlink_file`. That needs
   `SeCreateSymbolicLinkPrivilege`, so every guest `symlink(2)` failed with
@@ -33,10 +31,8 @@ never boots a guest. The first two are on the path every `execve` takes.
   a native symlink cannot hold `/bin/busybox`, since Windows resolves it
   against the current drive. It now writes an `IO_REPARSE_TAG_LX_SYMLINK`
   reparse point: no privilege, target stored verbatim, and the same
-  representation `read_lx_symlink_by_handle` already read. `write_override_stat` grew a
-  no-follow path with it, because the mode bits of a link belong on the link
-  and nothing on the host can resolve an LX reparse tag — a plain `fs::write`
-  to the stream fails with `ERROR_CANT_ACCESS_FILE`.
+  representation `read_lx_symlink_by_handle` already read. The link's owner and
+  mode land on the link itself, through upstream's no-follow `write_ads`.
   Upstream's `check_symlink_target`, which refuses a link whose target leaves the share, is
   taken out with it: that guards a native symlink, which Windows follows, and an LX one the
   host follows nowhere, whatever it names.
@@ -53,10 +49,6 @@ never boots a guest. The first two are on the path every `execve` takes.
   path of every package install; `MultikeyBTreeMap` gained a `values()` to
   walk the subtree with.
 
-`setattr` still follows a symlink when it touches the emulation's streams, so
-`lchown` on one fails and `apk` reports `failed to preserve <file>: owner`.
-Ownership is uniformly root here and the install completes, so it is a wart
-rather than a blocker.
 Two more, found the first time a machine was given shares rather than a bare
 guest. Both stop a machine before it has a guest to report from, and neither
 error says what it is about.
@@ -130,8 +122,8 @@ Each fix when upstream has it.
 Upstream has no Windows job that boots a guest, which is what finds these.
 ---
  src/devices/src/virtio/fs/multikey.rs         |   5 +
- .../src/virtio/fs/windows/passthrough.rs      | 367 +++++++++++-------
- 2 files changed, 221 insertions(+), 151 deletions(-)
+ .../src/virtio/fs/windows/passthrough.rs      | 292 ++++++++++--------
+ 2 files changed, 160 insertions(+), 137 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/multikey.rs b/src/devices/src/virtio/fs/multikey.rs
 index e6d0bdaf..558b5f48 100644
@@ -150,10 +142,10 @@ index e6d0bdaf..558b5f48 100644
      ///
      /// The key may be any borrowed form of `K1``, but the ordering on the borrowed form must match
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index 35c84deb..e30e9a7b 100644
+index 116fb326..baf07965 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
-@@ -42,7 +42,7 @@ use windows_sys::Win32::Storage::FileSystem::{
+@@ -43,7 +43,7 @@ use windows_sys::Win32::Storage::FileSystem::{
      SetFileInformationByHandle,
  };
  use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
@@ -162,7 +154,7 @@ index 35c84deb..e30e9a7b 100644
  use windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS;
  use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
  
-@@ -52,7 +52,7 @@ use super::super::super::bindings::{
+@@ -53,7 +53,7 @@ use super::super::super::bindings::{
      self, LINUX_O_APPEND, LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_EXCL, LINUX_O_NOFOLLOW,
      LINUX_O_TRUNC, LINUX_RENAME_EXCHANGE, LINUX_RENAME_NOREPLACE,
  };
@@ -171,7 +163,7 @@ index 35c84deb..e30e9a7b 100644
  use super::super::filesystem::*;
  use super::super::fuse;
  use super::super::multikey::MultikeyBTreeMap;
-@@ -69,6 +69,8 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+@@ -70,6 +70,8 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
  const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
  // IO_STATUS_BLOCK.Information after NtCreateFile made a new file.
  const FILE_CREATED: usize = 2;
@@ -180,7 +172,7 @@ index 35c84deb..e30e9a7b 100644
  
  const S_ISUID: u32 = 0o04_000;
  const S_IXGRP: u32 = 0o00_010;
-@@ -108,9 +110,21 @@ impl Drop for HandleGuard {
+@@ -109,9 +111,21 @@ impl Drop for HandleGuard {
  
  /// Convert a Win32 path to an NT object-manager path (`\??\C:\...`) as a
  /// null-terminated wide string.
@@ -204,7 +196,7 @@ index 35c84deb..e30e9a7b 100644
  
      // Already has \\?\ prefix convert to \??\
      if path_wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
-@@ -286,29 +300,6 @@ fn child_path(parent: &Path, name: &CStr) -> io::Result<PathBuf> {
+@@ -311,29 +325,6 @@ fn child_path(parent: &Path, name: &CStr) -> io::Result<PathBuf> {
      Ok(parent.join(cstr_to_path(name)))
  }
  
@@ -234,7 +226,7 @@ index 35c84deb..e30e9a7b 100644
  const FILETIME_UNIX_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
  const FILETIME_TICKS_PER_SEC: i64 = 10_000_000;
  const FILETIME_NSEC_PER_TICK: i64 = 100;
-@@ -581,15 +572,91 @@ fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
+@@ -606,15 +597,91 @@ fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
      }
  
      let data_len = u16::from_le_bytes(buffer[4..6].try_into().unwrap()) as usize;
@@ -329,120 +321,7 @@ index 35c84deb..e30e9a7b 100644
  }
  
  // ADS-backed override_stat helpers  (uid:gid:0mode)
-@@ -622,10 +689,13 @@ fn parse_override_stat(buf: &[u8]) -> io::Result<(Option<u32>, Option<u32>, Opti
-     Ok((uid, gid, mode))
- }
- 
-+/// `symlink` selects a no-follow write, for the one caller whose target is a
-+/// symlink -- the mode bits of a link have to live on the link.
- fn write_override_stat(
-     path: &Path,
-     owner: Option<(u32, u32)>,
-     mode: Option<u32>,
-+    symlink: bool,
- ) -> io::Result<()> {
-     let buf = if is_valid_owner(owner)
-         && let Some(m) = mode
-@@ -662,7 +732,11 @@ fn write_override_stat(
-     };
- 
-     let ads = ads_stream_path(path, OVERRIDE_STAT_STREAM);
--    fs::write(&ads, buf.as_bytes()).map_err(win_err_to_linux)
-+    if symlink {
-+        write_ads_nofollow(&ads, buf.as_bytes())
-+    } else {
-+        fs::write(&ads, buf.as_bytes()).map_err(win_err_to_linux)
-+    }
- }
- 
- fn is_valid_owner(owner: Option<(u32, u32)>) -> bool {
-@@ -754,6 +828,46 @@ fn write_ads_by_handle(file_handle: HANDLE, stream_suffix: &str, data: &[u8]) ->
-     }
- }
- 
-+/// Write an alternate data stream without following a reparse point, so the
-+/// stream lands on a symlink itself rather than on whatever it names.
-+///
-+/// `fs::write` cannot do this for an LX symlink at all: the system has no idea
-+/// how to resolve that reparse tag, so opening the stream path through Win32
-+/// fails with ERROR_CANT_ACCESS_FILE rather than reaching the target.
-+fn write_ads_nofollow(ads: &Path, data: &[u8]) -> io::Result<()> {
-+    let handle = open_handle(
-+        ads,
-+        &OpenFlags {
-+            desired_access: GENERIC_WRITE,
-+            create_disposition: FILE_OVERWRITE_IF,
-+            create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
-+        },
-+    )
-+    .map_err(win_err_to_linux)?;
-+
-+    let mut iosb: IO_STATUS_BLOCK = unsafe { mem::zeroed() };
-+    let status = unsafe {
-+        NtWriteFile(
-+            handle,
-+            std::ptr::null_mut(),
-+            None,
-+            std::ptr::null(),
-+            &mut iosb,
-+            data.as_ptr() as *const core::ffi::c_void,
-+            data.len() as u32,
-+            std::ptr::null(),
-+            std::ptr::null(),
-+        )
-+    };
-+    unsafe { CloseHandle(handle) };
-+
-+    if status >= 0 {
-+        Ok(())
-+    } else {
-+        Err(nt_status_to_io_error(status))
-+    }
-+}
-+
- /// Store a security context as an ADS named after `secctx.name`.
- /// When `symlink` is true, opens with `FILE_OPEN_REPARSE_POINT` so the
- /// ADS is placed on the symlink itself rather than following to the target.
-@@ -762,37 +876,7 @@ fn write_secctx(path: &Path, secctx: SecContext, symlink: bool) -> io::Result<()
-     let ads = ads_stream_path(path, &stream_name);
- 
-     if symlink {
--        let h = open_handle(
--            &ads,
--            &OpenFlags {
--                desired_access: GENERIC_WRITE,
--                create_disposition: FILE_OVERWRITE_IF,
--                create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
--            },
--        )
--        .map_err(win_err_to_linux)?;
--
--        let mut iosb: IO_STATUS_BLOCK = unsafe { mem::zeroed() };
--        let status = unsafe {
--            NtWriteFile(
--                h,
--                std::ptr::null_mut(),
--                None,
--                std::ptr::null(),
--                &mut iosb,
--                secctx.secctx.as_ptr() as *const core::ffi::c_void,
--                secctx.secctx.len() as u32,
--                std::ptr::null(),
--                std::ptr::null(),
--            )
--        };
--        unsafe { CloseHandle(h) };
--
--        if status >= 0 {
--            Ok(())
--        } else {
--            Err(nt_status_to_io_error(status))
--        }
-+        write_ads_nofollow(&ads, &secctx.secctx)
-     } else {
-         fs::write(&ads, &secctx.secctx).map_err(win_err_to_linux)
-     }
-@@ -1156,29 +1240,31 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
+@@ -1171,29 +1238,31 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
  }
  
  /// Validate that a path is not a reparse point (symlink / junction) before use.
@@ -492,7 +371,7 @@ index 35c84deb..e30e9a7b 100644
  }
  
  /// Set file attributes together with access and modification times in a
-@@ -1348,6 +1434,31 @@ impl PassthroughFs {
+@@ -1363,6 +1432,31 @@ impl PassthroughFs {
          Ok(self.inode_data(inode)?.get_path())
      }
  
@@ -524,30 +403,12 @@ index 35c84deb..e30e9a7b 100644
      fn do_lookup(&self, ctx: &Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
          let name_bytes = name.to_bytes();
          if name_bytes == b"." {
-@@ -1595,7 +1706,7 @@ impl PassthroughFs {
-             if let Ok((_, _, Some(mode))) = read_override_stat(&path) {
-                 let new_mode = clear_suid_sgid(mode);
-                 if new_mode != mode
--                    && let Err(e) = write_override_stat(&path, None, Some(new_mode))
-+                    && let Err(e) = write_override_stat(&path, None, Some(new_mode), false)
-                 {
-                     error!("clear suid/sgid for inode {inode}: {e}");
-                 }
-@@ -2209,7 +2320,7 @@ impl FileSystem for PassthroughFs {
-                             current_uid.unwrap_or(u32::MAX),
-                             current_gid.unwrap_or(u32::MAX),
-                         );
--                        write_override_stat(&path, Some(owner_param), current_mode)?;
-+                        write_override_stat(&path, Some(owner_param), current_mode, false)?;
-                     }
- 
-                     // The stream now holds these values, so the reply can
-@@ -2397,18 +2508,11 @@ impl FileSystem for PassthroughFs {
+@@ -2412,18 +2506,11 @@ impl FileSystem for PassthroughFs {
      ) -> io::Result<Entry> {
          let parent_path = self.inode_path(parent)?;
          let link_path = child_path(parent_path.as_path(), name)?;
 -        let depth = parent_path
--            .strip_prefix(&self.cfg.root_dir)
+-            .strip_prefix(self.inode_path(fuse::ROOT_ID)?.as_path())
 -            .map_or(0, |below| below.components().count());
 -        check_symlink_target(linkname, depth)?;
 -        let target = cstr_to_path(linkname);
@@ -566,15 +427,7 @@ index 35c84deb..e30e9a7b 100644
  
          if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
              if let Some(secctx) = extensions.secctx {
-@@ -2419,6 +2523,7 @@ impl FileSystem for PassthroughFs {
-                 &link_path,
-                 Some((ctx.uid, ctx.gid)),
-                 Some(S_IFLNK as u32 | 0o777),
-+                true,
-             )?;
-         }
- 
-@@ -2550,6 +2655,9 @@ impl FileSystem for PassthroughFs {
+@@ -2565,6 +2652,9 @@ impl FileSystem for PassthroughFs {
                  return Err(win_err_to_linux(e));
              }
              fs::rename(&tmp, &old_path).map_err(win_err_to_linux)?;
@@ -584,7 +437,7 @@ index 35c84deb..e30e9a7b 100644
              return Ok(());
          }
  
-@@ -2565,10 +2673,13 @@ impl FileSystem for PassthroughFs {
+@@ -2580,10 +2670,13 @@ impl FileSystem for PassthroughFs {
              if res == 0 {
                  return Err(win_err_to_linux(io::Error::last_os_error()));
              }
@@ -599,35 +452,7 @@ index 35c84deb..e30e9a7b 100644
      }
  
      fn link(
-@@ -2751,7 +2862,7 @@ impl FileSystem for PassthroughFs {
-                 let new_mode = clear_suid_sgid(mode);
-                 if new_mode != mode {
-                     // Update mode in xattr (ADS)
--                    if let Err(err) = write_override_stat(&path, None, Some(new_mode)) {
-+                    if let Err(err) = write_override_stat(&path, None, Some(new_mode), false) {
-                         error!("Couldn't clear suid/sgid for inode {inode}: {err}");
-                     }
-                 }
-@@ -2912,9 +3023,15 @@ impl FileSystem for PassthroughFs {
- 
-         check_xattr_name(name)?;
- 
--        // Prevent the guest from reading them directly.
--        // The guest should only see these values through standard stat calls, not raw getxattr queries
--        if is_reserved_xattr(name.to_bytes()) {
-+        // Prevent the guest from reading this one directly. The guest should
-+        // only see these values through standard stat calls, not raw getxattr
-+        // queries. `security.capability` is deliberately not hidden: the guest
-+        // kernel reads it on every execve, and an error other than ENODATA
-+        // there fails the exec.
-+        if name
-+            .to_bytes()
-+            .eq_ignore_ascii_case(b"user.containers.override_stat")
-+        {
-             return Err(io::Error::from_raw_os_error(linux_errno_raw(libc::EACCES)));
-         }
- 
-@@ -3259,38 +3376,6 @@ mod tests {
+@@ -3282,38 +3375,6 @@ mod tests {
          assert!(check_name(c"a").is_ok());
      }
  
@@ -666,7 +491,7 @@ index 35c84deb..e30e9a7b 100644
      #[test]
      fn a_lookup_stays_within_the_shared_directory() {
          let share = Share::new("lookup");
-@@ -3348,26 +3433,6 @@ mod tests {
+@@ -3371,46 +3432,6 @@ mod tests {
          assert_eq!(fs::read(&share.outside).unwrap(), b"host");
      }
  
@@ -690,6 +515,38 @@ index 35c84deb..e30e9a7b 100644
 -        }
 -    }
 -
+-    #[test]
+-    fn a_symlink_below_the_shared_root_may_name_an_entry_of_the_root() {
+-        let share = Share::new("symlink-up");
+-        fs::write(share.root.join("top"), b"top").unwrap();
+-        let cfg = Config {
+-            root_dir: share.root.to_str().unwrap().to_owned(),
+-            semantics: PermissionSemantics::LinuxSimplified,
+-            ..Default::default()
+-        };
+-        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+-        fs.init(FsOptions::empty()).unwrap();
+-        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+-
+-        fs.symlink(CTX, c"../top", sub, c"up", Extensions::default())
+-            .unwrap();
+-
+-        let made = fs::symlink_metadata(share.root.join("sub").join("up")).unwrap();
+-        assert!(made.file_type().is_symlink());
+-    }
+-
      #[test]
      fn an_xattr_name_that_is_not_one_stream_is_refused() {
          for name in [
+@@ -3745,10 +3766,7 @@ mod tests {
+             .unwrap();
+ 
+         assert_eq!(link.attr.st_mode & libc::S_IFMT as u32, S_IFLNK as u32);
+-        assert_eq!(
+-            fs::read_link(share.root.join("sub").join("up")).unwrap(),
+-            Path::new("..")
+-        );
++        assert_eq!(fs.readlink(CTX, link.inode).unwrap(), b"..");
+     }
+ 
+     #[test]

@@ -2889,7 +2889,7 @@ async fn a_guest_kernel_replaced_takes_a_snapshot_of_its_own(home: Home) {
         return;
     }
     let first = home.sandbox(&small(), None).await;
-    let kernel = env::current_exe().unwrap().with_file_name("libkrunfw.so.5");
+    let kernel = env::current_exe().unwrap().with_file_name("libkrunfw.so.6");
     let was = std::fs::metadata(&kernel).unwrap().modified().unwrap();
     let file = std::fs::File::options().write(true).open(&kernel).unwrap();
     file.set_modified(was + Duration::from_secs(1)).unwrap();
@@ -3010,16 +3010,10 @@ async fn a_guest_whose_memory_reaches_past_4_gib_sets_aside_no_bounce_buffer(hom
 }
 
 #[cfg(target_arch = "aarch64")]
-async fn a_guest_s_kernel_boots_seeded_and_tests_none_of_its_crypto(home: Home) {
+async fn a_guest_s_kernel_boots_seeded(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let (lines, code) = run(&sandbox, &["dmesg"], None).await.unwrap();
     assert_eq!(code, 0, "{lines:?}");
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("self-tests disabled")),
-        "{lines:?}"
-    );
     // Seeded by the device tree, before the kernel's clock starts.
     assert!(
         lines
@@ -4045,11 +4039,9 @@ fn main() -> ExitCode {
         of_two_conditional_writes_to_one_file_in_a_sandbox_one_lands,
         of_two_conditional_writes_to_a_mounted_volume_s_file_one_lands,
     ]);
-    // The x86_64 kernels are built without those tests, and seeded by their CPU.
+    // The x86_64 kernels are seeded by their CPU.
     #[cfg(target_arch = "aarch64")]
-    beside.extend(tests![
-        a_guest_s_kernel_boots_seeded_and_tests_none_of_its_crypto
-    ]);
+    beside.extend(tests![a_guest_s_kernel_boots_seeded]);
     // A guest is the host's architecture, and only an x86_64 one runs i386 programs.
     #[cfg(target_arch = "x86_64")]
     beside.extend(tests![a_32_bit_program_runs_in_an_x86_64_guest]);

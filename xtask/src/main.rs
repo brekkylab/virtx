@@ -988,7 +988,7 @@ fn ready(exe: &Path) -> anyhow::Result<()> {
     // One from another tag or other patches would boot, and fail only what they change.
     ensure!(
         kernel_is_current()?,
-        "{} is not built from this checkout's libkrunfw tag and patches -- run `cargo xtask build kernel`",
+        "{} is not built from this checkout's libkrunfw tag, kernel commit and patches -- run `cargo xtask build kernel`",
         kernel.display()
     );
     let dir = exe
@@ -1175,7 +1175,7 @@ fn alib_dir() -> PathBuf {
 /// Where the guest kernel is built to, and what it is called there.
 ///
 /// One directory under `build/`, like everything else this repository compiles, and the
-/// name is the platform's: `libkrunfw.dll`, `libkrunfw.5.dylib`, `libkrunfw.so.5` -- the
+/// name is the platform's: `libkrunfw.dll`, `libkrunfw.6.dylib`, `libkrunfw.so.6` -- the
 /// soname libkrun opens, which `build-libkrunfw.sh` renames the built file to. The Linux
 /// name carries the ABI version, so this answers with whatever is there rather than with
 /// a name it worked out.

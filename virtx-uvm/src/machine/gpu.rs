@@ -54,7 +54,8 @@ use super::{Error, Result};
 /// The window, and the heaps, when a session names no size: libkrun's own default.
 const DEFAULT_WINDOW: u64 = 8 << 30;
 
-/// A headless virtio-gpu device carrying venus, whose memory is `memory_mib` or [`DEFAULT_WINDOW`] -- see the module doc.
+/// A headless virtio-gpu device carrying venus, whose memory is `memory_mib` or
+/// [`DEFAULT_WINDOW`] -- see the module doc.
 pub(crate) fn device(memory_mib: Option<u32>) -> Result<GpuDevice> {
     let window = memory_mib.map_or(DEFAULT_WINDOW, |mib| u64::from(mib) << 20);
     // SAFETY: nothing else runs yet -- libkrun starts its threads, and virglrenderer its

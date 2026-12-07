@@ -55,7 +55,8 @@ LIBKRUNFW_TAG="${LIBKRUNFW_TAG:-v6.0.0}"
 # The kernel's source, a commit of libkrun/linux. The tag's Makefile fetches the head of a
 # branch (`libkrunfw-linux-7.3.x`), which moves, so the tag alone does not name a kernel;
 # this is the head that branch had when the tag was cut, given to make in place of the
-# branch's tarball.
+# branch's tarball. Upstream tags such a commit (`v5.6.4-6.12.115` for 6.12) only later, and
+# until then a force-push to the branch can take this one from GitHub's archives.
 LIBKRUNFW_KERNEL="${LIBKRUNFW_KERNEL:-68236f25ff94d308744506a41071f9e5bea49e88}"
 KERNEL_ARGS="KERNEL_REMOTE=https://github.com/libkrun/linux/archive/$LIBKRUNFW_KERNEL.tar.gz"
 KERNEL_ARGS="$KERNEL_ARGS KERNEL_TARBALL=tarballs/linux-$LIBKRUNFW_KERNEL.tar.gz"

@@ -35,8 +35,8 @@
 # Linux container, which neither macOS's runners, without Docker, nor Windows', with Windows
 # containers, can run; abin's C is cross-compiled by a shell script, and alib is built in a
 # container of each C library's image), and each platform's build, `packages-<platform>`, which
-# `packages.yml` tries and `release` attaches, and `packages-web`, which `packages (web)` tries. A cache only ever saves time here: a miss builds
-# the thing again.
+# `packages.yml` tries and `release` attaches, and `packages-web`, which `packages (web)` tries.
+# A cache only ever saves time here: a miss builds the thing again.
 #
 # # Platforms
 #
@@ -901,7 +901,7 @@ jobs:
       - name: Chromium
         run: |
           cd "$RUNNER_TEMP/project"
-          npm install playwright@1.65.0
+          npm install playwright@^1.65.2
           npx playwright install --with-deps --only-shell chromium
 
       - name: Smoke

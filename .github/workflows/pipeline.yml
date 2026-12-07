@@ -765,7 +765,6 @@ jobs:
   build-web:
     name: build (web)
     needs: version
-    if: inputs.full
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:

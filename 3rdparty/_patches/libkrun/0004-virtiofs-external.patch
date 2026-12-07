@@ -514,7 +514,7 @@ index efdb4648..ba15fcaa 100644
                  &inode_alloc,
                  virtual_entries,
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index 2183efb1..ce584b6d 100644
+index 47d826d0..aeedce22 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
 @@ -37,6 +37,8 @@ use devices::virtio::balloon::FreePageReportingMode;

@@ -238,8 +238,9 @@ impl Limit {
 /// test's home with a `whole-fails` or `forget-fails` file in it.
 struct Embedded;
 
-/// How many sandbox disks are served now, each while its machine is up.
-static SERVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The sandbox disks served now, each while its machine is up: once for each time it is, so a
+/// test counts its own disk's, whatever the tests beside it serve.
+static SERVING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 /// The disks asked to be forgotten, as their sandboxes went or as each was grown.
 static FORGOTTEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 /// The disks served, each with how long its file was then.
@@ -248,11 +249,14 @@ static SERVED: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec
 static WHOLE: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
 
 /// A disk served, until it drops.
-struct Serving;
+struct Serving(PathBuf);
 
 impl Drop for Serving {
     fn drop(&mut self) {
-        SERVING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let mut serving = SERVING.lock().unwrap();
+        if let Some(at) = serving.iter().position(|disk| *disk == self.0) {
+            serving.remove(at);
+        }
     }
 }
 
@@ -294,8 +298,11 @@ impl Disks for Embedded {
         }
         let len = std::fs::metadata(disk)?.len();
         SERVED.lock().unwrap().push((disk.to_owned(), len));
-        SERVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Some((mark(disk, "source"), Box::new(Serving))))
+        SERVING.lock().unwrap().push(disk.to_owned());
+        Ok(Some((
+            mark(disk, "source"),
+            Box::new(Serving(disk.to_owned())),
+        )))
     }
 
     fn open(
@@ -1511,19 +1518,7 @@ async fn a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway(home: Hom
 }
 
 async fn a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs(home: Home) {
-    use std::sync::atomic::Ordering;
     std::fs::write(home.root.join("serve"), "").unwrap();
-    let serving = SERVING.load(Ordering::SeqCst);
-    // Served no more once its machine's process has ended, a moment after it is stopped.
-    let served_down = async || {
-        for _ in 0..100 {
-            if SERVING.load(Ordering::SeqCst) == serving {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("its disk is still served with its machine down");
-    };
     let sandbox = home
         .sandbox(&small(), Some(Duration::from_millis(500)))
         .await;
@@ -1531,12 +1526,30 @@ async fn a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs(home: 
         .root
         .join("sandbox")
         .join(format!("{}.ext4", sandbox.id()));
+    let serving = || {
+        SERVING
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| **d == disk)
+            .count()
+    };
+    // Served no more once its machine's process has ended, a moment after it is stopped.
+    let served_down = async || {
+        for _ in 0..100 {
+            if serving() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("its disk is still served with its machine down");
+    };
     // Opened in its machine's process through the embedder's storage, given what it is served
     // from, and told once its machine booted; served while its machine runs.
     let opened = std::fs::read_to_string(mark(&disk, "opened")).unwrap();
     assert_eq!(Path::new(&opened), mark(&disk, "source"));
     assert!(mark(&disk, "booted").is_file());
-    assert_eq!(SERVING.load(Ordering::SeqCst), serving + 1);
+    assert_eq!(serving(), 1);
     // Its disk is the embedder's to copy, running or parked.
     let copy = home.root.join("copy.ext4");
     let refused = sandbox.copy_disk(&copy).await;
@@ -1560,7 +1573,7 @@ async fn a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs(home: 
     let (lines, _) = run(&sandbox, &["cat", "/root/kept"], None).await.unwrap();
     assert_eq!(lines, ["kept"]);
     assert!(mark(&disk, "booted").is_file(), "booted again through it");
-    assert_eq!(SERVING.load(Ordering::SeqCst), serving + 1);
+    assert_eq!(serving(), 1);
     // Closed, its disk is forgotten as it is removed.
     close(sandbox).await;
     served_down().await;

@@ -78,3 +78,39 @@ pub(crate) async fn remove_mount(client: &Client, name: &str, path: &str) -> Res
     let path = format!("{}/mounts/{}", volume(name), mount(path)?);
     Ok(client.wire().delete(&path, client.headers()).await?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_root_path_is_refused_before_sending() {
+        for path in ["", "/", ".", "//", "a/.."] {
+            let err = mount(path).expect_err(&format!("{path:?} should be refused"));
+            match err {
+                Error::Client(msg) => assert!(
+                    msg.contains("volume's root"),
+                    "unexpected message for {path:?}: {msg}"
+                ),
+                other => panic!("expected Error::Client for {path:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn mount_paths_are_resolved_and_percent_encoded() {
+        let cases = [
+            ("data", "data"),
+            ("/data", "data"),
+            ("/data/", "data"),
+            ("/a/./b", "a/b"),
+            ("a//b", "a/b"),
+            ("a/../b", "b"),
+            ("a b", "a%20b"),
+            ("a?b#c", "a%3Fb%23c"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(mount(path).unwrap(), expected, "for {path:?}");
+        }
+    }
+}

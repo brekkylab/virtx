@@ -131,8 +131,9 @@ rm -f "$RECORD"
 # A library of another ABI would stay beside the new one under a name of its own.
 find "$PREFIX" -maxdepth 1 -name "$PATTERN" -exec rm -f {} +
 
-# A tree from another tag or other patches is cloned again rather than moved: the Makefile
-# unpacks the kernel and copies the config in once, so an old tree would keep the old kernel.
+# A tree from another tag, kernel commit or patches is cloned again rather than moved: the
+# Makefile unpacks the kernel and copies the config in once, so an old tree would keep the old
+# kernel.
 if [ "$(cat "$BUILD/libkrunfw/.virtx-tree" 2>/dev/null)" != "$TREE" ]; then
     rm -rf "$BUILD/libkrunfw"
     # LF on every host: Git for Windows checks out CRLF by default, which no patch applies to.
@@ -176,8 +177,8 @@ if [ "$(cat "$SRC/.virtx-tree" 2>/dev/null)" != "$(cat /build/libkrunfw/.virtx-t
 fi
 
 cd "$SRC"
-# The tree is shared by the targets one tag and its patches build, so a library another
-# target linked here would be copied out with this one's.
+# The tree is shared by the targets one tag, kernel commit and patches build, so a library
+# another target linked here would be copied out with this one's.
 rm -f libkrunfw*
 # bin2cbundle.py needs pyelftools; the kernel build needs the rest.
 make ${KERNEL_ARGS} ${MAKE_ARGS:-} -j"$(nproc)"

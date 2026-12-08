@@ -28,7 +28,7 @@ One patch for both hosts, because they share the files. The macOS half:
   `remove_mapping`. Upstream offers `VIRTIO_GPU_F_BLOB_ALIGNMENT` (`51367cf`)
   instead, which the guest kernel reads from Linux 7.2, and libkrunfw's is 7.3;
   but with the rounding taken out the GPU machine tests still pass and map
-  several times slower, so lengths that are not whole host pages still arrive.
+  up to three times slower, so lengths that are not whole host pages still arrive.
 
 The Windows half is mostly the same code, reached: upstream gates the whole
 blob-mapping path on `target_os = "macos"` — `map_sender`, the `WorkerMessage`
@@ -53,7 +53,7 @@ had to be written rather than widened:
   whenever venus is asked for, which is how upstream virglrenderer serves it.
   Windows' virglrenderer has no render server and serves venus in process, and
   with the bit set looks for a server that was never built; there venus leaves
-  it off. Upstream's render server descriptor (`set_render_server_fd`) is an
+  it off, as the docs of `GpuCapset::VENUS` and `render_server` now say. Upstream's render server descriptor (`set_render_server_fd`) is an
   `OwnedFd`, which Windows does not have, and is left out there.
 - **Read-only mappings refused.** `WhpVm::map_memory` maps read, write and
   execute, so `add_mapping` refuses a mapping the device asks to be read-only
@@ -84,7 +84,7 @@ The Windows half when upstream builds blob mapping on WHP, and serves venus with
  src/devices/src/virtio/gpu/device.rs     |  22 +--
  src/devices/src/virtio/gpu/virtio_gpu.rs | 172 ++++++++++++++++-------
  src/devices/src/virtio/gpu/worker.rs     |  35 +++--
- src/libkrun/src/api/device_builders.rs   |  30 ++--
+ src/libkrun/src/api/device_builders.rs   |  34 +++--
  src/libkrun/src/api/vmm_builder.rs       |   3 +-
  src/libkrun/src/vmm/builder.rs           |   3 +-
  src/libkrun/src/vmm/macos/vstate.rs      |  19 ++-
@@ -95,7 +95,7 @@ The Windows half when upstream builds blob mapping on WHP, and serves venus with
  src/utils/src/windows/eventfd.rs         |  19 ++-
  src/utils/src/worker_message.rs          |   4 +-
  src/whp/src/lib.rs                       |  21 ++-
- 14 files changed, 380 insertions(+), 105 deletions(-)
+ 14 files changed, 382 insertions(+), 107 deletions(-)
 
 diff --git a/src/devices/src/virtio/gpu/device.rs b/src/devices/src/virtio/gpu/device.rs
 index 1501775d..75bcfe44 100644
@@ -595,7 +595,7 @@ index 82d42e7b..49d088ba 100644
                  info.scanout_id,
                  info.resource_id,
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index 9133ad65..2183efb1 100644
+index 9133ad65..47d826d0 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
 @@ -93,7 +93,7 @@ pub struct AttachContext<'a> {
@@ -686,6 +686,24 @@ index 9133ad65..2183efb1 100644
              crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
          >,
      ) -> Result<(), VmmError> {
+@@ -2109,7 +2112,7 @@ export_bitflags! {
+             const VIRGL              = 0x006;
+             /// Gfxstream Vulkan acceleration.
+             const GFXSTREAM_VULKAN   = 0x008;
+-            /// Venus for Vulkan acceleration (virglrenderer). Enables the render server.
++            /// Venus for Vulkan acceleration (virglrenderer). Enables the render server, except on Windows.
+             const VENUS              = 0x010;
+             /// Cross-domain resource sharing and configured host channels.
+             const CROSS_DOMAIN       = 0x020;
+@@ -2184,7 +2187,7 @@ impl GpuDevice {
+         self
+     }
+ 
+-    /// Use the virglrenderer render server. Venus always enables it.
++    /// Use the virglrenderer render server. Venus always enables it, except on Windows.
+     pub fn render_server(mut self, enable: bool) -> Self {
+         self.backend_config.set_render_server(enable);
+         self
 @@ -2262,8 +2265,9 @@ impl<'a> AttachDevice<'a> for GpuDevice {
              self.backend_config,
              displays,

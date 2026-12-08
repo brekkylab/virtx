@@ -985,7 +985,7 @@ fn compile_servers(options: &Options) -> anyhow::Result<()> {
 /// puts it there, and the fixture before it serves.
 fn ready(exe: &Path) -> anyhow::Result<()> {
     let kernel = kernel_library()?;
-    // One from another tag or other patches would boot, and fail only what they change.
+    // One from another tag, kernel commit or patches would boot, and fail only what they change.
     ensure!(
         kernel_is_current()?,
         "{} is not built from this checkout's libkrunfw tag, kernel commit and patches -- run `cargo xtask build kernel`",
@@ -1225,9 +1225,9 @@ fn build_kernel() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `build/krunfw` holds this host's kernel built from the tag and the patches this
-/// checkout pins: the script's own answer, so that the two never judge a kernel apart. Asked
-/// once a run.
+/// Whether `build/krunfw` holds this host's kernel built from the tag, the kernel commit and the
+/// patches this checkout pins: the script's own answer, so that the two never judge a kernel
+/// apart. Asked once a run.
 fn kernel_is_current() -> anyhow::Result<bool> {
     static CURRENT: OnceLock<bool> = OnceLock::new();
     if let Some(current) = CURRENT.get() {

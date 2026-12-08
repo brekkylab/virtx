@@ -136,7 +136,7 @@ index dfe99a2d..f6e2ce90 100644
  pub use self::device::*;
  #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index ce584b6d..b59423d3 100644
+index aeedce22..07161aa0 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
 @@ -1658,6 +1658,7 @@ pub struct BlockDevice {

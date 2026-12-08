@@ -25,8 +25,8 @@ Whether an inode is a symlink is recorded from the attributes `entry_from_handle
 When upstream's Windows passthrough refuses to open a symlink for its contents.
 ---
  src/devices/src/virtio/fs/windows/fs_utils.rs |   1 +
- .../src/virtio/fs/windows/passthrough.rs      | 298 +++++++++++++++++-
- 2 files changed, 283 insertions(+), 16 deletions(-)
+ .../src/virtio/fs/windows/passthrough.rs      | 301 +++++++++++++++++-
+ 2 files changed, 286 insertions(+), 16 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/windows/fs_utils.rs b/src/devices/src/virtio/fs/windows/fs_utils.rs
 index 1a95441a..cc378c6c 100644
@@ -41,7 +41,7 @@ index 1a95441a..cc378c6c 100644
              2 | 3 | 15 | 267 => libc::ENOENT, // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ERROR_INVALID_DRIVE / ERROR_DIRECTORY
              5 => libc::EACCES,                // ERROR_ACCESS_DENIED
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index baf07965..9f0ce216 100644
+index baf07965..3b5c8386 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
 @@ -29,10 +29,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
@@ -59,8 +59,13 @@ index baf07965..9f0ce216 100644
  };
  use windows_sys::Win32::Storage::FileSystem::{
      DeleteFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-@@ -164,11 +164,25 @@ struct InodeData {
+@@ -162,13 +162,30 @@ struct InodeData {
+     parent_inode: Inode,
+     file_index: u64,
      volume_serial: u32,
++    // Set when the inode is made and not updated after: a reparse point set on a file in
++    // place, or removed from one, keeps the file's ID and so its inode, and both flags go on
++    // describing the file as it was until the guest forgets the inode.
      // Children of a junction or volume mount point may live on another volume.
      is_mount_point: bool,
 +    is_symlink: bool,
@@ -85,7 +90,7 @@ index baf07965..9f0ce216 100644
  impl InodeData {
      fn get_path(&self) -> Arc<PathBuf> {
          Arc::clone(&self.path.read().unwrap())
-@@ -351,6 +365,13 @@ fn unix_to_filetime(secs: i64, nsec: u32) -> u64 {
+@@ -351,6 +368,13 @@ fn unix_to_filetime(secs: i64, nsec: u32) -> u64 {
  
  type FileInfo = FILE_STAT_INFORMATION;
  
@@ -99,7 +104,7 @@ index baf07965..9f0ce216 100644
  /// `(uid, gid, mode)` as stored in the override_stat stream.
  type OverrideStat = (Option<u32>, Option<u32>, Option<u32>);
  
-@@ -488,14 +509,10 @@ fn build_stat64(
+@@ -488,14 +512,10 @@ fn build_stat64(
      let file_attributes = info.FileAttributes;
  
      let is_directory = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -115,7 +120,7 @@ index baf07965..9f0ce216 100644
          if let Ok(target) = read_lx_symlink_by_handle(handle) {
              // st_size MUST match the exact length returned by readlink()
              size = target.len() as i64;
-@@ -1560,6 +1577,7 @@ impl PassthroughFs {
+@@ -1560,6 +1580,7 @@ impl PassthroughFs {
                              is_mount_point: file_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT
                                  != 0
                                  && file_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT,
@@ -123,7 +128,7 @@ index baf07965..9f0ce216 100644
                              path: RwLock::new(Arc::new(child_path.to_path_buf())),
                              wide_path: RwLock::new(Arc::new(path_to_wide(child_path))),
                              refcount: AtomicU64::new(1),
-@@ -1684,6 +1702,9 @@ impl PassthroughFs {
+@@ -1684,6 +1705,9 @@ impl PassthroughFs {
  
          let is_dir = oflags.create_options & FILE_DIRECTORY_FILE != 0;
  
@@ -133,7 +138,7 @@ index baf07965..9f0ce216 100644
          // Virtual addresses
          // If it's a directory, generate a handle ID for the cache map
          if is_dir {
-@@ -1695,7 +1716,6 @@ impl PassthroughFs {
+@@ -1695,7 +1719,6 @@ impl PassthroughFs {
              return Ok((Some(handle_id), opts));
          }
  
@@ -141,7 +146,7 @@ index baf07965..9f0ce216 100644
          let h = self.open_inode(&data, &oflags).map_err(win_err_to_linux)?;
  
          if kill_priv && matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
-@@ -1787,6 +1807,7 @@ impl PassthroughFs {
+@@ -1787,6 +1810,7 @@ impl PassthroughFs {
          }
  
          let data = self.inode_data(inode)?;
@@ -149,7 +154,7 @@ index baf07965..9f0ce216 100644
          let flags = OpenFlags {
              desired_access,
              create_disposition: FILE_OPEN,
-@@ -1803,6 +1824,7 @@ impl PassthroughFs {
+@@ -1803,6 +1827,7 @@ impl PassthroughFs {
          }
  
          let inode_data = self.inode_data(inode)?;
@@ -157,7 +162,7 @@ index baf07965..9f0ce216 100644
  
          let dir_flags = OpenFlags {
              desired_access: GENERIC_READ,
-@@ -1933,8 +1955,10 @@ impl FileSystem for PassthroughFs {
+@@ -1933,8 +1958,10 @@ impl FileSystem for PassthroughFs {
                  parent_inode: fuse::ROOT_ID,
                  file_index: file_info.FileId as u64,
                  volume_serial: self.root_volume_serial,
@@ -169,7 +174,7 @@ index baf07965..9f0ce216 100644
                  path: RwLock::new(Arc::new(root_path.clone())),
                  wide_path: RwLock::new(Arc::new(path_to_wide(&root_path))),
                  refcount: AtomicU64::new(2),
-@@ -2252,6 +2276,12 @@ impl FileSystem for PassthroughFs {
+@@ -2252,6 +2279,12 @@ impl FileSystem for PassthroughFs {
          let data = self.inode_data(inode)?;
          let path = data.get_path();
  
@@ -182,7 +187,7 @@ index baf07965..9f0ce216 100644
          let mut mode_writable: Option<bool> = None;
          let mut known_override: Option<OverrideStat> = None;
          match self.cfg.semantics {
-@@ -2738,6 +2768,15 @@ impl FileSystem for PassthroughFs {
+@@ -2738,6 +2771,15 @@ impl FileSystem for PassthroughFs {
          let mut oflags = parse_linux_open_flags(flags as i32 | LINUX_O_CREAT, wb);
          // The entry of a created file is built from this handle's metadata.
          oflags.desired_access |= FILE_READ_ATTRIBUTES;
@@ -198,7 +203,7 @@ index baf07965..9f0ce216 100644
          let (h, created) =
              open_handle_reporting_creation(&child_path, &oflags).map_err(win_err_to_linux)?;
          let guard = HandleGuard(h);
-@@ -2764,13 +2803,25 @@ impl FileSystem for PassthroughFs {
+@@ -2764,13 +2806,25 @@ impl FileSystem for PassthroughFs {
                  Some((Some(ctx.uid), Some(ctx.gid), Some(file_mode))),
              )?
          } else {
@@ -228,7 +233,7 @@ index baf07965..9f0ce216 100644
          };
          mem::forget(guard);
  
-@@ -3292,7 +3343,7 @@ impl FileSystem for PassthroughFs {
+@@ -3292,7 +3346,7 @@ impl FileSystem for PassthroughFs {
  mod tests {
      use std::env;
      use std::ffi::CString;
@@ -237,7 +242,7 @@ index baf07965..9f0ce216 100644
      use std::process;
  
      use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
-@@ -3801,4 +3852,219 @@ mod tests {
+@@ -3801,4 +3855,219 @@ mod tests {
  
          a_change_lands_on_the_link(&fs, link, &share.root.join("sub").join("inside.txt"));
      }

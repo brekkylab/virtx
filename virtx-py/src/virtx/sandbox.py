@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import builtins
 import sys
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import Enum
@@ -335,7 +335,9 @@ class SandboxJob:
             "virtx_client_write_sandbox_job_stdin", self._args(data=data, eof=eof or None)
         )
 
-    async def log(self, after: int | None = None) -> AsyncIterator[LogEntry[SandboxJobEntry]]:
+    async def log(
+        self, after: int | None = None
+    ) -> AsyncGenerator[LogEntry[SandboxJobEntry], None]:
         """Its log, its process's output, from its start or after its ``after``th entry, until
         its ``SandboxJobEnd``. Closing it leaves the job as it is."""
         async for item in self.client._items(

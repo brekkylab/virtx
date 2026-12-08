@@ -64,4 +64,20 @@ mod tests {
             "Deleted: sha256:0\nTotal reclaimed space: 1.02kB\n"
         );
     }
+
+    #[test]
+    fn size_formats_decimal_units_up_to_tb() {
+        let cases = [
+            (0, "0B"),
+            (999, "999B"),
+            (1000, "1.00kB"),
+            (1_500_000, "1.50MB"),
+            (1_000_000_000, "1.00GB"),
+            (1_000_000_000_000, "1.00TB"),
+            (1_000_000_000_000_000, "1000.00TB"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(size(bytes), expected, "for {bytes} bytes");
+        }
+    }
 }

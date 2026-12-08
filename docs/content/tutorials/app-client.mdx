@@ -101,7 +101,7 @@ Anything else, such as another sandbox, an image or a volume, is refused with `4
 ## Reach a port in the sandbox
 
 The ports in the sandbox are the package's.
-Forward one as any sandbox's:
+Start a service on one, with a program the package's image has, such as Python's HTTP server in an image with Python, and forward the port as any sandbox's:
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -109,7 +109,7 @@ Forward one as any sandbox's:
 ```python
 from virtx import PortForwarder
 
-await app.sandbox.exec(["httpd", "-f", "-p", "8000"])  # started, left running
+await app.sandbox.exec(["python", "-m", "http.server", "8000"])  # started, left running
 with await PortForwarder.open(app.sandbox, 8000) as forwarder:
     print(f"http://{forwarder.local}")
 ```
@@ -120,7 +120,7 @@ with await PortForwarder.open(app.sandbox, 8000) as forwarder:
 ```js
 const { PortForwarder } = require('@brekkylab/virtx')
 
-await app.sandbox.exec(['httpd', '-f', '-p', '8000']) // started, left running
+await app.sandbox.exec(['python', '-m', 'http.server', '8000']) // started, left running
 const forwarder = await PortForwarder.open(app.sandbox, 8000)
 console.log(`http://${forwarder.local}`)
 forwarder.close()
@@ -132,7 +132,7 @@ forwarder.close()
 ```rust
 use virtx::{PortForwarder, PortSide};
 
-app.sandbox().exec(&SandboxExecArgs::new(["httpd", "-f", "-p", "8000"])).await?; // started, left running
+app.sandbox().exec(&SandboxExecArgs::new(["python", "-m", "http.server", "8000"])).await?; // started, left running
 let forwarder = PortForwarder::open(app.sandbox(), 8000, PortSide::Sandbox, None).await?;
 println!("http://{}", forwarder.local());
 drop(forwarder);

@@ -1,12 +1,13 @@
 # The one place the client's packages are built: the wheel (setuptools-rust), the platform's npm
 # package (`virtx-node/build.js`, from the wheel's build) and `@brekkylab/virtx`. On Linux it runs
-# in the manylinux image, with its Python.
+# in the manylinux image, with its Python. As platform `web`, `@brekkylab/virtx-web` alone, for
+# `wasm32-unknown-unknown` (`virtx-web/build.cjs`), with the `wasm-bindgen` CLI on PATH.
 name: pack
-description: Build this platform's wheel and npm package, and @brekkylab/virtx, into a directory.
+description: Build this platform's wheel and npm package, and @brekkylab/virtx, or @brekkylab/virtx-web, into a directory.
 
 inputs:
   platform:
-    description: The platform's npm name (darwin-arm64, linux-x64-gnu, ...)
+    description: The platform's npm name (darwin-arm64, linux-x64-gnu, ...), or web
     required: true
   target:
     description: The Rust target triple the library is built for
@@ -23,7 +24,7 @@ runs:
       with:
         node-version: 24
 
-    - if: runner.os != 'Linux'
+    - if: runner.os != 'Linux' && inputs.platform != 'web'
       uses: actions/setup-python@v7.1.0
       with:
         python-version: "3.12"
@@ -52,6 +53,7 @@ runs:
         fi
 
     - name: Wheel
+      if: inputs.platform != 'web'
       shell: bash
       env:
         CARGO_BUILD_TARGET: ${{ inputs.target }}
@@ -74,6 +76,7 @@ runs:
 
     # From the wheel's build in `target/`: cargo compiles nothing again, and on macOS links again.
     - name: npm package
+      if: inputs.platform != 'web'
       shell: bash
       working-directory: virtx-node
       env:
@@ -89,6 +92,7 @@ runs:
     # in package.json, whose lock could not name a version not yet published. What builds the
     # package from a clone is left out.
     - name: "@brekkylab/virtx"
+      if: inputs.platform != 'web'
       shell: bash
       working-directory: virtx-node
       env:
@@ -101,4 +105,19 @@ runs:
           npm pkg set "optionalDependencies.$name-$platform=$version"
         done
         npm pkg delete scripts devDependencies
+        npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/$OUT"
+
+    # Built, then packed without `prepare`, which would build it again; what builds it from a
+    # clone is left out.
+    - name: "@brekkylab/virtx-web"
+      if: inputs.platform == 'web'
+      shell: bash
+      working-directory: virtx-web
+      env:
+        OUT: ${{ inputs.out }}
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/$OUT"
+        node build.cjs --release
+        cp ../README.md ../LICENSE .
+        npm pkg delete scripts
         npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/$OUT"

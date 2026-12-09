@@ -54,7 +54,7 @@ index 1a95441a..07e23984 100644
              2 | 3 | 15 | 267 => libc::ENOENT, // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ERROR_INVALID_DRIVE / ERROR_DIRECTORY
              5 => libc::EACCES,                // ERROR_ACCESS_DENIED
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index baf07965..fcf6a0d6 100644
+index baf07965..4c70a5ea 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
 @@ -29,10 +29,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
@@ -614,7 +614,7 @@ index baf07965..fcf6a0d6 100644
 +        refused(fs.lookup(CTX, link, c"inside.txt"), enotdir(), what);
 +        refused(fs.lookup(CTX, link, c"."), enotdir(), what);
 +        for (name, flags) in [
-+            (c"inside.txt", libc::O_RDWR | libc::O_TRUNC),
++            (c"inside.txt", libc::O_RDWR | LINUX_O_TRUNC),
 +            (c"made", libc::O_RDWR),
 +        ] {
 +            refused(

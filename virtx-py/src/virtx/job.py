@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeVar
 
-J = TypeVar("J", covariant=True)
+J_co = TypeVar("J_co", covariant=True)
 E = TypeVar("E")
 T = TypeVar("T")
 T_co = TypeVar("T_co", covariant=True)
@@ -40,7 +40,7 @@ class Truncated:
     """The log reached the server's limit: nothing after it is kept or sent, but the end."""
 
 
-class StartedJob(Generic[J, E]):
+class StartedJob(Generic[J_co, E]):
     """A request that starts a job, sent the first time this is awaited or iterated, and only
     then: awaited, it answers the job; iterated, it yields the job's log, each a ``LogEntry``,
     until its end entry; ``complete``, the job's own ``complete`` once started. Each way reads
@@ -52,16 +52,16 @@ class StartedJob(Generic[J, E]):
 
     def __init__(
         self,
-        start: Callable[[], Awaitable[J]],
-        log: Callable[[J], AsyncIterator[LogEntry[E]]],
-        run: Callable[[], AsyncIterator[J | LogEntry[E]]] | None = None,
+        start: Callable[[], Awaitable[J_co]],
+        log: Callable[[J_co], AsyncIterator[LogEntry[E]]],
+        run: Callable[[], AsyncIterator[J_co | LogEntry[E]]] | None = None,
     ) -> None:
         self._start = start
         self._log = log
         self._run = run
-        self._job: asyncio.Future[J] | None = None
+        self._job: asyncio.Future[J_co] | None = None
 
-    def __await__(self) -> Generator[Any, None, J]:
+    def __await__(self) -> Generator[Any, None, J_co]:
         if self._job is None:
             self._job = asyncio.ensure_future(self._start())
         return self._job.__await__()
@@ -72,7 +72,7 @@ class StartedJob(Generic[J, E]):
 
     async def __aiter__(self) -> AsyncIterator[LogEntry[E]]:
         if self._job is None and self._run is not None:
-            job: asyncio.Future[J] = asyncio.get_running_loop().create_future()
+            job: asyncio.Future[J_co] = asyncio.get_running_loop().create_future()
             self._job = job
             items = self._run()
             try:

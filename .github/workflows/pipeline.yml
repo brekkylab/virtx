@@ -195,9 +195,9 @@ jobs:
         run: cargo xtask init
 
       # The bindings' lint: ruff through uv, biome and tsc through npm.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
 
@@ -878,7 +878,7 @@ jobs:
           name: packages-web
           path: dist/release
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
 
@@ -963,9 +963,9 @@ jobs:
           ls -la /dev/kvm
 
       # Before the compile step, which installs the bindings' packages with them.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
 

@@ -73,3 +73,23 @@ Some are open-source tools, built in with what they need:
   Its commands are agent-browser's, by the same names, and agent-browser's documentation covers them in full.
 - `docread` is [docling](https://github.com/docling-project/docling), in its Rust port [docling.rs](https://github.com/docling-project/docling.rs).
   Its options are those of `docling convert`, by the same names, and it writes what docling does: Markdown, docling's JSON, HTML, text and DocLang.
+
+## Troubleshooting
+
+1. **`400`, `invalid`, `abins: this server has no program called …`, from `create_sandbox`**
+
+   **Cause:** `abins` named a program the server does not have.
+
+   **Fix:** Use a name from [The programs](#the-programs) (`browser`, `display`, `docread`, `index`).
+
+2. **`422`, `not_started`, `index: No such file or directory (os error 2)`, from `exec(["index", "--help"])`**
+
+   **Cause:** The sandbox was made without `abins` (or without `index` in `abins`), so it has no `/abin` or `/abin/index`.
+
+   **Fix:** Name the programs in `abins` when the sandbox is made.
+
+3. **`cat: can't open '/abin/skills/…/SKILL.md': No such file or directory`, exit code `1`**
+
+   **Cause:** `cat /abin/skills/{name}/SKILL.md` was run for a program the sandbox was not given in `abins`.
+
+   **Fix:** Name that program in `abins` when the sandbox is made.

@@ -212,6 +212,50 @@ fn browser_opens_a_window_on_a_display() {
     sandbox.remove().wait().unwrap();
 }
 
+/// An OpenGL program starts on the screen `display` makes once the image has Xvfb, which
+/// `display` runs in place of its own, which has no GLX: in a sandbox without a GPU, the program
+/// draws with the image's Mesa, in software, rendering directly as on a desktop's X server.
+/// Before, `display` says the image has none.
+#[test]
+fn display_runs_an_opengl_program_on_the_images_xvfb() {
+    let client = common::client();
+    common::alpine(&client);
+    let sandbox = client
+        .create_sandbox(&SandboxCreateArgs::new(ALPINE).abin("display").gpu(false))
+        .wait()
+        .unwrap();
+    let install = |packages: &str| {
+        let (lines, code) = run(
+            &sandbox,
+            &[
+                "sh",
+                "-c",
+                &format!("apk add --no-cache {packages} >/dev/null"),
+            ],
+        );
+        assert_eq!(code, 0, "{lines:?}");
+    };
+    let glxinfo = || run(&sandbox, &["display", "run", "--", "glxinfo", "-B"]);
+    let says = |lines: &[String], text: &str| lines.iter().any(|line| line.contains(text));
+
+    install("mesa-utils mesa-dri-gallium");
+    // glxinfo says it found no GLX visual, and exits 0 all the same.
+    let (lines, _) = glxinfo();
+    assert!(says(&lines, "the image has no Xvfb"), "{lines:?}");
+    assert!(!says(&lines, "direct rendering"), "{lines:?}");
+
+    install("xvfb");
+    let (lines, code) = glxinfo();
+    assert_eq!(code, 0, "{lines:?}");
+    assert!(!says(&lines, "the image has no Xvfb"), "{lines:?}");
+    assert!(says(&lines, "direct rendering: Yes"), "{lines:?}");
+    assert!(
+        says(&lines, "OpenGL renderer string: llvmpipe"),
+        "{lines:?}"
+    );
+    sandbox.remove().wait().unwrap();
+}
+
 /// `docread` reads a PDF's table with its models, and draws text in a font the PDF does not embed
 /// with the fonts beside it, not boxes: the PDF is written here, a ruled table in Helvetica.
 #[test]

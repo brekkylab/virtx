@@ -7,7 +7,7 @@ Run GUI programs on a screen in memory, watched and driven over VNC
 
 A screen is an X display, `:99` unless `--display` says otherwise. `run` keeps one up for as long as it runs; `shot` reads it from any other command on the same machine meanwhile.
 
-The X server comes with this program. An image needs the GUI program and the X libraries it links, and no X server, VNC server or screenshot tool of its own.
+The X server comes with this program. An image needs the GUI program and the X libraries it links, and no X server, VNC server or screenshot tool of its own. That X server has no GLX, though: a program that draws with OpenGL needs the image's own Xvfb, which runs in its place when the image has one (`apt install xvfb` on Debian and Ubuntu, `apk add xvfb` on Alpine).
 
 Usage: display <COMMAND>
 
@@ -27,7 +27,7 @@ Start a screen, serve it over VNC, and run a command on it
 
 The command runs with `DISPLAY` set to the screen. `ready` is printed on a line of its own once the screen and VNC are up. With a command, this exits when the command does, with its status, and takes the screen down with it; without one, the screen stays up until this is stopped.
 
-A viewer sees the screen and types and clicks into it as a keyboard and mouse would. The cursor shows where the pointer is, a program moving it included: drawn by the viewer when it can, into the screen it is sent otherwise. The clipboard is not shared. Programs that need OpenGL from the X server (GLX) do not start on this screen.
+A viewer sees the screen and types and clicks into it as a keyboard and mouse would. The cursor shows where the pointer is, a program moving it included: drawn by the viewer when it can, into the screen it is sent otherwise. The clipboard is not shared. A program that draws with OpenGL (GLX) starts only when the image has Xvfb; when it has none, this says so as it starts the screen.
 
 Usage: display run [OPTIONS] [-- <COMMAND>...]
 

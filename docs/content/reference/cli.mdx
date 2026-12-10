@@ -70,7 +70,7 @@ A local server, which `Client.spawn()` starts, needs no signing in.
 
 | Command | What it does |
 | --- | --- |
-| `virtx login [URL]` | Signs in: it shows a code and a page to approve it at, and opens the page in a browser where there is one. |
+| `virtx login [URL]` | Signs in: it shows a code and a page to approve it at, and opens the page in a browser where there is one. While the session kept for the provider still gives a token, it says who is signed in and does nothing more; `--force` signs in again, as another account or in place of that session. |
 | `virtx token` | Prints a token of the session, refreshed as needed; `--json` prints `{"token", "expires_in"}`, as the SDKs read it. |
 | `virtx whoami` | Says who is signed in. |
 | `virtx logout` | Signs out: the session is forgotten on this machine, and where it was signed in to is asked to end it. |

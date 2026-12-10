@@ -1,7 +1,9 @@
 //! Signing in to a virtx server's OpenID Connect provider from a terminal, for the SDKs to use:
 //!
 //! ```text
-//! virtx login [url]   sign in to the server at `url`: approve the code it shows, in a browser
+//! virtx login [url]   sign in to the server at `url`: approve the code it shows, in a browser;
+//!                     nothing while the session kept for its provider gives a token, unless
+//!                     --force
 //! virtx token         print an ID token, refreshed as needed; --json, with how long it
 //!                     lasts, as the SDKs run it for a token
 //! virtx whoami        who is signed in

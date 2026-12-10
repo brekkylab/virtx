@@ -4083,7 +4083,6 @@ fn main() -> ExitCode {
         a_patch_of_a_sandbox_s_file_is_not_allowed_and_leaves_it,
         of_two_conditional_writes_to_one_file_in_a_sandbox_one_lands,
         of_two_conditional_writes_to_a_mounted_volume_s_file_one_lands,
-        a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode,
     ]);
     // The x86_64 kernels are seeded by their CPU.
     #[cfg(target_arch = "aarch64")]
@@ -4098,6 +4097,14 @@ fn main() -> ExitCode {
         beside.extend(tests![
             a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs,
             a_sandbox_s_iptables_adds_the_rules_a_container_engine_does
+        ]);
+    }
+    // A Windows host keeps a volume's file's owner and mode in a stream of the file. On a Linux
+    // host the guest's `chown` changes the host file's own owner, and is refused to a server
+    // without CAP_CHOWN, as on GitHub's runners.
+    if cfg!(windows) {
+        beside.extend(tests![
+            a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode
         ]);
     }
     let filter = filter(env::args().skip(1));

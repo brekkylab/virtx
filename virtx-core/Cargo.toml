@@ -1,6 +1,6 @@
 [package]
 name = "virtx-core"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "The virtx client: the types every request takes and answers, the wire, and the C ABI of libvirtx_core."
 license = "Apache-2.0"
@@ -29,9 +29,6 @@ serde_ignored = "0.1"
 # and a WebSocket, both ends of it. A log's entry is always built; the client's end is `client`,
 # the server's `server`.
 http-over-x = { workspace = true }
-# The server's release archive, fetched when this host has none, and signing in from the
-# `virtx` command. The same reqwest 0.13 and rustls the `virtx` crate uses.
-reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
 # The requests and responses the wire carries, and the server's end of a request.
 bytes = { version = "1", optional = true }
 http = { version = "1", optional = true }
@@ -42,9 +39,6 @@ sse-stream = { version = "0.2", optional = true }
 # `Stream`, which a job's log is, and the macro that writes one.
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"], optional = true }
 async-stream = { version = "0.3", optional = true }
-# A session brings its own runtime, since C calls in without one. `rt-multi-thread` so the
-# session's tasks run between C calls, not only inside one.
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"], optional = true }
 # An image downloaded or uploaded is an OCI image layout in a tar archive, each blob's digest
 # checked as it is read.
 tar = { version = "0.4", default-features = false, optional = true }
@@ -56,6 +50,16 @@ flate2 = { version = "1", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 # Signing in from the `virtx` command: an ID token's claims, read for when it runs out.
 base64 = { version = "0.22", optional = true }
+
+# What a client does on its own host, which a browser has none of: a server spawned, files, ports
+# and a runtime of its own.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The server's release archive, fetched when this host has none, and signing in from the
+# `virtx` command. The same reqwest 0.13 and rustls the `virtx` crate uses.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+# A session brings its own runtime, since C calls in without one. `rt-multi-thread` so the
+# session's tasks run between C calls, not only inside one.
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # `signal(SIGPIPE, SIG_DFL)`, so `virtx images | head` ends quietly.
@@ -80,7 +84,8 @@ virtx-core = { path = ".", features = ["server"] }
 # The types (`image`, `volume`, the methods' args and outputs) are always built. `client` adds
 # the wire's client end, `server` its server end, and `ffi` the C ABI over a client, which is
 # what `libvirtx_core` is built for. `cli` adds the `virtx` command, which the bindings run
-# through `virtx_cli_main`.
+# through `virtx_cli_main`. `client` builds for `wasm32-unknown-unknown` too, without what needs
+# a host of its own: a server spawned, an image to or from a file, a port forwarded.
 default = ["ffi", "cli"]
 client = [
     "http-over-x/client",

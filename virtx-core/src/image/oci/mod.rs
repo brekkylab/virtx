@@ -7,12 +7,12 @@
 //! so it goes wherever every other request does, over either transport.
 
 mod api;
+#[cfg(not(target_arch = "wasm32"))]
 mod archive;
 mod images;
 mod manifest;
 mod reference;
 
-pub(crate) use self::{
-    archive::{download, upload},
-    images::{list, remove, tag, untag},
-};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use self::archive::{download, upload};
+pub(crate) use self::images::{list, remove, tag, untag};

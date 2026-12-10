@@ -31,7 +31,7 @@ use std::ffi::c_int;
 pub use bytes::VirtxBytes;
 #[cfg(test)]
 pub(crate) use bytes::virtx_bytes_free;
-pub(crate) use bytes::{encode, failure, json, write};
+pub(crate) use bytes::{args, encode, failure, json, write};
 pub use future::*;
 pub(crate) use future::{done, start, start_on_thread};
 pub(crate) use runtime::{Runtime, release, retain, share};

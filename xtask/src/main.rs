@@ -33,10 +33,10 @@ usage: cargo xtask init     [--force]
   check     what a change has to pass before it is pushed: the format, clippy and the tests,
             of the client always and of the servers once `init` has run; and the bindings'
             lint -- ruff, biome and tsc -- where uv and npm are on PATH
-  clippy    check's clippy alone: the client's, and the servers' once `init` has run. With
-            --gpu, the servers' with the `gpu` feature a release builds them with, the GPU
-            libraries built first as `build` builds them; for this host's own code, the
-            `cfg`s a Linux check never sees
+  clippy    check's clippy alone, but for the browser's: the client's, and the servers' once
+            `init` has run. With --gpu, the servers' with the `gpu` feature a release builds
+            them with, the GPU libraries built first as `build` builds them; for this host's
+            own code, the `cfg`s a Linux check never sees
   archive   archives each <server> named (server-stdio, server-tcp; both when none is) with
             the guest kernel, for this platform, as a release carries them:
             target/release/dist/virtx-stdio-<os>-<arch>.tar.gz and
@@ -584,6 +584,7 @@ fn servers_unready() -> anyhow::Result<Option<String>> {
 fn check(client_only: bool) -> anyhow::Result<()> {
     cargo_in_root(&["fmt", "--check"], "the format")?;
     clippy_client()?;
+    clippy_web()?;
     cargo_in_root(&["test", "-p", CLIENT_PACKAGE], "the tests of virtx-core")?;
     lint_bindings()?;
 
@@ -639,9 +640,9 @@ fn guest_cargo() -> Command {
     command
 }
 
-/// `check`'s clippy, alone: the client's, and the servers' once `init` has run -- with `gpu`,
-/// as a release builds them, the GPU libraries built first. Run on each host, it is the lint of
-/// that host's own `cfg`s, which a check on Linux never compiles.
+/// `check`'s clippy, alone but for the browser's: the client's, and the servers' once `init` has
+/// run -- with `gpu`, as a release builds them, the GPU libraries built first. Run on each host,
+/// it is the lint of that host's own `cfg`s, which a check on Linux never compiles.
 fn clippy(gpu: bool) -> anyhow::Result<()> {
     clippy_client()?;
     if let Some(why) = servers_unready()? {
@@ -675,6 +676,51 @@ fn clippy_client() -> anyhow::Result<()> {
     )
 }
 
+/// The target the client is built for in a browser.
+const WEB_TARGET: &str = "wasm32-unknown-unknown";
+
+/// Clippy of the client as a browser builds it: `virtx-core` with `client` alone, and
+/// `virtx-web` over it, for [`WEB_TARGET`]. `check`'s alone, not `clippy`'s: the same on every
+/// host, it is linted once. Left out, saying so, where that target is not installed -- except
+/// under CI, where that is a runner without what it needs.
+fn clippy_web() -> anyhow::Result<()> {
+    let installed = Command::new("rustup")
+        .current_dir(root_path())
+        .args(["target", "list", "--installed"])
+        .output()
+        .context("running rustup")?;
+    if !String::from_utf8_lossy(&installed.stdout)
+        .lines()
+        .any(|target| target == WEB_TARGET)
+    {
+        let why = format!("no {WEB_TARGET} target: rustup target add {WEB_TARGET}");
+        ensure!(
+            env::var_os("CI").is_none(),
+            "clippy of the client in a browser: {why}"
+        );
+        eprintln!("xtask: clippy of the client in a browser left out: {why}");
+        return Ok(());
+    }
+    cargo_in_root(
+        &[
+            "clippy",
+            "-p",
+            "virtx-core",
+            "--no-default-features",
+            "--features",
+            "client",
+            "-p",
+            "virtx-web",
+            "--target",
+            WEB_TARGET,
+            "--",
+            "-D",
+            "warnings",
+        ],
+        "clippy of the client in a browser",
+    )
+}
+
 /// The servers' clippy; with `gpu`, each with its `gpu` feature -- the only feature they have,
 /// and the one a release builds them with -- which takes the GPU libraries built.
 fn clippy_servers(gpu: bool) -> anyhow::Result<()> {
@@ -698,11 +744,12 @@ fn clippy_servers(gpu: bool) -> anyhow::Result<()> {
     cargo_in_root(&clippy, what)
 }
 
-/// The Python and the JavaScript beside the crates: `virtx-py`, `virtx-node` and the packages'
-/// scripts under `scripts/packages`. ruff lints and checks the format of the Python (`ruff.toml`);
-/// biome the JavaScript (`biome.json`), handed the two directories it lints, since from the root
-/// it would walk the submodules too and warn of MoltenVK's broken links; and tsc type-checks
-/// `virtx-node/index.d.ts` and the regression cases in `virtx-node/__test__/*.types.ts`. Each
+/// The Python and the JavaScript beside the crates: `virtx-py`, `virtx-node`, `virtx-web` and the
+/// packages' scripts under `scripts/packages`. ruff lints and checks the format of the Python
+/// (`ruff.toml`); biome the JavaScript (`biome.json`), handed the directories it lints, since from
+/// the root it would walk the submodules too and warn of MoltenVK's broken links; and tsc
+/// type-checks `virtx-node/index.d.ts` and the regression cases in
+/// `virtx-node/__test__/*.types.ts`, and `virtx-web/index.d.ts` as a browser has it. Each
 /// tool is the version its lockfile pins: ruff `virtx-py`'s dev group, biome and tsc
 /// `virtx-node`'s devDependencies.
 ///
@@ -772,6 +819,7 @@ fn lint_bindings() -> anyhow::Result<()> {
                 "ci",
                 "--error-on-warnings",
                 "virtx-node",
+                "virtx-web",
                 "scripts/packages",
             ],
         ]
@@ -782,6 +830,11 @@ fn lint_bindings() -> anyhow::Result<()> {
         NPM,
         &[&exec[..], &["tsc", "-p", "virtx-node/tsconfig.json"]].concat(),
         "tsc of the Node declarations and type regressions",
+    )?;
+    tool(
+        NPM,
+        &[&exec[..], &["tsc", "-p", "virtx-web/tsconfig.json"]].concat(),
+        "tsc of the browser's declarations",
     )
 }
 
@@ -932,10 +985,10 @@ fn compile_servers(options: &Options) -> anyhow::Result<()> {
 /// puts it there, and the fixture before it serves.
 fn ready(exe: &Path) -> anyhow::Result<()> {
     let kernel = kernel_library()?;
-    // One from another tag or other patches would boot, and fail only what they change.
+    // One from another tag, kernel commit or patches would boot, and fail only what they change.
     ensure!(
         kernel_is_current()?,
-        "{} is not built from this checkout's libkrunfw tag and patches -- run `cargo xtask build kernel`",
+        "{} is not built from this checkout's libkrunfw tag, kernel commit and patches -- run `cargo xtask build kernel`",
         kernel.display()
     );
     let dir = exe
@@ -1122,7 +1175,7 @@ fn alib_dir() -> PathBuf {
 /// Where the guest kernel is built to, and what it is called there.
 ///
 /// One directory under `build/`, like everything else this repository compiles, and the
-/// name is the platform's: `libkrunfw.dll`, `libkrunfw.5.dylib`, `libkrunfw.so.5` -- the
+/// name is the platform's: `libkrunfw.dll`, `libkrunfw.6.dylib`, `libkrunfw.so.6` -- the
 /// soname libkrun opens, which `build-libkrunfw.sh` renames the built file to. The Linux
 /// name carries the ABI version, so this answers with whatever is there rather than with
 /// a name it worked out.
@@ -1172,9 +1225,9 @@ fn build_kernel() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `build/krunfw` holds this host's kernel built from the tag and the patches this
-/// checkout pins: the script's own answer, so that the two never judge a kernel apart. Asked
-/// once a run.
+/// Whether `build/krunfw` holds this host's kernel built from the tag, the kernel commit and the
+/// patches this checkout pins: the script's own answer, so that the two never judge a kernel
+/// apart. Asked once a run.
 fn kernel_is_current() -> anyhow::Result<bool> {
     static CURRENT: OnceLock<bool> = OnceLock::new();
     if let Some(current) = CURRENT.get() {

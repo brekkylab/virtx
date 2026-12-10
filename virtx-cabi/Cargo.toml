@@ -1,6 +1,6 @@
 [package]
 name = "virtx-cabi"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "libvirtx_core: virtx-core's C ABI as a library for C, which the Python and Node packages open."
 license = "Apache-2.0"

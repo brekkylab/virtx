@@ -1,0 +1,47 @@
+{
+  "name": "@brekkylab/virtx-web",
+  "version": "0.3.0",
+  "description": "microVM sandbox for AI agents, from the browser: reach a virtx server and run commands in its sandboxes, with virtx-node's API.",
+  "license": "Apache-2.0",
+  "keywords": [
+    "vm",
+    "microvm",
+    "sandbox",
+    "agent",
+    "ai-agents",
+    "code-execution",
+    "llm",
+    "browser",
+    "wasm"
+  ],
+  "homepage": "https://virtx.sh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brekkylab/virtx.git",
+    "directory": "virtx-web"
+  },
+  "bugs": {
+    "url": "https://github.com/brekkylab/virtx/issues"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "type": "module",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "pkg/virtx_web.js",
+    "pkg/virtx_web.d.ts",
+    "pkg/virtx_web_bg.wasm",
+    "pkg/virtx_web_bg.wasm.d.ts"
+  ],
+  "scripts": {
+    "build": "node build.cjs",
+    "prepare": "node build.cjs --release",
+    "pretest": "node build.cjs",
+    "test": "cargo xtask fixture -- node --test --test-concurrency=1 '__test__/**/*.spec.mjs'"
+  }
+}

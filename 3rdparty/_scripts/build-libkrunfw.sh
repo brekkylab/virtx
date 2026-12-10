@@ -6,7 +6,8 @@
 # pinned below.
 #
 # **Patched** with `3rdparty/_patches/libkrunfw/`, applied to the clone of the tag. A
-# kernel is the tag and those patches: either changing builds it again from a new tree.
+# kernel is the tag, the kernel commit below and those patches: any of them changing builds
+# it again from a new tree.
 #
 # **Not below v5.6.2.** Before it, the x86_64 config had `CONFIG_MTRR` off, and
 # `CONFIG_X86_PAT` is `def_bool y` with `depends on MTRR`, so PAT went with it. A guest
@@ -49,8 +50,17 @@
 set -eu
 
 # Pinned for the same reason the submodules are: the kernel config and the ABI version
-# have to match what libkrun expects (KRUNFW_NAME, ABI 5).
-LIBKRUNFW_TAG="${LIBKRUNFW_TAG:-v5.6.2}"
+# have to match what libkrun expects (KRUNFW_NAME, ABI 6).
+LIBKRUNFW_TAG="${LIBKRUNFW_TAG:-v6.0.0}"
+# The kernel's source, a commit of libkrun/linux. The tag's Makefile fetches the head of a
+# branch (`libkrunfw-linux-7.3.x`), which moves, so the tag alone does not name a kernel;
+# this is the head that branch had when the tag was cut, given to make in place of the
+# branch's tarball. Upstream tags such a commit (`v5.6.4-6.12.115` for 6.12) only later, and
+# until then a force-push to the branch can take this one from GitHub's archives.
+LIBKRUNFW_KERNEL="${LIBKRUNFW_KERNEL:-68236f25ff94d308744506a41071f9e5bea49e88}"
+KERNEL_ARGS="KERNEL_REMOTE=https://github.com/libkrun/linux/archive/$LIBKRUNFW_KERNEL.tar.gz"
+KERNEL_ARGS="$KERNEL_ARGS KERNEL_TARBALL=tarballs/linux-$LIBKRUNFW_KERNEL.tar.gz"
+KERNEL_ARGS="$KERNEL_ARGS KERNEL_SOURCES=linux-$LIBKRUNFW_KERNEL"
 IMAGE="${LIBKRUNFW_IMAGE:-ubuntu:24.04}"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -58,9 +68,10 @@ BUILD="$ROOT/build/libkrunfw-build"
 PREFIX="$ROOT/build/krunfw"
 PATCHES="$ROOT/3rdparty/_patches/libkrunfw"
 
-# What a kernel is built from: the tag and the patches, which `.virtx-tree` records in the
-# clone and the container's copy of it, and `.virtx-tree-$TARGET` beside each target's library.
-TREE="$LIBKRUNFW_TAG $(cat "$PATCHES"/*.patch 2>/dev/null | cksum | cut -d' ' -f1)"
+# What a kernel is built from: the tag, the kernel commit and the patches, which `.virtx-tree`
+# records in the clone and the container's copy of it, and `.virtx-tree-$TARGET` beside each
+# target's library.
+TREE="$LIBKRUNFW_TAG $LIBKRUNFW_KERNEL $(cat "$PATCHES"/*.patch 2>/dev/null | cksum | cut -d' ' -f1)"
 
 case "$(uname -s)" in
     Linux) HOST=linux ;;
@@ -90,7 +101,7 @@ case "$TARGET" in
     *) VOLUME="${LIBKRUNFW_VOLUME:-virtx-uvm-libkrunfw}" ;;
 esac
 
-# What the library is called. The Linux name carries the ABI version (`libkrunfw.so.5`,
+# What the library is called. The Linux name carries the ABI version (`libkrunfw.so.6`,
 # renamed so below), so it is matched rather than named.
 case "$TARGET" in
     linux) PATTERN="libkrunfw.so.*" ;;
@@ -117,9 +128,12 @@ fi
 
 mkdir -p "$BUILD" "$PREFIX"
 rm -f "$RECORD"
+# A library of another ABI would stay beside the new one under a name of its own.
+find "$PREFIX" -maxdepth 1 -name "$PATTERN" -exec rm -f {} +
 
-# A tree from another tag or other patches is cloned again rather than moved: the Makefile
-# unpacks the kernel and copies the config in once, so an old tree would keep the old kernel.
+# A tree from another tag, kernel commit or patches is cloned again rather than moved: the
+# Makefile unpacks the kernel and copies the config in once, so an old tree would keep the old
+# kernel.
 if [ "$(cat "$BUILD/libkrunfw/.virtx-tree" 2>/dev/null)" != "$TREE" ]; then
     rm -rf "$BUILD/libkrunfw"
     # LF on every host: Git for Windows checks out CRLF by default, which no patch applies to.
@@ -163,11 +177,11 @@ if [ "$(cat "$SRC/.virtx-tree" 2>/dev/null)" != "$(cat /build/libkrunfw/.virtx-t
 fi
 
 cd "$SRC"
-# The tree is shared by the targets one tag and its patches build, so a library another
-# target linked here would be copied out with this one's.
+# The tree is shared by the targets one tag, kernel commit and patches build, so a library
+# another target linked here would be copied out with this one's.
 rm -f libkrunfw*
 # bin2cbundle.py needs pyelftools; the kernel build needs the rest.
-make ${MAKE_ARGS:-} -j"$(nproc)"
+make ${KERNEL_ARGS} ${MAKE_ARGS:-} -j"$(nproc)"
 cp -v libkrunfw* /out/ 2>/dev/null || true
 if [ -n "${COPY_BACK:-}" ]; then
     cp -v $COPY_BACK /build/libkrunfw/
@@ -178,6 +192,7 @@ EOF
     # is what stops it turning the container-side ones into Windows paths.
     MSYS_NO_PATHCONV=1 docker run --rm \
         -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
+        -e KERNEL_ARGS="$KERNEL_ARGS" \
         -e MAKE_ARGS="${MAKE_ARGS:-}" \
         -e COPY_BACK="${COPY_BACK:-}" \
         -v "$BUILD:/build" \
@@ -193,9 +208,9 @@ case "$TARGET" in
     linux)
         build_in_container
         # Kept under its soname, not the name make gives it. libkrun opens
-        # `libkrunfw.so.5` by that name -- found beside the binary through its
+        # `libkrunfw.so.6` by that name -- found beside the binary through its
         # `$ORIGIN` runpath -- and no `make install` runs here to add the link from
-        # it to `libkrunfw.so.5.6.2`. Renamed rather than linked, so that
+        # it to `libkrunfw.so.6.0.0`. Renamed rather than linked, so that
         # everything downstream copies one file under the one name that works.
         for lib in "$PREFIX"/libkrunfw.so.*.*.*; do
             [ -e "$lib" ] || continue
@@ -218,4 +233,4 @@ case "$TARGET" in
 esac
 
 echo "$TREE" > "$RECORD"
-echo "built libkrunfw ($LIBKRUNFW_TAG) into $PREFIX"
+echo "built libkrunfw ($LIBKRUNFW_TAG, kernel $LIBKRUNFW_KERNEL) into $PREFIX"

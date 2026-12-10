@@ -1013,7 +1013,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1471,7 +1471,8 @@ dependencies = [
 [[package]]
 name = "http-over-x"
 version = "0.1.0"
-source = "git+https://github.com/ailoy-co/http-over-x?rev=048f3840507eb246551e86df57da8ec013a3d030#048f3840507eb246551e86df57da8ec013a3d030"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12af71d535da400351177a1b44ede5cd0482dbd68055a0b9d4f2e3f90f3d5e1b"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -2236,7 +2237,7 @@ checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
 
 [[package]]
 name = "magma-gpu"
-version = "0.1.85"
+version = "0.1.90"
 dependencies = [
  "cfg-if",
  "libc",
@@ -2787,7 +2788,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3039,7 +3040,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3106,7 +3107,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3135,7 +3136,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rutabaga_gfx"
-version = "0.1.85"
+version = "0.1.90"
 dependencies = [
  "cfg-if",
  "libc",
@@ -3598,7 +3599,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4014,7 +4015,7 @@ checksum = "091f1f09cfbf2a78563b562e7a949465cce1aef63b6065645188d995162f8868"
 
 [[package]]
 name = "virtx"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "futures-core",
  "libloading",
@@ -4028,21 +4029,21 @@ dependencies = [
 
 [[package]]
 name = "virtx-cabi"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "virtx-core",
 ]
 
 [[package]]
 name = "virtx-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "virtx-core",
 ]
 
 [[package]]
 name = "virtx-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4137,7 +4138,6 @@ dependencies = [
  "http-body-util",
  "http-over-x",
  "imago",
- "krun-display",
  "krun-init-blob",
  "libc",
  "libkrun",
@@ -4162,6 +4162,18 @@ dependencies = [
  "uuid",
  "virtx-core",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "virtx-web"
+version = "0.3.0"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "serde_json",
+ "virtx-core",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -4344,7 +4356,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -74,7 +74,7 @@ How the forwarding works depends on where the server runs:
 Because everything goes through the server's own HTTP address, the server's machine needs no other port open.
 A sandbox found again with `get_sandbox`, `list_sandbox` or `find_sandbox`, from this program or another, forwards its ports as the one `create_sandbox` answered does.
 
-In the example below, the sandbox opens port 8000 and runs an HTTP server on it, and the forwarder makes it reachable at a local address that a browser or `curl` can open:
+In the example below, the sandbox opens port 8000 and runs Python's HTTP server on it, and the forwarder makes it reachable at a local address that a browser or `curl` can open:
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -82,8 +82,8 @@ In the example below, the sandbox opens port 8000 and runs an HTTP server on it,
 ```python
 from virtx import PortForwarder
 
-sandbox = await client.create_sandbox("alpine:latest", ports=[8000])
-await sandbox.exec(["httpd", "-f", "-p", "8000"])  # started, left running
+sandbox = await client.create_sandbox("python:3.12-slim", ports=[8000])
+await sandbox.exec(["python", "-m", "http.server", "8000"])  # started, left running
 
 with await PortForwarder.open(sandbox, 8000) as forwarder:
     print(f"http://{forwarder.local}")
@@ -95,8 +95,8 @@ with await PortForwarder.open(sandbox, 8000) as forwarder:
 ```js
 const { PortForwarder } = require('@brekkylab/virtx')
 
-const sandbox = await client.createSandbox('alpine:latest', { ports: [8000] })
-await sandbox.exec(['httpd', '-f', '-p', '8000']) // started, left running
+const sandbox = await client.createSandbox('python:3.12-slim', { ports: [8000] })
+await sandbox.exec(['python', '-m', 'http.server', '8000']) // started, left running
 
 const forwarder = await PortForwarder.open(sandbox, 8000)
 console.log(`http://${forwarder.local}`)
@@ -108,9 +108,9 @@ forwarder.close()
 
 ```rust
 let sandbox = client
-    .create_sandbox(&SandboxCreateArgs::new("alpine:latest").port(8000))
+    .create_sandbox(&SandboxCreateArgs::new("python:3.12-slim").port(8000))
     .await?;
-sandbox.exec(&SandboxExecArgs::new(["httpd", "-f", "-p", "8000"])).await?; // started, left running
+sandbox.exec(&SandboxExecArgs::new(["python", "-m", "http.server", "8000"])).await?; // started, left running
 
 let forwarder = PortForwarder::open(&sandbox, 8000, PortSide::Sandbox, None).await?;
 println!("http://{}", forwarder.local());

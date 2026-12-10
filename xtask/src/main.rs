@@ -985,10 +985,10 @@ fn compile_servers(options: &Options) -> anyhow::Result<()> {
 /// puts it there, and the fixture before it serves.
 fn ready(exe: &Path) -> anyhow::Result<()> {
     let kernel = kernel_library()?;
-    // One from another tag or other patches would boot, and fail only what they change.
+    // One from another tag, kernel commit or patches would boot, and fail only what they change.
     ensure!(
         kernel_is_current()?,
-        "{} is not built from this checkout's libkrunfw tag and patches -- run `cargo xtask build kernel`",
+        "{} is not built from this checkout's libkrunfw tag, kernel commit and patches -- run `cargo xtask build kernel`",
         kernel.display()
     );
     let dir = exe
@@ -1175,7 +1175,7 @@ fn alib_dir() -> PathBuf {
 /// Where the guest kernel is built to, and what it is called there.
 ///
 /// One directory under `build/`, like everything else this repository compiles, and the
-/// name is the platform's: `libkrunfw.dll`, `libkrunfw.5.dylib`, `libkrunfw.so.5` -- the
+/// name is the platform's: `libkrunfw.dll`, `libkrunfw.6.dylib`, `libkrunfw.so.6` -- the
 /// soname libkrun opens, which `build-libkrunfw.sh` renames the built file to. The Linux
 /// name carries the ABI version, so this answers with whatever is there rather than with
 /// a name it worked out.
@@ -1225,9 +1225,9 @@ fn build_kernel() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `build/krunfw` holds this host's kernel built from the tag and the patches this
-/// checkout pins: the script's own answer, so that the two never judge a kernel apart. Asked
-/// once a run.
+/// Whether `build/krunfw` holds this host's kernel built from the tag, the kernel commit and the
+/// patches this checkout pins: the script's own answer, so that the two never judge a kernel
+/// apart. Asked once a run.
 fn kernel_is_current() -> anyhow::Result<bool> {
     static CURRENT: OnceLock<bool> = OnceLock::new();
     if let Some(current) = CURRENT.get() {

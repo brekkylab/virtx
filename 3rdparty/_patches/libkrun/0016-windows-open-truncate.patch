@@ -10,7 +10,7 @@ The guest's kernel sends an `open` with `O_TRUNC` for `echo x > file` on a file 
 
 ## What it changes
 
-`do_open` opens a file for `O_TRUNC` with `FILE_OPEN` and empties it through the handle, as `create` does for an existing name; the access `parse_linux_open_flags` gives `O_TRUNC` already includes `GENERIC_WRITE`.
+`do_open` opens a file for `O_TRUNC` with `FILE_OPEN` and empties it through the handle, as `create` does for an existing name.
 Of the two callers of `parse_linux_open_flags`, only `do_open` is given `FILE_OVERWRITE`, since `create` adds `O_CREAT`.
 Emptying the file through the handle sets its modification time as the overwrite did, an already empty file's included (Windows 11, 2026-12-10).
 The overwrite also deleted the file's capabilities, which `HANDLE_KILLPRIV_V2` asks of a truncate whoever makes it, so `do_open` drops them itself with `drop_capabilities_for_a_truncate`, as `create` does, and clears setuid and setgid only for `kill_priv`.

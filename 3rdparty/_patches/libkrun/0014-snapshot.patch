@@ -297,7 +297,7 @@ index 96a76b75..1e09196f 100644
  
  pub trait VmmExitObserver: Send {
 diff --git a/src/devices/src/virtio/fs/device.rs b/src/devices/src/virtio/fs/device.rs
-index c7a2bcc1..1bcc6bc1 100644
+index 24cbf044..558d35f0 100644
 --- a/src/devices/src/virtio/fs/device.rs
 +++ b/src/devices/src/virtio/fs/device.rs
 @@ -63,6 +63,8 @@ pub struct Fs {
@@ -458,7 +458,7 @@ index 73357e09..c3555f00 100644
          self.state.device_status & (set | clr) == set
      }
 diff --git a/src/devices/src/virtio/mod.rs b/src/devices/src/virtio/mod.rs
-index b298df14..917121eb 100644
+index f6e2ce90..6166781a 100644
 --- a/src/devices/src/virtio/mod.rs
 +++ b/src/devices/src/virtio/mod.rs
 @@ -32,6 +32,7 @@ mod mmio;
@@ -611,7 +611,7 @@ index 56637315..7218fb4f 100644
          vm_resources.smbios_oem_strings = Some(builder_cfg.smbios_oem_strings);
      }
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index d13be75e..729964b4 100644
+index 8af054f4..6791710b 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
 @@ -120,6 +120,8 @@ use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
@@ -818,28 +818,28 @@ index d13be75e..729964b4 100644
      {
          guest_mem
 diff --git a/src/libkrun/src/vmm/device_manager/kvm/mmio.rs b/src/libkrun/src/vmm/device_manager/kvm/mmio.rs
-index 732ad768..4ad3d014 100644
+index 30d1c435..7a6a4ca8 100644
 --- a/src/libkrun/src/vmm/device_manager/kvm/mmio.rs
 +++ b/src/libkrun/src/vmm/device_manager/kvm/mmio.rs
-@@ -91,6 +91,9 @@ pub struct MMIODeviceManager {
+@@ -90,6 +90,9 @@ pub struct MMIODeviceManager {
      mmio_base: u64,
      irqs: IrqAllocator,
-     id_to_dev_info: HashMap<(DeviceType, String), MMIODeviceInfo>,
+     device_info: Vec<(DeviceType, MMIODeviceInfo)>,
 +    /// The virtio transports, in the order they were attached: what a snapshot saves and a
 +    /// restore sets again.
 +    pub transports: Vec<Arc<Mutex<devices::virtio::MmioTransport>>>,
  }
  
  impl MMIODeviceManager {
-@@ -104,6 +107,7 @@ impl MMIODeviceManager {
+@@ -103,6 +106,7 @@ impl MMIODeviceManager {
              irqs,
              bus: devices::Bus::new(),
-             id_to_dev_info: HashMap::new(),
+             device_info: Vec::new(),
 +            transports: Vec::new(),
          }
      }
  
-@@ -148,8 +152,10 @@ impl MMIODeviceManager {
+@@ -146,8 +150,10 @@ impl MMIODeviceManager {
  
          mmio_device.set_irq_line(irq);
  
@@ -850,7 +850,7 @@ index 732ad768..4ad3d014 100644
 +            .insert(mmio_device, self.mmio_base, MMIO_LEN)
              .map_err(Error::BusError)?;
          let ret = (self.mmio_base, irq);
-         self.id_to_dev_info.insert(
+         self.device_info.push((
 diff --git a/src/libkrun/src/vmm/linux/vstate.rs b/src/libkrun/src/vmm/linux/vstate.rs
 index c0064595..ada5b39f 100644
 --- a/src/libkrun/src/vmm/linux/vstate.rs
@@ -1091,7 +1091,7 @@ index c0064595..ada5b39f 100644
      #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
      RestoreCounter {
 diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
-index c1af50bd..69d8c9a3 100644
+index faf7ba62..65fba139 100644
 --- a/src/libkrun/src/vmm/mod.rs
 +++ b/src/libkrun/src/vmm/mod.rs
 @@ -18,6 +18,8 @@ pub mod resources;
@@ -1157,7 +1157,7 @@ index c1af50bd..69d8c9a3 100644
      #[cfg(target_os = "linux")]
      fn request_vcpus<T>(&self, event: impl Fn(Sender<T>) -> VcpuEvent) -> Result<Vec<T>> {
          let mut responses = Vec::with_capacity(self.vcpus_handles.len());
-@@ -612,9 +654,14 @@ impl Subscriber for Vmm {
+@@ -613,9 +655,14 @@ impl Subscriber for Vmm {
          #[cfg(any(target_os = "macos", target_os = "linux"))]
          if source == self.vm_ctl_rx.as_raw_fd() && event_set == EventSet::IN {
              while let Ok(Some(req)) = self.vm_ctl_rx.try_recv() {

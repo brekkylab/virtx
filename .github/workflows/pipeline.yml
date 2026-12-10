@@ -228,8 +228,9 @@ jobs:
         with:
           submodules: true
 
-      # A kernel is only its tag, which this script pins, and the patches it applies. runs-on/cache
-      # is actions/cache on GitHub's runners, and keeps its entries in S3 on ours.
+      # A kernel is only its tag and kernel commit, which this script pins, and the patches it
+      # applies. runs-on/cache is actions/cache on GitHub's runners, and keeps its entries in S3
+      # on ours.
       - uses: runs-on/cache@3c223729b4fda74ee12f4976048dd69b420fdd26 # v5
         id: cache
         with:

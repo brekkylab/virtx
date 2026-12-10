@@ -39,8 +39,7 @@ const NAME: &str = env!("CARGO_BIN_NAME");
 /// as long as it runs; `shot` reads it from any other command on the same machine meanwhile.
 ///
 /// The X server comes with this program. An image needs the GUI program and the X libraries it
-/// links, and no X server, VNC server or screenshot tool of its own. It needs `/bin/sh`, which
-/// the X server compiles its keymap with: without one, the screen does not start.
+/// links, and no X server, VNC server or screenshot tool of its own.
 #[derive(Debug, clap::Parser)]
 #[command(arg_required_else_help = true)]
 enum Cli {
@@ -53,8 +52,8 @@ enum Cli {
     ///
     /// A viewer sees the screen and types and clicks into it as a keyboard and mouse would. The
     /// cursor shows where the pointer is, a program moving it included: drawn by the viewer
-    /// when it can, into the screen it is sent otherwise. The clipboard is not shared. OpenGL
-    /// programs (GLX) run too, drawing with the image's own OpenGL.
+    /// when it can, into the screen it is sent otherwise. The clipboard is not shared. Programs
+    /// that need OpenGL from the X server (GLX) do not start on this screen.
     #[command(after_long_help = "Examples:\n  \
         display run -- xterm\n  \
         display run --size 1920x1080 --password secret -- firefox https://example.com\n  \

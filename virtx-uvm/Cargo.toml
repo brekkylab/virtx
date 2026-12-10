@@ -46,7 +46,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # A volume's files, resolved under its root however a guest rearranges the tree under them.
 cap-std = "3"
 # The remote stores a volume mounts: HTTP for their APIs, `chrono` for their RFC 3339
-# timestamps, and `unicode-normalization` because macOS looks a name up decomposed whatever a
+# timestamps (and a job's own), and `unicode-normalization` because macOS looks a name up decomposed whatever a
 # listing returned. Their failures inside are `anyhow`'s. The same reqwest oci-client uses.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "form"] }
 chrono = "0.4"

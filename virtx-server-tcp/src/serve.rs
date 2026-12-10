@@ -1748,9 +1748,17 @@ mod tests {
         let digest = digest.unwrap().to_string();
         let dir = demo.join("sandbox");
         std::fs::create_dir_all(&dir).unwrap();
+        let started_at = "2026-12-10T05:00:00.000Z";
+        let done = json!({
+            "id": "done", "kind": "exec", "pid": 8, "cmd": ["true"], "running": false,
+            "started_at": started_at, "ended_at": "2026-12-10T05:00:01.000Z", "code": 0,
+        });
         let jobs = json!([
-            { "id": "ran", "kind": "exec", "pid": 7, "cmd": ["sleep", "60"], "running": true },
-            { "id": "done", "kind": "exec", "pid": 8, "cmd": ["true"], "running": false, "code": 0 },
+            {
+                "id": "ran", "kind": "exec", "pid": 7, "cmd": ["sleep", "60"], "running": true,
+                "started_at": started_at,
+            },
+            done,
         ]);
         let web = json!({ "port": 8080, "label": "web" });
         let kept = [
@@ -1803,14 +1811,20 @@ mod tests {
             .send("GET", "sandboxes/kept/jobs/", Some("demo"), "")
             .await;
         assert_eq!(status, StatusCode::OK);
-        let jobs: Value = serde_json::from_str(&jobs).unwrap();
+        let mut jobs: Value = serde_json::from_str(&jobs).unwrap();
+        // The one that ran ended as its server came back: later than it started. Both are
+        // written as RFC 3339 in UTC to the millisecond, which order as strings do.
+        let ended_at = jobs[1].as_object_mut().unwrap().remove("ended_at").unwrap();
+        let ended_at = ended_at.as_str().unwrap();
+        assert!(ended_at > started_at, "{ended_at}");
         assert_eq!(
             jobs,
             json!([
-                { "id": "done", "kind": "exec", "pid": 8, "cmd": ["true"], "running": false, "code": 0 },
+                done,
                 {
                     "id": "ran", "kind": "exec", "pid": 7, "cmd": ["sleep", "60"],
-                    "running": false, "code": 137, "reason": "restarted",
+                    "running": false, "started_at": started_at, "code": 137,
+                    "reason": "restarted",
                 },
             ])
         );

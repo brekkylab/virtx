@@ -62,7 +62,8 @@ impl<J, E> StartedJob<J, E> {
 
 ## `SandboxJob`
 
-A process started in a sandbox. It has its `id`, its `sandbox_id`, its `kind`, `pid`, `cmd`, whether it is `running`, and once it has ended, its exit `code` and, if it did not end by itself, the `reason`: `timeout`, `cancelled`, `sandbox_deleted`, `vm_exited`, `oom`, or `restarted`, for one that ran when its server restarted, keeping its sandbox. A reason this version doesn't know is kept as the string the server sent.
+A process started in a sandbox. It has its `id`, its `sandbox_id`, its `kind`, `pid`, `cmd`, whether it is `running`, when it `started_at`, and once it has ended, when it `ended_at`, its exit `code` and, if it did not end by itself, the `reason`: `timeout`, `cancelled`, `sandbox_deleted`, `vm_exited`, `oom`, or `restarted`, for one that ran when its server restarted, keeping its sandbox. A reason this version doesn't know is kept as the string the server sent.
+Python reads the two times as `datetime`s in UTC; Node.js and Rust keep them as the RFC 3339 strings the server sent, which `Date.parse` reads.
 Code that holds only ids gets the job back with `get_sandbox(id)`, then its `job(id)`. In Rust, `SandboxJob` has `id()`, `sandbox_id()` and `info()`.
 
 <Tabs syncKey="lang">
@@ -76,6 +77,8 @@ class SandboxJob:
     pid: int
     cmd: list[str]
     running: bool
+    started_at: datetime
+    ended_at: datetime | None
     code: int | None
     reason: SandboxJobEndReason | None
 ```
@@ -91,6 +94,8 @@ class SandboxJob {
   pid: number
   cmd: string[]
   running: boolean
+  startedAt: string
+  endedAt?: string
   code?: number
   reason?: SandboxJobEndReason
 }

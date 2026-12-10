@@ -8,6 +8,7 @@ import sys
 from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
@@ -294,6 +295,12 @@ class SandboxJob:
     running: bool
     """Whether its process runs still."""
 
+    started_at: datetime
+    """When its process started, in UTC."""
+
+    ended_at: datetime | None = None
+    """Once it has ended, when, in UTC."""
+
     code: int | None = None
     """Once it has ended, its exit code."""
 
@@ -311,6 +318,8 @@ class SandboxJob:
             value["pid"],
             list(value["cmd"]),
             value["running"],
+            datetime.fromisoformat(value["started_at"]),
+            _time(value.get("ended_at")),
             value.get("code"),
             _reason(value),
         )
@@ -399,6 +408,11 @@ def _known(kind: type[E], value: str) -> E | str:
         return kind(value)
     except ValueError:
         return value
+
+
+def _time(value: str | None) -> datetime | None:
+    """An RFC 3339 time, if there is one."""
+    return None if value is None else datetime.fromisoformat(value)
 
 
 def _reason(value: Mapping[str, Any]) -> SandboxJobEndReason | str | None:

@@ -3208,6 +3208,38 @@ async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Hom
     home.volumes.remove("data").unwrap();
 }
 
+/// A volume's file that a write through `>` empties keeps its owner and mode: the guest's
+/// kernel opens a file it has looked up with `O_TRUNC` for that write, rather than creating
+/// it. A writer without CAP_FSETID, as `nobody` is and root is not, also clears its setuid
+/// bit. A second sandbox mounting the volume reads the files so too.
+async fn a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = SandboxCreateArgs {
+        volumes: vec![SandboxVolume {
+            volume: "data".to_owned(),
+            path: "/data".to_owned(),
+            readonly: false,
+        }],
+        ..small()
+    };
+    let writer = home.sandbox(&args, None).await;
+    let write = "echo 'old contents' > /data/root && echo 'old contents' > /data/nobody \
+        && chown 1000:1000 /data/root /data/nobody \
+        && chmod 4755 /data/root && chmod 4777 /data/nobody \
+        && echo new > /data/root && su -s /bin/sh nobody -c 'echo new > /data/nobody'";
+    assert_eq!(run(&writer, &["sh", "-c", write], None).await.unwrap().1, 0);
+    let stat = ["stat", "-c", "%u:%g %a %s", "/data/root", "/data/nobody"];
+    let kept = (
+        vec!["1000:1000 4755 4".to_owned(), "1000:1000 777 4".to_owned()],
+        0,
+    );
+    assert_eq!(run(&writer, &stat, None).await.unwrap(), kept);
+    close(writer).await;
+    let reader = home.sandbox(&args, None).await;
+    assert_eq!(run(&reader, &stat, None).await.unwrap(), kept);
+    close(reader).await;
+}
+
 /// A machine with more virtio-mmio devices than the 16 legacy interrupt lines hold boots, and
 /// each answers: five volumes over the seven devices this sandbox has without them, the last
 /// two of the twelve on lines past 15.
@@ -4051,6 +4083,7 @@ fn main() -> ExitCode {
         a_patch_of_a_sandbox_s_file_is_not_allowed_and_leaves_it,
         of_two_conditional_writes_to_one_file_in_a_sandbox_one_lands,
         of_two_conditional_writes_to_a_mounted_volume_s_file_one_lands,
+        a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode,
     ]);
     // The x86_64 kernels are seeded by their CPU.
     #[cfg(target_arch = "aarch64")]

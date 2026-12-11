@@ -34,7 +34,7 @@ pub(crate) fn host(program: &Path) -> Option<String> {
 }
 
 /// The guest kernel libkrun opens on Linux, from beside the binary it runs in.
-const KRUNFW: &str = "libkrunfw.so.5";
+const KRUNFW: &str = "libkrunfw.so.6";
 
 /// This host's kernel release and its first CPU's identity, which every other's matches.
 fn cpu_and_kernel() -> Option<u64> {

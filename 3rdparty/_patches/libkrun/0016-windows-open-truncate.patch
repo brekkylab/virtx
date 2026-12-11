@@ -12,18 +12,19 @@ The guest's kernel sends an `open` with `O_TRUNC` for `echo x > file` on a file 
 
 `do_open` opens a file for `O_TRUNC` with `FILE_OPEN` and empties it through the handle, as `create` does for an existing name.
 Of the two callers of `parse_linux_open_flags`, only `do_open` is given `FILE_OVERWRITE`, since `create` adds `O_CREAT`.
-Emptying the file through the handle sets its modification time as the overwrite did, an already empty file's included (Windows 11, 2026-12-10).
+Emptying the file through the handle sets its modification time, an already empty file's included, as the overwrite did (Windows 11, 2026-12-10).
 The overwrite also deleted the file's capabilities, which `HANDLE_KILLPRIV_V2` asks of a truncate whoever makes it, so `do_open` drops them itself with `drop_capabilities_for_a_truncate`, as `create` does, and clears setuid and setgid only for `kill_priv`.
+The `open` tests give the file a modification time in 2001 and check that the open sets a later one.
 
 ## When it can go
 
 When upstream's Windows passthrough empties a file for an `open` with `O_TRUNC` without deleting its named streams, and drops the file's capabilities on that truncate.
 ---
- .../src/virtio/fs/windows/passthrough.rs      | 66 ++++++++++++++++++-
- 1 file changed, 64 insertions(+), 2 deletions(-)
+ .../src/virtio/fs/windows/passthrough.rs      | 94 ++++++++++++++++++-
+ 1 file changed, 92 insertions(+), 2 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index 8d6fb145..e6479f2f 100644
+index 8d6fb145..329c5239 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
 @@ -1702,7 +1702,14 @@ impl PassthroughFs {
@@ -61,19 +62,29 @@ index 8d6fb145..e6479f2f 100644
              if let Ok((_, _, Some(mode))) = read_override_stat(&path) {
                  let new_mode = clear_suid_sgid(mode);
                  if new_mode != mode
-@@ -4031,6 +4045,54 @@ mod tests {
+@@ -4031,6 +4045,82 @@ mod tests {
          assert_eq!(entry.attr.st_mode, 0o100755);
      }
  
-+    /// Open `sub/inside.txt` with O_TRUNC, the file holding `stat` as its owner and mode and a
-+    /// capability, and return its attributes after releasing the handle.
++    /// Open `sub/inside.txt` with O_TRUNC, the file holding `data`, `stat` as its owner and mode,
++    /// a capability and a modification time in 2001, and return its attributes after releasing
++    /// the handle.
 +    fn open_inside_truncating(
 +        share: &Share,
 +        fs: &PassthroughFs,
++        data: &[u8],
 +        stat: &[u8],
 +        kill_priv: bool,
 +    ) -> stat64 {
++        fs::write(share.root.join("sub").join("inside.txt"), data).unwrap();
 +        let path = give_inside_an_owner_and_a_capability(share, stat);
++        let in_2001 = Duration::from_secs(1_000_000_000);
++        File::options()
++            .write(true)
++            .open(&path)
++            .unwrap()
++            .set_modified(UNIX_EPOCH + in_2001)
++            .unwrap();
 +        let inode = inside(fs);
 +        let (handle, _) = fs
 +            .open(
@@ -87,7 +98,12 @@ index 8d6fb145..e6479f2f 100644
 +            .unwrap();
 +        assert_eq!(fs::read(&path).unwrap(), b"");
 +        its_capability_is_gone(&path);
-+        fs.getattr(CTX, inode, None).unwrap().0
++        let attr = fs.getattr(CTX, inode, None).unwrap().0;
++        assert!(
++            attr.st_mtime > in_2001.as_secs() as i64,
++            "a truncate sets the modification time"
++        );
++        attr
 +    }
 +
 +    #[test]
@@ -95,7 +111,20 @@ index 8d6fb145..e6479f2f 100644
 +        let share = Share::new("open-truncate");
 +        let fs = share.served();
 +
-+        let attr = open_inside_truncating(&share, &fs, b"1000:1000:0104755", false);
++        let attr = open_inside_truncating(&share, &fs, b"shared", b"1000:1000:0104755", false);
++
++        assert_eq!(
++            (attr.st_uid, attr.st_gid, attr.st_mode, attr.st_size),
++            (1000, 1000, 0o104755, 0)
++        );
++    }
++
++    #[test]
++    fn an_open_with_o_trunc_of_an_empty_file_sets_its_modification_time() {
++        let share = Share::new("open-truncate-empty");
++        let fs = share.served();
++
++        let attr = open_inside_truncating(&share, &fs, b"", b"1000:1000:0104755", false);
 +
 +        assert_eq!(
 +            (attr.st_uid, attr.st_gid, attr.st_mode, attr.st_size),
@@ -108,7 +137,7 @@ index 8d6fb145..e6479f2f 100644
 +        let share = Share::new("open-killpriv");
 +        let fs = share.served();
 +
-+        let attr = open_inside_truncating(&share, &fs, b"1000:1000:0104755", true);
++        let attr = open_inside_truncating(&share, &fs, b"shared", b"1000:1000:0104755", true);
 +
 +        assert_eq!(attr.st_mode, 0o100755);
 +    }

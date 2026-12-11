@@ -7,7 +7,7 @@
 //! ```
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -64,11 +64,13 @@ impl Record {
         serde_json::from_slice(&json).map_err(|e| failed(e.into()))
     }
 
-    /// Write it as sandbox `id`'s record under `dir`, whole or not at all.
+    /// Write it as sandbox `id`'s record under `dir`, whole or not at all, and synced
+    /// ([`crate::durable::replace`]).
     pub(super) fn write(&self, dir: &Path, id: &str) -> io::Result<()> {
-        let part = Record::part(dir, id);
-        fs::write(&part, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(&part, Record::path(dir, id))
+        let bytes = serde_json::to_vec_pretty(self)?;
+        crate::durable::replace(&Record::path(dir, id), &Record::part(dir, id), |file| {
+            file.write_all(&bytes)
+        })
     }
 }
 

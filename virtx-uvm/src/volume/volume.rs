@@ -104,6 +104,14 @@ impl Store {
         let root = root.into();
         let dir = root.join("volume");
         fs::create_dir_all(&dir).map_err(|e| Error::io(format!("making {}", dir.display()), e))?;
+        // What a delete cut short left of a volume, under a name none can have ([`delete`]).
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') && name.ends_with(".removing") {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
         Ok(Store { root })
     }
 
@@ -228,14 +236,7 @@ impl Volume {
             io::ErrorKind::NotFound => Error::Unknown(name.clone()),
             _ => Error::io(format!("opening {}", at.display()), e),
         })?;
-        let table = dir.join("mounts.json");
-        let mounts = match fs::read(&table) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                Error::io(format!("reading {}", table.display()), io::Error::other(e))
-            })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(Error::io(format!("reading {}", table.display()), e)),
-        };
+        let mounts = read_mounts(&dir)?;
         Ok(Volume {
             name,
             dir,
@@ -302,6 +303,7 @@ impl Volume {
                 "a mount cannot be at the volume's root".into(),
             ));
         }
+        let _changing = self.changing()?;
         let clash = self.mounts.iter().find(|mount| {
             relative(&mount.path)
                 .is_ok_and(|other| at.starts_with(&other) || other.starts_with(&at))
@@ -334,6 +336,7 @@ impl Volume {
     /// Take away the mount at `path`, and the directory it was shown in if that is empty.
     pub fn unmount(&mut self, path: &str) -> Result<()> {
         let at = relative(path)?;
+        let _changing = self.changing()?;
         let before = self.mounts.len();
         self.mounts
             .retain(|mount| relative(&mount.path).map_or(true, |other| other != at));
@@ -593,25 +596,36 @@ impl Volume {
         }
     }
 
+    /// The volume's `writing` lock, held until what this answers drops, and its mounts read
+    /// again under it: a change to them -- this process's or another's, from another request --
+    /// is made to the mounts as they are, never to a copy one before it has changed since.
+    fn changing(&mut self) -> Result<File> {
+        let at = self.dir.join("writing");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&at)
+            .and_then(|file| file.lock().map(|()| file))
+            .map_err(|e| Error::io(format!("locking {}", at.display()), e))?;
+        self.mounts = read_mounts(&self.dir)?;
+        Ok(lock)
+    }
+
     /// Write the mounts readable by this user alone, beside their name, and move them under it
-    /// once whole.
+    /// once whole and synced ([`crate::durable::replace`]).
     fn keep(&self) -> Result<()> {
         let at = self.dir.join("mounts.json");
         let part = self.dir.join("mounts.json.part");
-        let written = File::create(&part)
-            .and_then(|file| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                }
-                serde_json::to_writer(file, &self.mounts).map_err(io::Error::other)
-            })
-            .and_then(|()| fs::rename(&part, &at));
-        if written.is_err() {
-            let _ = fs::remove_file(&part);
-        }
-        written.map_err(|e| Error::io(format!("writing {}", at.display()), e))
+        crate::durable::replace(&at, &part, |file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            serde_json::to_writer(file, &self.mounts).map_err(io::Error::other)
+        })
+        .map_err(|e| Error::io(format!("writing {}", at.display()), e))
     }
 
     /// `e`, from an operation on `path` in this volume.
@@ -637,6 +651,18 @@ fn delete(dir: &Path, name: &str, alone: Hold) -> Result<()> {
     ));
     fs::rename(dir, &gone).map_err(|e| Error::io(format!("removing {}", dir.display()), e))?;
     fs::remove_dir_all(&gone).map_err(|e| Error::io(format!("removing {}", gone.display()), e))
+}
+
+/// The mounts of the volume whose own directory is `dir`, as `mounts.json` keeps them: none
+/// if it has none.
+fn read_mounts(dir: &Path) -> Result<Vec<Mount>> {
+    let table = dir.join("mounts.json");
+    match fs::read(&table) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| Error::io(format!("reading {}", table.display()), io::Error::other(e))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(Error::io(format!("reading {}", table.display()), e)),
+    }
 }
 
 fn lock(dir: &Path, name: &str) -> Result<File> {
@@ -992,6 +1018,41 @@ mod tests {
         ] {
             assert!(!volume.answers(path), "{path}");
         }
+    }
+
+    /// Two changes to a volume's mounts, each through a handle opened before the other's change
+    /// -- two requests at once -- are both kept: a change is made to the mounts as they are.
+    #[test]
+    fn mounts_changed_through_two_handles_at_once_are_both_kept() {
+        let scratch = Scratch::new("mounts-at-once");
+        scratch.0.create("v").unwrap();
+        let notion = || MountSource::Notion {
+            api_key: "k".into(),
+        };
+        let mut one = scratch.0.open("v").unwrap();
+        let mut two = scratch.0.open("v").unwrap();
+        one.mount("a".into(), notion()).unwrap();
+        two.mount("b".into(), notion()).unwrap();
+        let paths = |volume: &Volume| -> Vec<String> {
+            volume.mounts().iter().map(|m| m.path.clone()).collect()
+        };
+        assert_eq!(paths(&scratch.0.open("v").unwrap()), ["a", "b"]);
+
+        one.unmount("b").unwrap();
+        assert_eq!(paths(&scratch.0.open("v").unwrap()), ["a"]);
+    }
+
+    /// What a delete cut short left of a volume is gone once its store is opened again, and the
+    /// volumes beside it stay.
+    #[test]
+    fn what_a_delete_cut_short_left_is_gone_when_the_store_opens() {
+        let scratch = Scratch::new("removing-left");
+        scratch.0.create("kept").unwrap();
+        let left = scratch.0.root().join("volume").join(".gone.0123.removing");
+        fs::create_dir_all(left.join("files")).unwrap();
+        let store = Store::new(scratch.0.root()).unwrap();
+        assert!(!left.exists());
+        assert_eq!(store.list().unwrap(), ["kept"]);
     }
 
     #[test]

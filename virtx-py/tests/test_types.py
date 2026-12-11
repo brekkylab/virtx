@@ -1,10 +1,10 @@
 import collections.abc
 import typing
 
-from virtx import ImageJob, SandboxJob
+from virtx import Client, ImageJob, SandboxJob
 
 
-def test_log_is_annotated_as_an_async_generator_so_aclosing_accepts_it() -> None:
-    for log in (ImageJob.log, SandboxJob.log):
-        origin = typing.get_origin(typing.get_type_hints(log)["return"])
-        assert origin is collections.abc.AsyncGenerator, origin
+def test_job_logs_and_image_transfers_are_annotated_as_async_generators() -> None:
+    for method in (ImageJob.log, SandboxJob.log, Client.download_image, Client.upload_image):
+        origin = typing.get_origin(typing.get_type_hints(method)["return"])
+        assert origin is collections.abc.AsyncGenerator, (method.__qualname__, origin)

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use http_over_x::sse::Log;
 use tokio::sync::oneshot;
-use virtx_core::{SandboxJob, SandboxJobEnd, SandboxJobEndReason, SandboxJobEntry};
+use virtx_core::{SandboxJob, SandboxJobEnd, SandboxJobEndReason, SandboxJobEntry, SandboxJobKind};
 
 use super::sandbox::{LOG_LIMIT, SIGKILL};
 use crate::machine::wire::Taken;
@@ -44,8 +44,25 @@ pub(super) struct Written {
 }
 
 impl Job {
+    /// A job for the process `pid` started now, as `id`, running `cmd`, its stdin open if
+    /// `stdin`.
+    pub(super) fn started(id: String, pid: u32, cmd: Vec<String>, stdin: bool) -> Arc<Job> {
+        let job = SandboxJob {
+            id,
+            kind: SandboxJobKind::Exec,
+            pid,
+            cmd,
+            running: true,
+            started_at: now(),
+            ended_at: None,
+            code: None,
+            reason: None,
+        };
+        Job::new(job, stdin)
+    }
+
     /// A job for `job`, its stdin open if `stdin`.
-    pub(super) fn new(job: SandboxJob, stdin: bool) -> Arc<Job> {
+    fn new(job: SandboxJob, stdin: bool) -> Arc<Job> {
         Arc::new(Job {
             job: Mutex::new(job),
             log: Log::new(LOG_LIMIT, SandboxJobEntry::Truncated {}),
@@ -60,11 +77,15 @@ impl Job {
     }
 
     /// `job`, as a sandbox kept past its process had it, known again: ended as it ended, or,
-    /// one that ran then, as killed for its server's restart. Its log is its end alone.
+    /// one that ran then, as killed for its server's restart, ended as it is known again, as
+    /// is one a server that kept no times kept ended. Its log is its end alone.
     pub(super) fn kept(mut job: SandboxJob) -> Arc<Job> {
         if job.running {
             (job.running, job.code) = (false, Some(128 + SIGKILL));
             job.reason = Some(SandboxJobEndReason::Restarted);
+        }
+        if job.ended_at.is_none() {
+            job.ended_at = Some(ended_now(&job.started_at));
         }
         let end = SandboxJobEnd {
             code: job.code.unwrap_or(128 + SIGKILL),
@@ -130,6 +151,7 @@ impl Job {
         self.log.end(SandboxJobEntry::End(end), || {
             let mut job = self.job.lock().unwrap();
             (job.running, job.code, job.reason) = (false, Some(code), reason);
+            job.ended_at = Some(ended_now(&job.started_at));
             *self.ended_at.lock().unwrap() = Some(Instant::now());
         });
     }
@@ -202,27 +224,91 @@ impl Job {
     }
 }
 
+/// The time now, as the protocol writes one: RFC 3339, in UTC, to the millisecond.
+pub(super) fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// The time now, for the end of a job that started at `started_at`: never before it, which a
+/// clock stepped back, or one behind the host's that started it, would write. Times written
+/// as [`now`] writes them order as their strings do.
+fn ended_now(started_at: &str) -> String {
+    now().max(started_at.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use virtx_core::SandboxJobKind;
+    use chrono::{DateTime, Utc};
 
     use super::*;
     use crate::sandbox::Error;
 
     fn job() -> Arc<Job> {
-        let job = SandboxJob {
-            id: "j".into(),
-            kind: SandboxJobKind::Exec,
-            pid: 7,
-            cmd: vec!["cat".into()],
-            running: true,
-            code: None,
-            reason: None,
+        Job::started("j".into(), 7, vec!["cat".into()], true)
+    }
+
+    fn time(at: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(at).unwrap().to_utc()
+    }
+
+    #[test]
+    fn a_job_says_when_it_started_and_once_it_ends_when_it_ended() {
+        // Written to the millisecond, so a time written is up to one under the one it was.
+        let before = Utc::now() - chrono::TimeDelta::milliseconds(1);
+        let job = job();
+        let started = job.get();
+        assert!(started.started_at.ends_with('Z'), "{}", started.started_at);
+        let started_at = time(&started.started_at);
+        assert!(started_at >= before && started_at <= Utc::now());
+        assert_eq!(started.ended_at, None);
+
+        job.end(0, false);
+        let ended = job.get();
+        assert_eq!(ended.started_at, started.started_at);
+        let ended_at = ended.ended_at.expect("an ended job says when it ended");
+        assert!(time(&ended_at) >= started_at);
+
+        job.end(1, false);
+        assert_eq!(
+            job.get().ended_at,
+            Some(ended_at),
+            "only its first end counts"
+        );
+    }
+
+    #[test]
+    fn a_job_kept_running_across_a_restart_ends_then_and_one_ended_keeps_its_end() {
+        let running = job().get();
+        let kept = Job::kept(running.clone()).get();
+        assert_eq!(kept.started_at, running.started_at);
+        let ended_at = kept.ended_at.expect("killed for the restart, it has ended");
+        assert!(time(&ended_at) >= time(&running.started_at));
+
+        let ended = SandboxJob {
+            ended_at: Some("2026-12-10T05:00:01.000Z".into()),
+            running: false,
+            code: Some(0),
+            ..running
         };
-        Job::new(job, true)
+        assert_eq!(Job::kept(ended.clone()).get(), ended);
+    }
+
+    #[test]
+    fn a_job_never_ends_before_it_started_whatever_the_clock_says() {
+        let started_at = "2999-01-01T00:00:00.000Z";
+        let ahead = SandboxJob {
+            started_at: started_at.into(),
+            ..job().get()
+        };
+        let kept = Job::kept(ahead.clone()).get();
+        assert_eq!(kept.ended_at.as_deref(), Some(started_at));
+
+        let running = Job::new(ahead, false);
+        running.end(0, false);
+        assert_eq!(running.get().ended_at.as_deref(), Some(started_at));
     }
 
     #[tokio::test]

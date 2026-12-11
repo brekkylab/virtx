@@ -330,7 +330,7 @@ mod tests {
 
         use crate::{SandboxExecArgs, SandboxExecItem, SandboxJobEntry};
 
-        const JOB: &str = r#"{"id":"j","kind":"exec","pid":1,"cmd":["x"],"running":true}"#;
+        const JOB: &str = r#"{"id":"j","kind":"exec","pid":1,"cmd":["x"],"running":true,"started_at":"2026-12-10T05:00:00.000Z"}"#;
         let entries = |from: u64, to: u64| -> String {
             (from..=to)
                 .map(|id| match id {

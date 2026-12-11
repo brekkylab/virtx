@@ -4017,6 +4017,7 @@ checksum = "091f1f09cfbf2a78563b562e7a949465cce1aef63b6065645188d995162f8868"
 name = "virtx"
 version = "0.3.0"
 dependencies = [
+ "chrono",
  "futures-core",
  "libloading",
  "log",

@@ -597,6 +597,50 @@ fn a_process_is_read_with_its_log_its_job_first() {
     }
 }
 
+#[test]
+fn a_job_says_when_it_started_and_once_it_has_ended_when_it_ended() {
+    let time = |at: &str| chrono::DateTime::parse_from_rfc3339(at).unwrap();
+    for client in [common::client(), common::tcp_client()] {
+        common::alpine(&client);
+        let sandbox = client
+            .create_sandbox(&SandboxCreateArgs::new(ALPINE))
+            .wait()
+            .unwrap();
+        let sleep = sandbox
+            .exec(&SandboxExecArgs::new(["sleep", "60"]))
+            .wait()
+            .unwrap();
+        let started_at = sleep.info().started_at.clone();
+        assert_eq!(time(&started_at).offset().local_minus_utc(), 0);
+        assert_eq!(sleep.info().ended_at, None);
+        let listed = sandbox.jobs().wait().unwrap();
+        let listed = listed.iter().find(|j| j.id() == sleep.id()).unwrap();
+        assert_eq!(listed.info().started_at, started_at);
+        assert_eq!(listed.info().ended_at, None);
+
+        sleep.signal("SIGKILL").wait().unwrap();
+        assert_eq!(sleep.complete(false).wait().unwrap(), 137);
+        let listed = sandbox.jobs().wait().unwrap();
+        let listed = listed.iter().find(|j| j.id() == sleep.id()).unwrap();
+        assert_eq!(listed.info().started_at, started_at);
+        let ended_at = listed.info().ended_at.clone().expect("it has ended");
+        assert!(
+            time(&ended_at) >= time(&started_at),
+            "{ended_at} < {started_at}"
+        );
+        let got = sandbox.job(sleep.id()).wait().unwrap();
+        assert_eq!(got.info().ended_at.as_deref(), Some(&*ended_at));
+
+        // The job an exec answers with its log is the job, its start and all.
+        let mut items = sandbox.exec_with_log(&SandboxExecArgs::new(["true"]));
+        let Some(Ok(SandboxExecItem::Job(job))) = items.wait_next() else {
+            panic!("its job first");
+        };
+        assert!(time(&job.started_at) >= time(&started_at));
+        sandbox.remove().wait().unwrap();
+    }
+}
+
 /// `virtx-server-tcp` answers an exec that accepts `text/event-stream` with its job as the first
 /// event, with no `id`, then its log numbered as the job's own log is, and the job's path in
 /// `Location`; and one that does not with the job alone.

@@ -4099,10 +4099,11 @@ fn main() -> ExitCode {
             a_sandbox_s_iptables_adds_the_rules_a_container_engine_does
         ]);
     }
-    // A Windows host keeps a volume's file's owner and mode in a stream of the file. On a Linux
-    // host the guest's `chown` changes the host file's own owner, and is refused to a server
-    // without CAP_CHOWN, as on GitHub's runners.
-    if cfg!(windows) {
+    // A Windows host keeps a volume's file's owner and mode in a stream of the file, and a macOS
+    // host in an xattr. On a Linux host they are the host file's own: a server that does not run
+    // as 1000:1000 needs CAP_CHOWN for the guest's `chown`, which GitHub's runners do not give
+    // it, and the host's kernel clears the setuid bit when one without CAP_FSETID writes the file.
+    if cfg!(not(target_os = "linux")) {
         beside.extend(tests![
             a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode
         ]);

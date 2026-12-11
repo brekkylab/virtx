@@ -89,7 +89,7 @@ mod tests {
             let err = mount(path).expect_err(&format!("{path:?} should be refused"));
             match err {
                 Error::Client(msg) => assert!(
-                    msg.contains("volume's root"),
+                    msg.contains(&format!("{path:?}")) && msg.contains("volume's root"),
                     "unexpected message for {path:?}: {msg}"
                 ),
                 other => panic!("expected Error::Client for {path:?}, got {other:?}"),

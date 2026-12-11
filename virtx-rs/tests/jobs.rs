@@ -6,7 +6,7 @@ use futures_core::Stream;
 use virtx::{
     ImageJobEnd, ImageJobEntry, ImageJobKind, ImageName, MountSource, Recipe, RegistryAuth,
     SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJobEnd, SandboxJobEndReason,
-    SandboxJobEntry, SandboxResizeArgs, SandboxResources, Source, Step,
+    SandboxJobEntry, SandboxResizeArgs, SandboxState, Source, Step,
 };
 
 mod common;
@@ -127,13 +127,11 @@ fn a_resized_sandbox_boots_so_and_its_disk_only_grows() {
 
         let grown = SandboxResizeArgs::default().vcpus(2).disk_gib(2);
         let resized = sandbox.resize(&grown).wait().unwrap();
-        let parked = SandboxResources {
-            vcpus: 2,
-            memory_mib: 512,
-            disk_gib: 2,
-            up: false,
-        };
-        assert_eq!(resized, parked);
+        let info = resized.info();
+        let size = (info.vcpus, info.memory_mib, info.disk_gib, info.state);
+        assert_eq!(size, (Some(2), Some(512), Some(2), SandboxState::Parked));
+        let got = client.get_sandbox(sandbox.id()).wait().unwrap();
+        assert_eq!(got.info(), info);
         assert_eq!(common::run(&sandbox, &["nproc"]).0, ["2"]);
         let df = ["sh", "-c", "df -k / | awk 'NR==2 {print $2}'"];
         let kib: u64 = common::run(&sandbox, &df).0[0].parse().unwrap();

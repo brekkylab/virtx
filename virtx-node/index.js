@@ -1071,10 +1071,10 @@ class Project {
   }
 }
 
-// A sandbox the server holds, as making it or asking for it answered (`id`, `image`, `running`,
-// `ports`), and the client that reaches it, to run processes in it and
-// read and write its files, its root as its processes see it. Dropping it leaves the sandbox;
-// `remove` removes it.
+// A sandbox the server holds, as making it or asking for it answered (`id`, `image`, `tag`,
+// `state`, `running`, `vcpus`, `memoryMib`, `diskGib`, `createdAt`, `ports`), and the client that
+// reaches it, to run processes in it and read and write its files, its root as its processes see
+// it. Dropping it leaves the sandbox; `remove` removes it.
 class Sandbox extends Files {
   constructor(client, info) {
     super()
@@ -1132,10 +1132,10 @@ class Sandbox extends Files {
   }
 
   // Resizes it: its `vcpus` and `memoryMib` from its VM's next boot on, and its disk grown, never
-  // shrunk, to `diskGib` as its VM next boots. Answers its size as it is to be, and whether its
-  // VM is `up` now.
+  // shrunk, to `diskGib` as its VM next boots. Answers it as it is to be, with its `state` now.
   async resize(options = {}) {
-    return this.client._call('virtx_client_resize_sandbox', { ...options, id: this.id })
+    const info = await this.client._call('virtx_client_resize_sandbox', { ...options, id: this.id })
+    return new Sandbox(this.client, info)
   }
 
   // Stops it, ends its jobs and forgets it, with everything it wrote outside its volumes.

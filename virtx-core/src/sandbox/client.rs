@@ -6,7 +6,7 @@ use sse_stream::SseStream;
 
 use super::{
     Sandbox, SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJob, SandboxJobEntry,
-    SandboxResizeArgs, SandboxResources, SandboxSignalArgs, SandboxStdinArgs,
+    SandboxResizeArgs, SandboxSignalArgs, SandboxState, SandboxStdinArgs,
 };
 use crate::{Client, Error, LogEntry};
 use http_over_x::{full, segment};
@@ -63,16 +63,33 @@ pub(crate) async fn get(client: &Client, id: &str) -> Result<Sandbox, Error> {
     Ok(client.wire().get(&sandbox(id), client.headers()).await?)
 }
 
-/// Resize the sandbox `id` as `args` says.
+/// Resize the sandbox `id` as `args` says, answered as it is to be. A server before `state`
+/// answers its size alone, `{vcpus, memory_mib, disk_gib, up}`: the sandbox is then read again,
+/// with that size and, by `up`, up or parked.
 pub(crate) async fn resize(
     client: &Client,
     id: &str,
     args: &SandboxResizeArgs,
-) -> Result<SandboxResources, Error> {
-    Ok(client
+) -> Result<Sandbox, Error> {
+    let resized: serde_json::Value = client
         .wire()
         .patch(&sandbox(id), client.headers(), args)
-        .await?)
+        .await?;
+    if resized.get("id").is_some() {
+        return serde_json::from_value(resized).map_err(|e| Error::Client(e.to_string()));
+    }
+    let mut now = get(client, id).await?;
+    let size = |member: &str| resized[member].as_u64().and_then(|n| u32::try_from(n).ok());
+    now.vcpus = size("vcpus").and_then(|n| u8::try_from(n).ok());
+    now.memory_mib = size("memory_mib");
+    now.disk_gib = size("disk_gib");
+    if now.state != SandboxState::Exited {
+        now.state = match resized["up"].as_bool() {
+            Some(false) => SandboxState::Parked,
+            _ => SandboxState::Up,
+        };
+    }
+    Ok(now)
 }
 
 /// Stop the sandbox `id`, end its jobs, and forget it, with everything it wrote outside
@@ -275,6 +292,55 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
         url
+    }
+
+    /// A resize answered by a server before `state`, its size alone, is the sandbox read again
+    /// with that size, parked or up as `up` says; answered whole, it is the answer.
+    #[tokio::test]
+    async fn a_resize_answered_with_its_size_alone_reads_the_sandbox_again() {
+        use axum::routing::patch;
+        use serde_json::json;
+
+        let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resized = {
+            let up = up.clone();
+            move || async move {
+                let up = up.load(std::sync::atomic::Ordering::SeqCst);
+                Json(json!({"vcpus": 2, "memory_mib": 1024, "disk_gib": 4, "up": up}))
+            }
+        };
+        let got = || async { Json(json!({"id": "s", "image": "sha256:00", "running": true})) };
+        let old = Router::new().route("/sandboxes/s", patch(resized).get(got));
+        let client = Client::connect(&serve(old).await, Auth::None).unwrap();
+        let args = SandboxResizeArgs::default().vcpus(2);
+
+        let parked = resize(&client, "s", &args).await.unwrap();
+        assert_eq!(
+            (parked.id.as_str(), parked.state),
+            ("s", SandboxState::Parked)
+        );
+        let size = (parked.vcpus, parked.memory_mib, parked.disk_gib);
+        assert_eq!(size, (Some(2), Some(1024), Some(4)));
+        up.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            resize(&client, "s", &args).await.unwrap().state,
+            SandboxState::Up
+        );
+
+        let whole = || async {
+            Json(
+                json!({"id": "s", "image": "sha256:00", "state": "parked", "running": true,
+                "vcpus": 2, "memory_mib": 1024, "disk_gib": 4,
+                "created_at": "2026-12-11T00:00:00.000Z"}),
+            )
+        };
+        let new = Router::new().route("/sandboxes/s", patch(whole));
+        let client = Client::connect(&serve(new).await, Auth::None).unwrap();
+        let answered = resize(&client, "s", &args).await.unwrap();
+        assert_eq!(
+            answered.created_at.as_deref(),
+            Some("2026-12-11T00:00:00.000Z")
+        );
     }
 
     /// A sandbox is found by its name in `?name=`, encoded; of what a server answers, only one

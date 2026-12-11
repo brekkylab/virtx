@@ -611,10 +611,11 @@ struct VirtxFuture *virtx_client_copy_file(struct VirtxClient *client,
                                            size_t args_len);
 
 // Answers with the sandboxes, as
-// `[{"id": "...", "image": "algorithm:hex", "running": bool,
-// "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...", "label"?}]}, ...]`, a
-// port in the sandbox's `url` the loopback address a server on this machine answers for
-// it.
+// `[{"id": "...", "name"?: "...", "image": "algorithm:hex", "tag"?: "name:tag",
+// "state": "up" | "parked" | "exited", "running": bool, "vcpus"?: n, "memory_mib"?: n,
+// "disk_gib"?: n, "created_at"?: "RFC 3339", "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...",
+// "label"?}], "abins"?: ["..."], "error"?: "..."}, ...]`, a port in the sandbox's `url` the
+// loopback address a server on this machine answers for it.
 //
 // # Safety
 //
@@ -724,8 +725,8 @@ struct VirtxFuture *virtx_client_find_sandbox(struct VirtxClient *client,
                                               size_t args_len);
 
 // Resizes the sandbox `id`, given `{"id": "...", "vcpus": n, "memory_mib": n,
-// "disk_gib": n}`, all but `id` optional. Answers with its size as it is to be, as
-// `{"vcpus": n, "memory_mib": n, "disk_gib": n, "up": bool}`.
+// "disk_gib": n}`, all but `id` optional. Answers with the sandbox, as
+// `virtx_client_list_sandbox` answers each, its size as it is to be.
 //
 // # Safety
 //

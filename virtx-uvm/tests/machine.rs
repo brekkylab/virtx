@@ -26,7 +26,7 @@ use futures_util::{
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use virtx_core::{
     ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJobEnd, SandboxJobEndReason,
-    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources, SandboxVolume, Step,
+    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxState, SandboxVolume, Step,
 };
 use virtx_uvm::backend::{Backing, Held, Refusal, Stored, Wanted};
 use virtx_uvm::disks::{Disks, DynStorage, Held as DiskHeld, MachineDisk, set_disks};
@@ -392,7 +392,7 @@ async fn a_kept_sandbox_is_known_again_past_its_server_parked_with_what_it_wrote
     assert_eq!(known.len(), 1, "the one not made to be kept goes");
     let again = &known[0];
     assert_eq!(again.id(), id);
-    assert!(again.answer().running);
+    assert_eq!(again.answer().state, SandboxState::Parked);
     // Its jobs are kept, the one that ran then ended by the restart, each log its end alone.
     let ended: Vec<_> = again
         .jobs()
@@ -430,12 +430,12 @@ async fn a_kept_sandbox_whose_machine_ends_on_its_own_has_exited_past_its_server
     let reset = run(&sandbox, &["sh", "-c", "sync; reboot -f"], None);
     let ended = tokio::time::timeout(Duration::from_secs(60), reset).await;
     assert_eq!(ended.expect("its machine ended").unwrap().1, 137);
-    assert!(!sandbox.answer().running);
+    assert_eq!(sandbox.answer().state, SandboxState::Exited);
 
     leave(sandbox).await;
     let known = home.kept();
     assert_eq!(known.len(), 1);
-    assert!(!known[0].answer().running);
+    assert_eq!(known[0].answer().state, SandboxState::Exited);
     let after = run(&known[0], &["true"], None).await;
     assert!(matches!(after, Err(SandboxError::Ended)), "{after:?}");
     close(Arc::clone(&known[0])).await;
@@ -692,7 +692,7 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
     };
     let again = take_in().await.unwrap();
     assert_eq!(again.id(), id);
-    assert!(again.answer().running);
+    assert_eq!(again.answer().state, SandboxState::Parked);
     assert_eq!(
         told.read(),
         [
@@ -1120,7 +1120,7 @@ async fn a_job_s_end_says_why_the_server_ended_it_and_only_then(home: Home) {
         reason: Some(SandboxJobEndReason::VmExited),
     };
     assert_eq!(ended, exited);
-    assert!(!sandbox.answer().running);
+    assert_eq!(sandbox.answer().state, SandboxState::Exited);
     close(sandbox).await;
     // Its sandbox deleted under it: its log, read from before, reads on to its end, which says
     // so, apart from its own removal.
@@ -1466,6 +1466,50 @@ async fn a_machine_boots_only_with_room_given_back_as_it_goes_down(home: Home) {
     assert_eq!(Limit::taken(), 1);
     close(first).await;
     assert_eq!(Limit::taken(), 0);
+}
+
+/// A sandbox answers where its machine is -- up as it is made, parked, up again for a job, and
+/// exited once closed -- with its size, when it was made, and the tag it was made by, which one
+/// made by digest has none of.
+async fn a_sandbox_answers_where_its_machine_is_and_how_it_was_made(home: Home) {
+    let rfc3339 = |at: &str| chrono::DateTime::parse_from_rfc3339(at).unwrap().to_utc();
+    // Written to the millisecond, so a time written is up to one under the one it was.
+    let before = chrono::Utc::now() - chrono::TimeDelta::milliseconds(1);
+    let sandbox = home.sandbox(&small(), None).await;
+    let made = sandbox.answer();
+    assert_eq!(made.state, SandboxState::Up);
+    assert_eq!(made.tag.as_deref(), Some(ALPINE));
+    assert!(made.image.starts_with("sha256:"), "{}", made.image);
+    assert!(made.running);
+    let size = (made.vcpus, made.memory_mib, made.disk_gib);
+    assert_eq!(size, (Some(4), Some(1024), Some(2)));
+    let created_at = made.created_at.clone().expect("when it was made");
+    assert!(created_at.ends_with('Z'), "{created_at}");
+    let created_at = rfc3339(&created_at);
+    assert!(before <= created_at && created_at <= chrono::Utc::now());
+
+    sandbox.park().await.unwrap();
+    assert_eq!(sandbox.answer().state, SandboxState::Parked);
+    run(&sandbox, &["true"], None).await.unwrap();
+    let again = sandbox.answer();
+    assert_eq!(again.state, SandboxState::Up);
+    assert_eq!(again.created_at, made.created_at, "made once");
+
+    let mut by_digest = small();
+    by_digest.image = ImageName::Digest {
+        digest: made.image.clone(),
+    };
+    let other = home.sandbox(&by_digest, None).await;
+    let answered = other.answer();
+    assert_eq!((answered.tag, answered.image), (None, made.image));
+
+    close(Arc::clone(&sandbox)).await;
+    let closed = sandbox.answer();
+    assert_eq!(
+        (closed.state, closed.running),
+        (SandboxState::Exited, false)
+    );
+    close(other).await;
 }
 
 async fn a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway(home: Home) {
@@ -1914,13 +1958,20 @@ async fn a_resized_sandbox_boots_so_with_its_disk_grown_and_is_kept_so(home: Hom
         "{refused:?}"
     );
     let grown = sandbox.resize(&resize(None, None, Some(3))).await.unwrap();
-    let up = SandboxResources {
-        vcpus: 2,
-        memory_mib: 1024,
-        disk_gib: 3,
-        up: true,
+    let size = |sandbox: virtx_core::Sandbox| {
+        let virtx_core::Sandbox {
+            vcpus,
+            memory_mib,
+            disk_gib,
+            state,
+            ..
+        } = sandbox;
+        (vcpus, memory_mib, disk_gib, state)
     };
-    assert_eq!(grown, up);
+    assert_eq!(
+        size(grown),
+        (Some(2), Some(1024), Some(3), SandboxState::Up)
+    );
     assert!(sandbox.is_up(), "not parked for its disk");
     assert_eq!(disk(&sandbox).await, 1, "the size it booted with");
 
@@ -1935,13 +1986,12 @@ async fn a_resized_sandbox_boots_so_with_its_disk_grown_and_is_kept_so(home: Hom
 
     // Unused: parked for its vCPUs and memory, and booted so.
     let resized = sandbox.resize(&resize(Some(3), Some(1536), None)).await;
-    let parked = SandboxResources {
-        vcpus: 3,
-        memory_mib: 1536,
-        disk_gib: 3,
-        up: false,
-    };
-    assert_eq!(resized.unwrap(), parked);
+    let resized = resized.unwrap();
+    assert_eq!(resized, sandbox.answer(), "answered as it is now");
+    assert_eq!(
+        size(resized),
+        (Some(3), Some(1536), Some(3), SandboxState::Parked)
+    );
     assert_eq!(said(&sandbox, "nproc").await, "3");
     let meminfo = "awk '/MemTotal/ {print $2}' /proc/meminfo";
     let kib: u64 = said(&sandbox, meminfo).await.parse().unwrap();
@@ -1969,8 +2019,8 @@ async fn a_resized_sandbox_boots_so_with_its_disk_grown_and_is_kept_so(home: Hom
     assert_eq!(said(again, "nproc").await, "3");
     let grown = again.resize(&resize(None, None, Some(4))).await.unwrap();
     assert_eq!(
-        (grown.disk_gib, grown.up),
-        (4, true),
+        (grown.disk_gib, grown.state),
+        (Some(4), SandboxState::Up),
         "left up for its disk"
     );
     leave(Arc::clone(again)).await;
@@ -2011,8 +2061,8 @@ async fn a_sandbox_s_args_are_what_it_was_made_with_as_last_resized(home: Home) 
     };
     let now = sandbox.resize(&resize).await.unwrap();
     let mut resized = made.clone();
-    resized.vcpus = Some(now.vcpus);
-    resized.memory_mib = Some(now.memory_mib);
+    resized.vcpus = now.vcpus;
+    resized.memory_mib = now.memory_mib;
     resized.disk_gib = Some(2);
     assert_eq!(sandbox.args(), resized);
 
@@ -2044,7 +2094,7 @@ async fn a_sandbox_whose_disk_fails_to_grow_boots_on_it_as_it_was(home: Home) {
     // A file with holes larger than the disk, which a grow reads whole and refuses.
     said(&sandbox, "truncate -s 2G /root/f && echo kept > /root/kept").await;
     let grown = sandbox.resize(&resize(3)).await.unwrap();
-    assert_eq!((grown.disk_gib, grown.up), (3, true));
+    assert_eq!((grown.disk_gib, grown.state), (Some(3), SandboxState::Up));
 
     // Its grow fails, and it boots on its disk as it was, which the embedder's disks still know.
     sandbox.park().await.unwrap();
@@ -2058,7 +2108,7 @@ async fn a_sandbox_whose_disk_fails_to_grow_boots_on_it_as_it_was(home: Home) {
 
     // Taken down to the size it has, not under it; and grown at a later boot once it can be.
     let back = sandbox.resize(&resize(2)).await.unwrap();
-    assert_eq!(back.disk_gib, 2);
+    assert_eq!(back.disk_gib, Some(2));
     said(&sandbox, "rm /root/f").await;
     sandbox.park().await.unwrap();
     assert_eq!(disk(&sandbox).await, 2);
@@ -2067,7 +2117,7 @@ async fn a_sandbox_whose_disk_fails_to_grow_boots_on_it_as_it_was(home: Home) {
         matches!(refused, Err(SandboxError::Invalid(_))),
         "{refused:?}"
     );
-    assert_eq!(sandbox.resize(&resize(2)).await.unwrap().disk_gib, 2);
+    assert_eq!(sandbox.resize(&resize(2)).await.unwrap().disk_gib, Some(2));
     close(sandbox).await;
 }
 
@@ -3124,7 +3174,7 @@ async fn a_sandbox_closed_twice_at_once_ends_once(home: Home) {
     let cmd = ["sleep", "30"].map(String::from).to_vec();
     let job = sandbox.exec(cmd, false, None).await.unwrap();
     tokio::join!(close(Arc::clone(&sandbox)), close(Arc::clone(&sandbox)));
-    assert!(!sandbox.answer().running);
+    assert_eq!(sandbox.answer().state, SandboxState::Exited);
     assert!(!job.get().running);
     assert!(sandbox.jobs().is_empty());
     let after = run(&sandbox, &["true"], None).await;
@@ -4010,6 +4060,7 @@ fn main() -> ExitCode {
         a_command_its_memory_runs_out_of_ends_oom_and_one_killed_otherwise_does_not,
         each_machine_s_coming_up_and_going_down_is_told_in_order_with_when,
         a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway,
+        a_sandbox_answers_where_its_machine_is_and_how_it_was_made,
         a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs,
         a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file,
         a_sandbox_closed_while_it_syncs_hears_its_guest_sync,

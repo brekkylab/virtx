@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { before, test } from 'node:test'
 
-import { Client, init, VirtxError } from '../index.js'
+import { Client, init, Sandbox, VirtxError } from '../index.js'
 
 // The image the sandbox here is made of, pulled unless the server has it.
 const ALPINE = 'alpine:3.20'
@@ -98,13 +98,19 @@ test("a volume's files are written and read as bytes and text", async () => {
   }
 })
 
-test("a sandbox's job is started, its log iterated and its end answered", async () => {
+test("a sandbox's job is started, its log iterated and its end answered, and it is resized", async () => {
   const client = fixture()
   if (!(await client.listImage()).some((image) => image.reference.endsWith(ALPINE))) {
     await client.pullImage(ALPINE).complete()
   }
-  const sandbox = await client.createSandbox(ALPINE)
+  const sandbox = await client.createSandbox(ALPINE, { memoryMib: 512 })
   try {
+    assert.deepEqual([sandbox.state, sandbox.running], ['up', true])
+    assert.equal(sandbox.tag, ALPINE)
+    assert.equal(sandbox.memoryMib, 512)
+    assert.ok(Number.isInteger(sandbox.vcpus) && Number.isInteger(sandbox.diskGib))
+    assert.ok(!Number.isNaN(Date.parse(sandbox.createdAt)), sandbox.createdAt)
+
     const entries = []
     for await (const entry of sandbox.exec(['sh', '-c', 'echo out; echo err >&2; exit 3'])) {
       entries.push(entry)
@@ -122,6 +128,13 @@ test("a sandbox's job is started, its log iterated and its end answered", async 
     const job = await sandbox.exec(['true'])
     assert.equal(await job.complete(), 0)
     assert.equal((await job.get()).running, false)
+
+    const resized = await sandbox.resize({ vcpus: 1 })
+    assert.ok(resized instanceof Sandbox)
+    assert.equal(resized.id, sandbox.id)
+    assert.deepEqual([resized.state, resized.running], ['parked', true])
+    assert.deepEqual([resized.vcpus, resized.memoryMib], [1, 512])
+    assert.equal(resized.createdAt, sandbox.createdAt)
   } finally {
     await sandbox.remove()
     await client.close()

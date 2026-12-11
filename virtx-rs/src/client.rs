@@ -21,8 +21,8 @@ use virtx_core::{
     PackageSandboxCreateArgs, ProjectCreateArgs, ProjectListOutputItem as ProjectInfo,
     ProjectMemberListOutputItem as ProjectMemberInfo, Recipe, RegistryAuth, Role,
     Sandbox as SandboxInfo, SandboxCreateArgs, SandboxExecArgs, SandboxExecItem,
-    SandboxJob as SandboxJobInfo, SandboxJobEntry, SandboxResizeArgs, SandboxResources,
-    VolumeCreateArgs, VolumeListOutputItem as VolumeInfo, VolumeMountListOutputItem,
+    SandboxJob as SandboxJobInfo, SandboxJobEntry, SandboxResizeArgs, VolumeCreateArgs,
+    VolumeListOutputItem as VolumeInfo, VolumeMountListOutputItem,
 };
 
 use crate::{
@@ -796,15 +796,17 @@ impl Client {
         call.map(move |info| info.map(|info| Sandbox::new(client.clone(), info)))
     }
 
-    /// Resize the sandbox `id` as `args` says.
+    /// Resize the sandbox `id` as `args` says, answered as it is to be.
     pub(crate) fn resize_sandbox(
         &self,
         id: impl AsRef<str>,
         args: &SandboxResizeArgs,
-    ) -> Call<SandboxResources> {
+    ) -> Call<Sandbox> {
         let mut args = serde_json::to_value(args).expect("a resize serializes");
         args["id"] = json!(id.as_ref());
-        self.call(self.api.virtx_client_resize_sandbox, args)
+        let client = self.clone();
+        let call: Call<SandboxInfo> = self.call(self.api.virtx_client_resize_sandbox, args);
+        call.map(move |info| Sandbox::new(client.clone(), info))
     }
 
     /// Stop the sandbox `id`, end its jobs, and forget it, with everything it wrote outside

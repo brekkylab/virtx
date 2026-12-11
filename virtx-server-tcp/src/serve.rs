@@ -1753,22 +1753,40 @@ mod tests {
             { "id": "done", "kind": "exec", "pid": 8, "cmd": ["true"], "running": false, "code": 0 },
         ]);
         let web = json!({ "port": 8080, "label": "web" });
+        let made_later = "2026-12-11T06:00:00.000Z";
         let kept = [
-            // An older server's, with the port keys it kept.
+            // An older server's, with the port keys it kept, and neither when it was made nor
+            // the tag it was made by.
             (
                 "kept",
-                json!({ "c".repeat(64): 8080 }),
+                json!({ "keys": { "c".repeat(64): 8080 } }),
                 false,
                 jobs,
                 web.clone(),
             ),
-            ("ended", json!({}), true, json!([]), json!(8080)),
+            // This server's, made by a tag, the size asked for.
+            (
+                "ended",
+                json!({ "tag": "kept:1", "created_at": made_later }),
+                true,
+                json!([]),
+                json!(8080),
+            ),
         ];
-        for (id, keys, exited, jobs, port) in kept {
+        for (id, more, exited, jobs, port) in kept {
             std::fs::write(dir.join(format!("{id}.ext4")), b"").unwrap();
             let image = json!({ "type": "digest", "digest": digest });
-            let args = json!({ "image": image, "ports": [port] });
-            let record = json!({ "args": args, "keys": keys, "exited": exited, "jobs": jobs });
+            let args = match id {
+                "ended" => {
+                    json!({ "image": image, "ports": [port], "vcpus": 2, "memory_mib": 1024, "disk_gib": 8 })
+                }
+                _ => json!({ "image": image, "ports": [port] }),
+            };
+            let mut record = json!({ "args": args, "exited": exited, "jobs": jobs });
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
             std::fs::write(dir.join(format!("{id}.json")), record.to_string()).unwrap();
         }
         // What a making cut short before its record leaves, and a record whose disk is gone.
@@ -1779,17 +1797,46 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let mut listed: Vec<Value> = serde_json::from_str(&listed).unwrap();
         listed.sort_by_key(|sandbox| sandbox["id"].as_str().unwrap().to_owned());
+        // The older server's made when its disk was, as its record does not say.
+        let made = listed[1]["created_at"].as_str().unwrap().to_owned();
+        let since = chrono::Utc::now()
+            - chrono::DateTime::parse_from_rfc3339(&made)
+                .unwrap()
+                .to_utc();
+        assert!(since.num_seconds() < 60, "{since}");
         assert_eq!(
             listed,
             [
-                json!({ "id": "ended", "image": digest, "running": false, "ports": [{ "port": 8080, "on": "sandbox" }] }),
-                json!({ "id": "kept", "image": digest, "running": true, "ports": [{ "port": 8080, "on": "sandbox", "label": "web" }] }),
+                json!({
+                    "id": "ended", "image": digest, "tag": "kept:1", "state": "exited",
+                    "running": false, "vcpus": 2, "memory_mib": 1024, "disk_gib": 8,
+                    "created_at": made_later, "ports": [{ "port": 8080, "on": "sandbox" }],
+                }),
+                json!({
+                    "id": "kept", "image": digest, "state": "parked", "running": true,
+                    "vcpus": 4, "memory_mib": 4096, "disk_gib": 2, "created_at": made,
+                    "ports": [{ "port": 8080, "on": "sandbox", "label": "web" }],
+                }),
             ]
         );
         let (status, got) = served.send("GET", "sandboxes/kept", Some("demo"), "").await;
         assert_eq!(status, StatusCode::OK);
         let got: Value = serde_json::from_str(&got).unwrap();
         assert_eq!(got, listed[1]);
+        // Resized, it is answered whole, as it is to be, with `up` for clients before `state`:
+        // parked, so no machine boots for it.
+        let (status, resized) = served
+            .send("PATCH", "sandboxes/kept", Some("demo"), r#"{"vcpus": 2}"#)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        let mut resized: Value = serde_json::from_str(&resized).unwrap();
+        let up = resized.as_object_mut().unwrap().remove("up");
+        assert_eq!(up, Some(json!(false)));
+        let mut expected = listed[1].clone();
+        expected["vcpus"] = json!(2);
+        assert_eq!(resized, expected);
+        let (_, got) = served.send("GET", "sandboxes/kept", Some("demo"), "").await;
+        assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), expected);
         let mut left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -1876,7 +1923,8 @@ mod tests {
         let ports = json!([{ "port": 9222, "on": "local", "label": "cdp" }, 5037]);
         let args = json!({ "image": image, "ports": ports });
         std::fs::write(dir.join("kept.ext4"), b"").unwrap();
-        let record = json!({ "args": args, "exited": false, "jobs": [] });
+        let made = "2026-12-11T05:00:00.123Z";
+        let record = json!({ "args": args, "exited": false, "jobs": [], "created_at": made });
         std::fs::write(dir.join("kept.json"), record.to_string()).unwrap();
 
         let port = served.port_url("sandboxes/kept/client-ports/9222");
@@ -1912,7 +1960,7 @@ mod tests {
     }
 
     /// A sandbox a server before this one kept that this one cannot know again -- its record
-    /// not read, or its image gone -- is listed, not running, with why in `error`: a record
+    /// not read, or its image gone -- is listed, `exited`, with why in `error`: a record
     /// that does not read is told by the failure's kind, not by its path. Every other request
     /// about it is refused `409` `ended`, saying why the same way, and it keeps its project from
     /// being removed until its `DELETE` removes it, its disk and record with it.
@@ -1924,7 +1972,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let gone = format!("sha256:{}", "0".repeat(64));
         let image = json!({ "type": "digest", "digest": gone });
-        let record = json!({ "args": { "image": image } }).to_string();
+        let made = "2026-12-11T05:00:00.123Z";
+        let record = json!({ "args": { "image": image }, "tag": "lost:1", "created_at": made });
+        let record = record.to_string();
         for (id, record) in [("unread", "not json".to_owned()), ("lost", record)] {
             std::fs::write(dir.join(format!("{id}.ext4")), b"").unwrap();
             std::fs::write(dir.join(format!("{id}.json")), record).unwrap();
@@ -1938,11 +1988,24 @@ mod tests {
             .iter_mut()
             .map(|sandbox| sandbox.as_object_mut().unwrap().remove("error"))
             .collect();
+        // One whose record does not read was made when its disk was.
+        let unread_made = listed[1].as_object_mut().unwrap().remove("created_at");
+        let unread_made = unread_made.unwrap();
+        let unread_made = chrono::DateTime::parse_from_rfc3339(unread_made.as_str().unwrap());
+        let since = chrono::Utc::now() - unread_made.unwrap().to_utc();
+        assert!(since.num_seconds() < 60, "{since}");
         assert_eq!(
             listed,
             [
-                json!({ "id": "lost", "image": gone, "running": false }),
-                json!({ "id": "unread", "image": "", "running": false }),
+                json!({
+                    "id": "lost", "image": gone, "tag": "lost:1", "state": "exited",
+                    "running": false, "vcpus": 4, "memory_mib": 4096, "disk_gib": 2,
+                    "created_at": made,
+                }),
+                json!({
+                    "id": "unread", "image": "", "state": "exited", "running": false,
+                    "vcpus": 0, "memory_mib": 0, "disk_gib": 0,
+                }),
             ]
         );
         let said = |why: &str| {
@@ -1960,8 +2023,8 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            serde_json::from_str::<Value>(&got).unwrap()["running"],
-            false
+            serde_json::from_str::<Value>(&got).unwrap()["state"],
+            "exited"
         );
 
         let exec = r#"{"cmd": ["true"]}"#;
@@ -2465,7 +2528,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let image = json!({ "type": "digest", "digest": digest.to_string() });
         let args = json!({ "image": image, "ports": [8080] });
-        let record = json!({ "args": args, "keys": { "c".repeat(64): 8080 } });
+        let made = "2026-12-11T05:00:00.123Z";
+        let record = json!({ "args": args, "keys": { "c".repeat(64): 8080 }, "created_at": made });
         std::fs::write(dir.join("kept.ext4"), b"").unwrap();
         std::fs::write(dir.join("kept.json"), record.to_string()).unwrap();
         let registry =
@@ -2558,7 +2622,8 @@ mod tests {
         let dir = home.root.join("sandbox");
         std::fs::create_dir_all(&dir).unwrap();
         let image = json!({ "type": "digest", "digest": digest });
-        let record = json!({ "args": { "image": image, "ports": [8080] } });
+        let made = "2026-12-11T05:00:00.123Z";
+        let record = json!({ "args": { "image": image, "ports": [8080] }, "created_at": made });
         std::fs::write(dir.join("moved.ext4"), b"").unwrap();
         std::fs::write(dir.join("moved.json"), record.to_string()).unwrap();
         let (status, _) = served
@@ -2571,7 +2636,8 @@ mod tests {
             (taken.id.as_str(), taken.image.as_str()),
             ("moved", digest.as_str())
         );
-        assert!(taken.running);
+        assert_eq!(taken.state, virtx_core::SandboxState::Parked);
+        assert_eq!(taken.created_at.as_deref(), Some(made));
         let (status, got) = served
             .send("GET", "sandboxes/moved", Some("demo"), "")
             .await;
@@ -2678,7 +2744,8 @@ mod tests {
         for (id, image) in [("a", &digest), ("b", &digest), ("lost", &gone)] {
             let image = json!({ "type": "digest", "digest": image });
             std::fs::write(dir.join(format!("{id}.ext4")), b"").unwrap();
-            let record = json!({ "args": { "image": image } });
+            let made = "2026-12-11T05:00:00.123Z";
+            let record = json!({ "args": { "image": image }, "created_at": made });
             std::fs::write(dir.join(format!("{id}.json")), record.to_string()).unwrap();
         }
         let (status, _) = served.send("GET", "sandboxes/", Some("demo"), "").await;

@@ -62,8 +62,8 @@ impl<J, E> StartedJob<J, E> {
 
 ## `SandboxJob`
 
-A process started in a sandbox. It has its `id`, its `sandbox_id`, its `kind`, `pid`, `cmd`, whether it is `running`, when it `started_at`, and once it has ended, when it `ended_at`, its exit `code` and, if it did not end by itself, the `reason`: `timeout`, `cancelled`, `sandbox_deleted`, `vm_exited`, `oom`, or `restarted`, for one that ran when its server restarted, keeping its sandbox. A reason this version doesn't know is kept as the string the server sent.
-Python reads the two times as `datetime`s in UTC; Node.js and Rust keep them as the RFC 3339 strings the server sent, which `Date.parse` reads.
+A process started in a sandbox. It has its `id`, its `sandbox_id`, its `kind`, `pid`, `cmd`, whether it is `running`, when it started (`started_at`), and once it has ended, when it ended (`ended_at`), its exit `code` and, if it did not end by itself, the `reason`: `timeout`, `cancelled`, `sandbox_deleted`, `vm_exited`, `oom`, or `restarted`, for one that ran when its server restarted, keeping its sandbox. A reason this version doesn't know is kept as the string the server sent.
+Python reads the two times as `datetime`s in UTC; Node.js and Rust keep them as the RFC 3339 strings the server sent, which `Date.parse` reads in JavaScript and `chrono::DateTime::parse_from_rfc3339` in Rust.
 Code that holds only ids gets the job back with `get_sandbox(id)`, then its `job(id)`. In Rust, `SandboxJob` has `id()`, `sandbox_id()` and `info()`.
 
 <Tabs syncKey="lang">

@@ -706,8 +706,6 @@ class Sandbox extends Files {
   }
 }
 
-// A process run in a sandbox (`id`, `kind`, `pid`, `cmd`, `running`, `code`), and the client and
-// sandbox, `sandboxId`, that reach it. Dropping it leaves the job; `remove` removes it.
 // A package the server keeps, as keeping it or asking for it answered, and the client that
 // reaches it: what makes sandboxes of it. Dropping it leaves the package; `remove` removes it.
 class Package {
@@ -784,6 +782,9 @@ class AppClient {
 
 if (Symbol.asyncDispose) AppClient.prototype[Symbol.asyncDispose] = AppClient.prototype.close
 
+// A process run in a sandbox (`id`, `kind`, `pid`, `cmd`, `running`, `startedAt`, `endedAt`,
+// `code`), and the client and sandbox, `sandboxId`, that reach it. Dropping it leaves the job;
+// `remove` removes it.
 class SandboxJob {
   constructor(client, sandbox, info) {
     Object.defineProperty(this, 'sandboxId', { value: sandbox })

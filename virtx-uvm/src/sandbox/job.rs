@@ -77,13 +77,15 @@ impl Job {
     }
 
     /// `job`, as a sandbox kept past its process had it, known again: ended as it ended, or,
-    /// one that ran then, as killed for its server's restart, ended as it is known again. Its
-    /// log is its end alone.
+    /// one that ran then, as killed for its server's restart, ended as it is known again, as
+    /// is one a server that kept no times kept ended. Its log is its end alone.
     pub(super) fn kept(mut job: SandboxJob) -> Arc<Job> {
         if job.running {
             (job.running, job.code) = (false, Some(128 + SIGKILL));
             job.reason = Some(SandboxJobEndReason::Restarted);
-            job.ended_at = Some(now());
+        }
+        if job.ended_at.is_none() {
+            job.ended_at = Some(ended_now(&job.started_at));
         }
         let end = SandboxJobEnd {
             code: job.code.unwrap_or(128 + SIGKILL),
@@ -149,7 +151,7 @@ impl Job {
         self.log.end(SandboxJobEntry::End(end), || {
             let mut job = self.job.lock().unwrap();
             (job.running, job.code, job.reason) = (false, Some(code), reason);
-            job.ended_at = Some(now());
+            job.ended_at = Some(ended_now(&job.started_at));
             *self.ended_at.lock().unwrap() = Some(Instant::now());
         });
     }
@@ -223,8 +225,15 @@ impl Job {
 }
 
 /// The time now, as the protocol writes one: RFC 3339, in UTC, to the millisecond.
-fn now() -> String {
+pub(super) fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// The time now, for the end of a job that started at `started_at`: never before it, which a
+/// clock stepped back, or one behind the host's that started it, would write. Times written
+/// as [`now`] writes them order as their strings do.
+fn ended_now(started_at: &str) -> String {
+    now().max(started_at.to_owned())
 }
 
 #[cfg(test)]
@@ -285,6 +294,21 @@ mod tests {
             ..running
         };
         assert_eq!(Job::kept(ended.clone()).get(), ended);
+    }
+
+    #[test]
+    fn a_job_never_ends_before_it_started_whatever_the_clock_says() {
+        let started_at = "2999-01-01T00:00:00.000Z";
+        let ahead = SandboxJob {
+            started_at: started_at.into(),
+            ..job().get()
+        };
+        let kept = Job::kept(ahead.clone()).get();
+        assert_eq!(kept.ended_at.as_deref(), Some(started_at));
+
+        let running = Job::new(ahead, false);
+        running.end(0, false);
+        assert_eq!(running.get().ended_at.as_deref(), Some(started_at));
     }
 
     #[tokio::test]

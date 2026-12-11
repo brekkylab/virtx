@@ -31,13 +31,17 @@ pub(in crate::cli) struct ProviderArgs {
 
 #[derive(Debug, PartialEq, Subcommand)]
 pub(in crate::cli) enum SignInCommand {
-    /// Sign in, approving the code shown.
+    /// Sign in, approving the code shown: unless a session kept still gives a token.
     Login {
         /// The server to sign in to, which says who its provider is.
         url: Option<String>,
         /// What is asked of the provider: `offline_access` for a session that lasts.
         #[arg(long, default_value = "openid email profile offline_access")]
         scope: String,
+        /// Sign in again though a session kept still gives a token: as another account, with
+        /// another `--scope`, or in place of that session.
+        #[arg(long)]
+        force: bool,
     },
     /// Print an ID token, refreshed.
     Token {
@@ -63,7 +67,7 @@ pub(in crate::cli) fn run(provider: &ProviderArgs, command: SignInCommand) -> u8
         let sign_in = sign_in(provider, server, &dir)?;
         let refused = std::env::var_os(http_over_x::TOKEN_REFUSED).is_some();
         match command {
-            SignInCommand::Login { scope, .. } => login(&dir, &sign_in, &scope, open),
+            SignInCommand::Login { scope, force, .. } => login(&dir, &sign_in, &scope, force, open),
             SignInCommand::Token { json } => {
                 let kept = token(&dir, &sign_in, refused)?;
                 match json {
@@ -171,8 +175,21 @@ fn announce(code: &str, page: &str, open: impl FnOnce(&str)) {
 }
 
 /// Sign in to `sign_in`'s provider asking for `scope`, the page to approve the code on opened
-/// by `open`.
-fn login(dir: &Path, sign_in: &SignIn, scope: &str, open: impl FnOnce(&str)) -> anyhow::Result<()> {
+/// by `open` -- unless the sign-in is not `force`d and the session kept for it refreshes, as the
+/// client and with the secret `sign_in` gives, whatever its ID token has left: that session is
+/// kept, the provider the one signed in to.
+fn login(
+    dir: &Path,
+    sign_in: &SignIn,
+    scope: &str,
+    force: bool,
+    open: impl FnOnce(&str),
+) -> anyhow::Result<()> {
+    if !force && let Ok(kept) = token(dir, sign_in, true) {
+        session::keep_sign_in(dir, sign_in)?;
+        eprintln!("Already signed in as {}.", who(&kept.token));
+        return Ok(());
+    }
     let provider = discover(sign_in)?;
     let codes = provider.device(scope)?;
     let page = codes
@@ -287,7 +304,7 @@ mod tests {
 
         let mut opened = None;
         let open = |page: &str| opened = Some(page.to_owned());
-        login(&dir, &sign_in, "openid", open).unwrap();
+        login(&dir, &sign_in, "openid", false, open).unwrap();
         // The page the provider answered, a web page.
         assert_eq!(opened, Some(format!("{}/approve", sign_in.issuer)));
         assert_eq!(session::signed_in(&dir).unwrap().issuer, sign_in.issuer);
@@ -338,11 +355,76 @@ mod tests {
 
     #[test]
     #[ignore = "against the fixture's provider, as `cargo xtask test` runs it"]
+    fn login_asks_for_no_code_while_a_session_kept_gives_a_token_unless_forced() {
+        let (_, sign_in) = fixture();
+        let dir = std::env::temp_dir().join(format!("virtx-cli-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let session = Session::new(&dir, &sign_in);
+        let signs_in = |force| {
+            let mut opened = false;
+            login(&dir, &sign_in, "openid", force, |_| opened = true).unwrap();
+            opened
+        };
+
+        assert!(signs_in(false), "the first asks for a code");
+        // Each after it refreshes the session, and asks for no code.
+        let signed_in = session.kept().unwrap().unwrap();
+        assert!(!signs_in(false), "a session that gives a token is kept");
+        let refreshed = session.kept().unwrap().unwrap();
+        assert_ne!(refreshed, signed_in);
+
+        assert!(signs_in(true), "forced, it signs in again");
+        let forced = session.kept().unwrap().unwrap();
+        assert_ne!(forced, refreshed);
+
+        // Ended at the provider while the ID token kept has a day left: signed in again.
+        assert!(!signs_in(false));
+        let lasting = session.kept().unwrap().unwrap();
+        discover(&sign_in).unwrap().revoke(&lasting);
+        assert!(
+            signs_in(false),
+            "a session ended at the provider is signed in again"
+        );
+        assert_ne!(session.kept().unwrap().unwrap(), lasting);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sign_in_the_provider_has_not_taken_is_not_kept() {
+        let dir = std::env::temp_dir().join(format!("virtx-cli-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Nothing answers at a `.invalid` name.
+        let with_secret = SignIn {
+            issuer: "https://idp.invalid".into(),
+            client_id: "virtx".into(),
+            client_secret: Some("secret".into()),
+        };
+        session::keep_sign_in(&dir, &with_secret).unwrap();
+        let session = Session::new(&dir, &with_secret);
+        session.keep("r-kept").unwrap();
+        let kept = Kept {
+            token: "id-kept".into(),
+            expires_at: now() + 3600,
+        };
+        session.keep_id(&kept).unwrap();
+
+        let without = SignIn {
+            client_secret: None,
+            ..with_secret.clone()
+        };
+        assert!(login(&dir, &without, "openid", false, |_| unreachable!()).is_err());
+        let secret = session::signed_in(&dir).unwrap().client_secret;
+        assert_eq!(secret, with_secret.client_secret);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "against the fixture's provider, as `cargo xtask test` runs it"]
     fn runs_at_once_refresh_a_session_once_and_share_what_it_gave() {
         let (_, sign_in) = fixture();
         let dir = std::env::temp_dir().join(format!("virtx-cli-at-once-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        login(&dir, &sign_in, "openid", |_| {}).unwrap();
+        login(&dir, &sign_in, "openid", false, |_| {}).unwrap();
 
         // The one signing in issued has a minute left, so each would refresh it; the provider takes
         // a refresh token once.

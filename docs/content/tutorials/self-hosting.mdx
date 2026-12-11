@@ -171,7 +171,7 @@ Users add each other to projects by user name, so with the default claim, teamma
 
    **Cause:** The token was not signed by `oidc.issuer` for its `client_id`, or it expired, or the provider has not verified the user's email.
 
-   **Fix:** Sign in again with `virtx login <url>`. With the default `username_claim`, verify the email at the provider, or set another claim.
+   **Fix:** Sign in again with `virtx login --force <url>`: without `--force`, a session that still gives a token is kept. With the default `username_claim`, verify the email at the provider, or set another claim.
 
 2. **`not signed in; run virtx login <the server's URL>`**
 

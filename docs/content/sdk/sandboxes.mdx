@@ -158,7 +158,10 @@ pub fn find_sandbox(&self, name: impl AsRef<str>) -> Call<Option<Sandbox>>
 
 ## `Sandbox`
 
-A sandbox as the server returned it, and the client that reaches it. It has its `id`, the `name` it was made with, the digest of its `image`, whether it is `running`, its `ports`, its `abins`, and an `error` for one its server kept across a restart but could not know again, such as one whose image is gone: that one takes nothing but `remove`.
+A sandbox as the server returned it, and the client that reaches it. It has its `id`, the `name` it was made with, the digest of its `image` and the `tag` it was made by, if it was made by one, its `state`, its size, when it was made, its `ports`, its `abins`, and an `error` for one its server kept across a restart but could not know again, such as one whose image is gone: that one is `exited` and takes nothing but `remove`.
+`state` is where its VM is: `up`, it runs; `parked`, the server stopped it while nothing used the sandbox, and boots it again for the next command or request to its files; or `exited`, it ended on its own or with the sandbox, and nothing boots it again.
+`running` is whether it is not `exited`. `vcpus`, `memory_mib` and `disk_gib` are its size as it will be, what its VM boots with from its next boot on. `created_at` is when the server made it, in UTC. A server older than `state` answers none of `tag`, the size and `created_at`, and its `running` sandboxes as `up`.
+Each is as the server returned it: `get_sandbox` asks again.
 In Rust, `Sandbox` has `id()`, `name()` and `info()`, which holds the rest.
 
 <Tabs syncKey="lang">
@@ -169,7 +172,13 @@ class Sandbox(Files):
     id: str
     name: str | None
     image: str
+    tag: str | None
+    state: SandboxState  # UP, PARKED or EXITED
     running: bool
+    vcpus: int | None
+    memory_mib: int | None
+    disk_gib: int | None
+    created_at: datetime | None
     ports: list[SandboxPort]
     abins: list[str]
     error: str | None
@@ -183,7 +192,13 @@ class Sandbox extends Files {
   id: string
   name?: string
   image: string
+  tag?: string
+  state: 'up' | 'parked' | 'exited'
   running: boolean
+  vcpus?: number
+  memoryMib?: number
+  diskGib?: number
+  createdAt?: string // RFC 3339, in UTC
   ports?: SandboxPort[]
   abins?: string[]
   error?: string
@@ -270,34 +285,34 @@ pub fn job(&self, id: impl AsRef<str>) -> Call<SandboxJob>
 
 Changes its `vcpus` and `memory_mib` from its VM's next boot, and grows its disk to `disk_gib`; anything left out stays as it is.
 A sandbox in which nothing runs has its VM stopped at once for its vCPUs or memory to change; one in use is refused with `409`. A disk only grows: a smaller `disk_gib` is refused with `400`, and a resize of the disk alone stops nothing.
-Returns its size as it will be, and `up`, whether its VM is running now. See [Resize a sandbox](/docs/tutorials/setting-sandboxes/#resize-a-sandbox).
+Returns the sandbox, its size as it will be and its `state` now: one `up` keeps the size it booted with until it boots again. See [Resize a sandbox](/docs/tutorials/setting-sandboxes/#resize-a-sandbox).
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
 ```python
 async def resize(*, vcpus: int | None = None, memory_mib: int | None = None,
-                 disk_gib: int | None = None) -> SandboxResources
+                 disk_gib: int | None = None) -> Sandbox
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
 ```ts
-resize(options?: { vcpus?: number, memoryMib?: number, diskGib?: number }): Promise<SandboxResources>
+resize(options?: { vcpus?: number, memoryMib?: number, diskGib?: number }): Promise<Sandbox>
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-pub fn resize(&self, args: &SandboxResizeArgs) -> Call<SandboxResources>
+pub fn resize(&self, args: &SandboxResizeArgs) -> Call<Sandbox>
 ```
 
 </TabItem>
 </Tabs>
 
-`SandboxResources` has `vcpus`, `memory_mib`, `disk_gib` and `up`. In Rust, `SandboxResizeArgs` is chained from `SandboxResizeArgs::default()`.
+In Rust, `SandboxResizeArgs` is chained from `SandboxResizeArgs::default()`.
 
 ## `remove`
 

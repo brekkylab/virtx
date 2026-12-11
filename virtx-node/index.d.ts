@@ -344,6 +344,13 @@ export class Volume extends Files implements VolumeInfo {
   remove(): Promise<void>
 }
 
+/**
+ * Where a sandbox's VM is: `up`, it runs; `parked`, stopped while nothing used the sandbox, and
+ * booted again by its next command or request to its files; `exited`, it ended on its own, or
+ * with the sandbox, and nothing boots it again.
+ */
+export type SandboxState = 'up' | 'parked' | 'exited'
+
 /** What the server answers about a sandbox. */
 export interface SandboxInfo {
   id: string
@@ -351,8 +358,20 @@ export interface SandboxInfo {
   name?: string
   /** The digest of the image it was made from. */
   image: string
-  /** Whether it takes processes: `false` once its VM has exited on its own. */
+  /** The `name:tag` it was made by, as the tag was then; absent for one made by digest. */
+  tag?: string
+  /** Where its VM is. */
+  state: SandboxState
+  /** Whether it takes processes: `false` once its VM has exited, as `state` `exited` says. */
   running: boolean
+  /** How many vCPUs its VM boots with, from its next boot on; absent from an older server. */
+  vcpus?: number
+  /** Memory its VM boots with, in MiB, from its next boot on; absent from an older server. */
+  memoryMib?: number
+  /** How much it may write over its image, in GiB, as large as its VM next boots with; absent from an older server. */
+  diskGib?: number
+  /** When the server made it: an RFC 3339 time in UTC, as `Date.parse` reads one; absent from an older server. */
+  createdAt?: string
   /** Its ports, on either side, if it was given some, each forwarded with `PortForwarder.open`. */
   ports?: SandboxPort[]
   /** virtx's own programs it has at `/abin`, if it was made with some. */
@@ -371,7 +390,13 @@ export class Sandbox extends Files implements SandboxInfo {
   id: string
   name?: string
   image: string
+  tag?: string
+  state: SandboxState
   running: boolean
+  vcpus?: number
+  memoryMib?: number
+  diskGib?: number
+  createdAt?: string
   ports?: SandboxPort[]
   abins?: string[]
   error?: string
@@ -385,8 +410,10 @@ export class Sandbox extends Files implements SandboxInfo {
    * Resize it: its vCPUs and memory from its VM's next boot on, and its disk grown, never shrunk,
    * as its VM next boots. A VM up and unused is stopped for its vCPUs or memory to change, and
    * one in use is refused `409`; its disk alone stops nothing. What is left out stays as it is.
+   * Answers it as it is to be, with its `state` now: one `up` is the size it booted with until it
+   * boots again.
    */
-  resize(options?: SandboxResizeOptions): Promise<SandboxResources>
+  resize(options?: SandboxResizeOptions): Promise<Sandbox>
   /** Stop it, end its jobs and forget it, with everything it wrote outside its volumes. */
   remove(): Promise<void>
 }
@@ -397,15 +424,6 @@ export interface SandboxResizeOptions {
   memoryMib?: number
   /** How much it may write over its image, in GiB, at most 1024: grown, never shrunk. */
   diskGib?: number
-}
-
-/** A sandbox's size as `Sandbox.resize` answers it: what its VM boots with from its next boot on. */
-export interface SandboxResources {
-  vcpus: number
-  memoryMib: number
-  diskGib: number
-  /** Whether its VM is up now, the size it booted with until it boots again. */
-  up: boolean
 }
 
 /** Which side of a sandbox a port is on: in the sandbox, where connections to it come from local, or on local, the machine a client forwards it from, where the sandbox's processes reach it at `10.0.2.2`. */

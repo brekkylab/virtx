@@ -1048,14 +1048,23 @@ async fn sandbox_get(
 
 /// `PATCH /sandboxes/{id}`: its vCPUs and memory from its VM's next boot on, its VM parked now
 /// if it is up and nothing uses it, and refused `409`, `in_use`, if something does; its disk
-/// grown, never shrunk, as its VM next boots, without parking it.
+/// grown, never shrunk, as its VM next boots, without parking it. Answered as `GET` answers it,
+/// with `up` ([`virtx_uvm::resize_answer`]).
 async fn sandbox_resize(
     Extension(home): Extension<Arc<Home>>,
     Segments(id): Segments<String>,
     Whole(request): Whole,
 ) -> Answer {
     let args: SandboxResizeArgs = body(&request)?;
-    Ok(json(&home.sandbox(&id)?.resize(&args).await?))
+    let resized = home.sandbox(&id)?.resize(&args).await?;
+    let sandboxes = home.sandboxes.lock().unwrap();
+    let held = sandboxes
+        .get(&id)
+        .ok_or_else(|| not_found(format!("no sandbox here has the id {id}")))?;
+    Ok(json(&virtx_uvm::resize_answer(&virtx_core::Sandbox {
+        ports: held.ports.clone(),
+        ..resized
+    })))
 }
 
 async fn sandbox_remove(

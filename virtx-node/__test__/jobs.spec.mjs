@@ -22,15 +22,21 @@ describe('against virtx-stdio', () => {
   })
   afterEach(() => client.close())
 
-  test('a sandbox is resized and its disk never shrunk', async () => {
+  test('a sandbox is answered with its state, size, making and tag, resized, its disk never shrunk', async () => {
     await alpine(client)
     const sandbox = await client.createSandbox(ALPINE, { memoryMib: 512, diskGib: 2 })
-    assert.deepEqual(await sandbox.resize({ vcpus: 2, diskGib: 3 }), {
-      vcpus: 2,
-      memoryMib: 512,
-      diskGib: 3,
-      up: false,
-    })
+    assert.deepEqual([sandbox.state, sandbox.running], ['up', true])
+    assert.equal(sandbox.tag, ALPINE)
+    assert.deepEqual([sandbox.memoryMib, sandbox.diskGib], [512, 2])
+    assert.ok(Number.isInteger(sandbox.vcpus) && sandbox.vcpus > 0, `${sandbox.vcpus}`)
+    assert.ok(!Number.isNaN(Date.parse(sandbox.createdAt)), sandbox.createdAt)
+
+    const resized = await sandbox.resize({ vcpus: 2, diskGib: 3 })
+    assert.ok(resized instanceof virtx.Sandbox)
+    assert.equal(resized.id, sandbox.id)
+    assert.deepEqual([resized.state, resized.running], ['parked', true])
+    assert.deepEqual([resized.vcpus, resized.memoryMib, resized.diskGib], [2, 512, 3])
+    assert.equal(resized.createdAt, sandbox.createdAt)
     await assert.rejects(sandbox.resize({ diskGib: 1 }), { status: 400 })
     await sandbox.remove()
   })
@@ -51,7 +57,7 @@ describe('against virtx-stdio', () => {
       abins: ['index'],
       ports: [8000, { port: 5173, label: 'dev server' }],
     })
-    assert.equal(sandbox.running, true)
+    assert.deepEqual([sandbox.state, sandbox.running], ['up', true])
     assert.deepEqual(sandbox.abins, ['index'])
     assert.deepEqual(
       sandbox.ports.map(({ url, ...port }) => port),

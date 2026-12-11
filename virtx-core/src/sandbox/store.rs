@@ -9,8 +9,12 @@ use serde::{
 
 use crate::image::ImageName;
 
-/// A sandbox, as the server answers it.
+/// A sandbox, as the server answers it: every answer about one, its `PATCH`'s included.
+///
+/// Read from a server before `state`, it has none of the members that came with it: its
+/// `state` is told by `running`, and the rest are `None`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SandboxRead")]
 pub struct Sandbox {
     /// The sandbox's id, which every request about it names it by.
     pub id: String,
@@ -23,10 +27,34 @@ pub struct Sandbox {
     /// The digest of the image it booted, as `algorithm:hex`.
     pub image: String,
 
-    /// Whether it takes processes: `false` once its VM has exited on its own. One whose VM the
-    /// server stopped for want of use is booted again by the next job, and is `true`; one that
-    /// is `false` is still held until it is removed.
+    /// The `name:tag` it was made by, where it was made by one: the tag as it was then, which
+    /// may point at another image since. `None` for one made by digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+
+    /// Where its VM is: up, parked, or exited. From a server that answers none, `Up` while
+    /// `running`, which does not tell up from parked, and `Exited` otherwise.
+    pub state: SandboxState,
+
+    /// Whether it takes processes: `state` is not `Exited`. Answered for clients before `state`.
     pub running: bool,
+
+    /// How many vCPUs its VM boots with, from its next boot on; `None` from a server before
+    /// `state`, as are the other members that came with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u8>,
+
+    /// Memory its VM boots with, in MiB, from its next boot on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+
+    /// How much it may write over its image, in GiB, as large as its VM next boots with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_gib: Option<u32>,
+
+    /// When the server made it, as an RFC 3339 time in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 
     /// Each port it was made with, on either side, in the order asked for, each reached with
     /// [`PortForwarder`](crate::PortForwarder).
@@ -38,9 +66,78 @@ pub struct Sandbox {
     pub abins: Vec<String>,
 
     /// Why it takes nothing but its `DELETE`, for one a server could not know again after it
-    /// restarted: not `running`, and every other request about it refused `409`, `ended`.
+    /// restarted: `exited`, and every other request about it refused `409`, `ended`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// [`Sandbox`] as it is read: `state` and `running` each told by the other where a server
+/// answers one alone.
+#[derive(Deserialize)]
+struct SandboxRead {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    image: String,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    state: Option<SandboxState>,
+    #[serde(default)]
+    running: Option<bool>,
+    #[serde(default)]
+    vcpus: Option<u8>,
+    #[serde(default)]
+    memory_mib: Option<u32>,
+    #[serde(default)]
+    disk_gib: Option<u32>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    ports: Vec<SandboxPort>,
+    #[serde(default)]
+    abins: Vec<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl From<SandboxRead> for Sandbox {
+    fn from(read: SandboxRead) -> Sandbox {
+        let state = read.state.unwrap_or(match read.running {
+            Some(false) => SandboxState::Exited,
+            _ => SandboxState::Up,
+        });
+        Sandbox {
+            id: read.id,
+            name: read.name,
+            image: read.image,
+            tag: read.tag,
+            running: read.running.unwrap_or(state != SandboxState::Exited),
+            state,
+            vcpus: read.vcpus,
+            memory_mib: read.memory_mib,
+            disk_gib: read.disk_gib,
+            created_at: read.created_at,
+            ports: read.ports,
+            abins: read.abins,
+            error: read.error,
+        }
+    }
+}
+
+/// Where a sandbox's VM is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxState {
+    /// Its VM runs.
+    Up,
+
+    /// Its VM was stopped while nothing used the sandbox, and boots again for the next job or
+    /// request to its files.
+    Parked,
+
+    /// Its VM ended on its own, or with the sandbox: nothing boots it again.
+    Exited,
 }
 
 /// What making a sandbox takes: `POST /sandboxes/`'s body.
@@ -251,21 +348,6 @@ impl SandboxResizeArgs {
     }
 }
 
-/// A sandbox's size, as resizing it answers: what its VM boots with from its next boot on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SandboxResources {
-    pub vcpus: u8,
-
-    /// Memory, in MiB.
-    pub memory_mib: u32,
-
-    /// How much it may write over its image, in GiB.
-    pub disk_gib: u32,
-
-    /// Whether its VM is up now, the size it booted with until it boots again.
-    pub up: bool,
-}
-
 fn on() -> bool {
     true
 }
@@ -453,7 +535,12 @@ mod tests {
         let value = json!({
             "id": "s",
             "image": "sha256:00",
+            "state": "up",
             "running": true,
+            "vcpus": 4,
+            "memory_mib": 4096,
+            "disk_gib": 2,
+            "created_at": "2026-12-11T00:00:00.000Z",
             "ports": [{"port": 80, "url": "http://127.0.0.1:1/", "region": "r1"}],
             "cell": "c1",
         });
@@ -627,12 +714,27 @@ mod tests {
         );
     }
 
+    fn made(more: serde_json::Value) -> Sandbox {
+        let mut value = json!({
+            "id": "s",
+            "image": "sha256:00",
+            "state": "parked",
+            "running": true,
+            "vcpus": 2,
+            "memory_mib": 1024,
+            "disk_gib": 8,
+            "created_at": "2026-12-11T00:00:00.000Z",
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
     #[test]
     fn a_sandbox_named_says_its_name_and_one_unnamed_says_none() {
-        let named: Sandbox = serde_json::from_value(
-            json!({"id": "s", "name": "work", "image": "sha256:00", "running": true}),
-        )
-        .unwrap();
+        let named = made(json!({"name": "work"}));
         assert_eq!(named.name.as_deref(), Some("work"));
         let value = serde_json::to_value(&named).unwrap();
         assert_eq!(value["name"], "work");
@@ -642,5 +744,60 @@ mod tests {
         };
         let value = serde_json::to_value(&unnamed).unwrap();
         assert!(value.get("name").is_none(), "{value}");
+    }
+
+    #[test]
+    fn a_sandbox_says_its_state_size_and_making_and_its_tag_where_it_had_one() {
+        let tagged = made(json!({"tag": "jq:latest"}));
+        assert_eq!(tagged.tag.as_deref(), Some("jq:latest"));
+        assert_eq!(tagged.state, SandboxState::Parked);
+        let size = (tagged.vcpus, tagged.memory_mib, tagged.disk_gib);
+        assert_eq!(size, (Some(2), Some(1024), Some(8)));
+        assert_eq!(
+            tagged.created_at.as_deref(),
+            Some("2026-12-11T00:00:00.000Z")
+        );
+        let value = serde_json::to_value(&tagged).unwrap();
+        assert_eq!(value["tag"], "jq:latest");
+        assert_eq!(
+            (&value["state"], &value["running"]),
+            (&json!("parked"), &json!(true))
+        );
+
+        let by_digest = made(json!({}));
+        assert_eq!(by_digest.tag, None);
+        let value = serde_json::to_value(&by_digest).unwrap();
+        assert!(value.get("tag").is_none(), "{value}");
+
+        for (state, said) in [
+            (SandboxState::Up, "up"),
+            (SandboxState::Parked, "parked"),
+            (SandboxState::Exited, "exited"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), said);
+        }
+        let mut running = serde_json::to_value(&by_digest).unwrap();
+        running["state"] = json!("running");
+        assert!(serde_json::from_value::<Sandbox>(running).is_err());
+    }
+
+    /// A server before `state` answers `running` alone: up while it runs -- up and parked are
+    /// one there -- exited otherwise, and none of the members that came with `state`.
+    #[test]
+    fn a_sandbox_from_a_server_before_its_state_is_told_by_running() {
+        for (running, state) in [(true, SandboxState::Up), (false, SandboxState::Exited)] {
+            let value = json!({"id": "s", "image": "sha256:00", "running": running});
+            let read: Sandbox = serde_json::from_value(value).unwrap();
+            assert_eq!((read.state, read.running), (state, running));
+            assert_eq!(
+                (read.vcpus, read.memory_mib, read.disk_gib),
+                (None, None, None)
+            );
+            assert_eq!((read.created_at, read.tag), (None, None));
+        }
+        // And `running` told by `state` from a server that answers it alone.
+        let value = json!({"id": "s", "image": "sha256:00", "state": "exited"});
+        let read: Sandbox = serde_json::from_value(value).unwrap();
+        assert!(!read.running);
     }
 }

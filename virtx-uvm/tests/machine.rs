@@ -3208,6 +3208,38 @@ async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Hom
     home.volumes.remove("data").unwrap();
 }
 
+/// A volume's file that a write through `>` empties keeps its owner and mode: the guest's
+/// kernel opens a file it has looked up with `O_TRUNC` for that write, rather than creating
+/// it. A writer without CAP_FSETID, as `nobody` is and root is not, also clears its setuid
+/// bit. A second sandbox mounting the volume reads the files so too.
+async fn a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = SandboxCreateArgs {
+        volumes: vec![SandboxVolume {
+            volume: "data".to_owned(),
+            path: "/data".to_owned(),
+            readonly: false,
+        }],
+        ..small()
+    };
+    let writer = home.sandbox(&args, None).await;
+    let write = "echo 'old contents' > /data/root && echo 'old contents' > /data/nobody \
+        && chown 1000:1000 /data/root /data/nobody \
+        && chmod 4755 /data/root && chmod 4777 /data/nobody \
+        && echo new > /data/root && su -s /bin/sh nobody -c 'echo new > /data/nobody'";
+    assert_eq!(run(&writer, &["sh", "-c", write], None).await.unwrap().1, 0);
+    let stat = ["stat", "-c", "%u:%g %a %s", "/data/root", "/data/nobody"];
+    let kept = (
+        vec!["1000:1000 4755 4".to_owned(), "1000:1000 777 4".to_owned()],
+        0,
+    );
+    assert_eq!(run(&writer, &stat, None).await.unwrap(), kept);
+    close(writer).await;
+    let reader = home.sandbox(&args, None).await;
+    assert_eq!(run(&reader, &stat, None).await.unwrap(), kept);
+    close(reader).await;
+}
+
 /// A machine with more virtio-mmio devices than the 16 legacy interrupt lines hold boots, and
 /// each answers: five volumes over the seven devices this sandbox has without them, the last
 /// two of the twelve on lines past 15.
@@ -4065,6 +4097,15 @@ fn main() -> ExitCode {
         beside.extend(tests![
             a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs,
             a_sandbox_s_iptables_adds_the_rules_a_container_engine_does
+        ]);
+    }
+    // A Windows host keeps a volume's file's owner and mode in a stream of the file, and a macOS
+    // host in an xattr. On a Linux host they are the host file's own: a server that does not run
+    // as 1000:1000 needs CAP_CHOWN for the guest's `chown`, which GitHub's runners do not give
+    // it, and the host's kernel clears the setuid bit when one without CAP_FSETID writes the file.
+    if cfg!(not(target_os = "linux")) {
+        beside.extend(tests![
+            a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode
         ]);
     }
     let filter = filter(env::args().skip(1));

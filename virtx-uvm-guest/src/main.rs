@@ -1523,32 +1523,24 @@ mod tests {
     }
 
     #[test]
-    fn below_root_forbids_the_root() {
+    fn the_root_is_neither_removed_nor_moved() {
         assert_eq!(below_root("/"), Err(IoFailure::Forbidden));
     }
 
     #[test]
-    fn below_root_forbids_the_root_with_repeated_slashes() {
+    fn the_root_behind_empty_parts_is_neither_removed_nor_moved() {
         assert_eq!(below_root("//"), Err(IoFailure::Forbidden));
     }
 
     #[test]
-    fn below_root_returns_a_visible_path_unchanged() {
+    fn a_path_below_the_root_comes_through_as_it_is() {
         assert_eq!(below_root("/tmp"), Ok(PathBuf::from("/tmp")));
     }
 
     #[test]
-    fn below_root_preserves_the_error_for_a_relative_path() {
+    fn the_refusals_of_shown_come_through_as_they_are() {
         assert_eq!(below_root("data/a.txt"), Err(IoFailure::Forbidden));
-    }
-
-    #[test]
-    fn below_root_preserves_the_error_for_a_parent_component() {
         assert_eq!(below_root("/data/../etc"), Err(IoFailure::Forbidden));
-    }
-
-    #[test]
-    fn below_root_preserves_the_error_for_a_hidden_directory() {
         assert_eq!(below_root("/sys"), Err(IoFailure::NotFound));
     }
 }

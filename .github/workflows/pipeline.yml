@@ -195,9 +195,9 @@ jobs:
         run: cargo xtask init
 
       # The bindings' lint: ruff through uv, biome and tsc through npm.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
 
@@ -228,8 +228,9 @@ jobs:
         with:
           submodules: true
 
-      # A kernel is only its tag, which this script pins, and the patches it applies. runs-on/cache
-      # is actions/cache on GitHub's runners, and keeps its entries in S3 on ours.
+      # A kernel is only its tag and kernel commit, which this script pins, and the patches it
+      # applies. runs-on/cache is actions/cache on GitHub's runners, and keeps its entries in S3
+      # on ours.
       - uses: runs-on/cache@3c223729b4fda74ee12f4976048dd69b420fdd26 # v5
         id: cache
         with:
@@ -878,7 +879,7 @@ jobs:
           name: packages-web
           path: dist/release
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 24
 
@@ -963,9 +964,9 @@ jobs:
           ls -la /dev/kvm
 
       # Before the compile step, which installs the bindings' packages with them.
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
 
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
 

@@ -61,10 +61,11 @@ mod tests {
     use super::*;
 
     /// The path of a package is `/packages/` and its name, encoded as one segment: a name of
-    /// letters, digits and dashes as it is, a space or a slash in it percent-encoded.
+    /// letters, digits, `.`, `_` and `-` as it is, a space or a slash in it percent-encoded.
     #[test]
     fn a_package_path_is_its_name_as_one_segment() {
         assert_eq!(package("demo"), "/packages/demo");
+        assert_eq!(package("base_1.2"), "/packages/base_1.2");
         assert_eq!(
             package("0f3c9a7e-2b1d-4c5e-8f6a-9b0c1d2e3f4a"),
             "/packages/0f3c9a7e-2b1d-4c5e-8f6a-9b0c1d2e3f4a"

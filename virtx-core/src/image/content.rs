@@ -109,3 +109,122 @@ pub struct ImageUploadOutput {
     /// The digest of the manifest uploaded, as `algorithm:hex`.
     pub digest: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_stream_event_round_trips_as_json() {
+        let output = Event::<ImageDownloadOutput, String>::Output(ImageDownloadOutput {
+            digest: "sha256:abcd".into(),
+        });
+        let value = json!({"output": {"digest": "sha256:abcd"}});
+        assert_eq!(serde_json::to_value(&output).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<Event<ImageDownloadOutput, String>>(value).unwrap(),
+            output
+        );
+
+        let progress = Event::<ImageDownloadOutput, String>::Progress(Progress {
+            progress: 1,
+            total: Some(3),
+            content: Some("layer".into()),
+        });
+        let value = json!({"progress": {"progress": 1, "total": 3, "content": "layer"}});
+        assert_eq!(serde_json::to_value(&progress).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<Event<ImageDownloadOutput, String>>(value).unwrap(),
+            progress
+        );
+    }
+
+    #[test]
+    fn progress_leaves_out_what_it_lacks() {
+        let progress = Event::<ImageDownloadOutput, String>::Progress(Progress {
+            progress: 1,
+            total: None,
+            content: None,
+        });
+        let value = json!({"progress": {"progress": 1}});
+        assert_eq!(serde_json::to_value(&progress).unwrap(), value);
+        let decoded: Event<ImageDownloadOutput, String> = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            decoded,
+            Event::Progress(Progress {
+                progress: 1,
+                total: None,
+                content: None,
+            })
+        );
+    }
+
+    #[test]
+    fn image_args_use_the_protocol_keys() {
+        let tag = ImageTagArgs {
+            source: "alpine@sha256:abc".into(),
+            target: "mine:latest".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&tag).unwrap(),
+            json!({"source": "alpine@sha256:abc", "target": "mine:latest"})
+        );
+
+        let untag = ImageUntagArgs {
+            reference: "mine:latest".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&untag).unwrap(),
+            json!({"reference": "mine:latest"})
+        );
+
+        let remove = ImageRemoveArgs {
+            reference: "mine:latest".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&remove).unwrap(),
+            json!({"reference": "mine:latest"})
+        );
+
+        let download = ImageDownloadArgs {
+            reference: "alpine:latest".into(),
+            path: PathBuf::from("/tmp/alpine.tar"),
+        };
+        assert_eq!(
+            serde_json::to_value(&download).unwrap(),
+            json!({"reference": "alpine:latest", "path": "/tmp/alpine.tar"})
+        );
+
+        let upload = ImageUploadArgs {
+            path: PathBuf::from("/tmp/alpine.tar"),
+            reference: "mine:latest".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&upload).unwrap(),
+            json!({"path": "/tmp/alpine.tar", "reference": "mine:latest"})
+        );
+    }
+
+    #[test]
+    fn image_outputs_read_from_the_protocol() {
+        let listed: ImageListOutputItem = serde_json::from_value(json!({
+            "reference": "alpine:latest",
+            "digest": "sha256:deadbeef",
+        }))
+        .unwrap();
+        assert_eq!(listed.reference, "alpine:latest");
+        assert_eq!(listed.digest, "sha256:deadbeef");
+
+        let downloaded: ImageDownloadOutput =
+            serde_json::from_value(json!({"digest": "sha256:deadbeef"})).unwrap();
+        assert_eq!(downloaded.digest, "sha256:deadbeef");
+
+        let uploaded: ImageUploadOutput =
+            serde_json::from_value(json!({"digest": "sha256:deadbeef"})).unwrap();
+        assert_eq!(uploaded.digest, "sha256:deadbeef");
+    }
+}

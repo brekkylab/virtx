@@ -143,6 +143,13 @@ display cursor                 # where the pointer is, and the cursor's name: 64
 
 An agent learns them from `/abin/skills/display/SKILL.md`, and an [Ailoy](https://github.com/brekkylab/ailoy) agent is given it by itself.
 
+## Draw with OpenGL
+
+A program that draws with OpenGL through GLX, such as Blender, needs the image's own Xvfb: the X server that comes with `display` has no GLX.
+`display` runs the image's Xvfb in its place when there is one, and says so when there is none.
+Install it with the program and Mesa's drivers: `apt install xvfb libgl1-mesa-dri` on Debian and Ubuntu, `apk add xvfb mesa-dri-gallium` on Alpine.
+Without a GPU, the program draws in software.
+
 ## Draw with the GPU
 
 In a sandbox with a [GPU](/docs/tutorials/using-gpus/), a Vulkan program draws on this screen with the host's GPU, through the venus driver every sandbox has.
@@ -151,6 +158,4 @@ Without one of them, the program is told the screen cannot be presented to, and 
 
 Each frame is copied onto the screen, so vertical sync does not hold a program to a refresh rate: one that does not limit its own frame rate draws as fast as the GPU lets it.
 
-## What does not run
-
-Programs that need OpenGL from the X server (GLX) do not start on this screen.
+An OpenGL program on the image's Xvfb draws with the GPU too, through Mesa's zink, which runs OpenGL on that Vulkan driver: run it with `MESA_LOADER_DRIVER_OVERRIDE=zink` and `LIBGL_KOPPER_DRI2=true`.

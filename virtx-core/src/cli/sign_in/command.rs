@@ -38,8 +38,8 @@ pub(in crate::cli) enum SignInCommand {
         /// What is asked of the provider: `offline_access` for a session that lasts.
         #[arg(long, default_value = "openid email profile offline_access")]
         scope: String,
-        /// Sign in again though a session kept still gives a token: as another account, or in
-        /// place of that session.
+        /// Sign in again though a session kept still gives a token: as another account, with
+        /// another `--scope`, or in place of that session.
         #[arg(long)]
         force: bool,
     },
@@ -175,8 +175,9 @@ fn announce(code: &str, page: &str, open: impl FnOnce(&str)) {
 }
 
 /// Sign in to `sign_in`'s provider asking for `scope`, the page to approve the code on opened
-/// by `open` -- unless the session kept for it gives a token and the sign-in is not `force`d,
-/// which leaves the session as it is, the provider the one signed in to.
+/// by `open` -- unless the sign-in is not `force`d and the session kept for it refreshes, as the
+/// client and with the secret `sign_in` gives, whatever its ID token has left: that session is
+/// kept, the provider the one signed in to.
 fn login(
     dir: &Path,
     sign_in: &SignIn,
@@ -184,7 +185,7 @@ fn login(
     force: bool,
     open: impl FnOnce(&str),
 ) -> anyhow::Result<()> {
-    if !force && let Ok(kept) = token(dir, sign_in, false) {
+    if !force && let Ok(kept) = token(dir, sign_in, true) {
         session::keep_sign_in(dir, sign_in)?;
         eprintln!("Already signed in as {}.", who(&kept.token));
         return Ok(());
@@ -366,26 +367,54 @@ mod tests {
         };
 
         assert!(signs_in(false), "the first asks for a code");
-        // The one signing in issued has a minute left, so the second refreshes it, and asks
-        // for no code.
+        // Each after it refreshes the session, and asks for no code.
         let signed_in = session.kept().unwrap().unwrap();
         assert!(!signs_in(false), "a session that gives a token is kept");
         let refreshed = session.kept().unwrap().unwrap();
         assert_ne!(refreshed, signed_in);
-        assert!(!signs_in(false), "the token it refreshed to is given again");
-        assert_eq!(session.kept().unwrap().unwrap(), refreshed);
 
         assert!(signs_in(true), "forced, it signs in again");
         let forced = session.kept().unwrap().unwrap();
         assert_ne!(forced, refreshed);
 
-        // Ended at the provider, the session kept gives no token: signed in again.
-        discover(&sign_in).unwrap().revoke(&forced);
+        // Ended at the provider while the ID token kept has a day left: signed in again.
+        assert!(!signs_in(false));
+        let lasting = session.kept().unwrap().unwrap();
+        discover(&sign_in).unwrap().revoke(&lasting);
         assert!(
             signs_in(false),
             "a session ended at the provider is signed in again"
         );
-        assert_ne!(session.kept().unwrap().unwrap(), forced);
+        assert_ne!(session.kept().unwrap().unwrap(), lasting);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sign_in_the_provider_has_not_taken_is_not_kept() {
+        let dir = std::env::temp_dir().join(format!("virtx-cli-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Nothing answers at a `.invalid` name.
+        let with_secret = SignIn {
+            issuer: "https://idp.invalid".into(),
+            client_id: "virtx".into(),
+            client_secret: Some("secret".into()),
+        };
+        session::keep_sign_in(&dir, &with_secret).unwrap();
+        let session = Session::new(&dir, &with_secret);
+        session.keep("r-kept").unwrap();
+        let kept = Kept {
+            token: "id-kept".into(),
+            expires_at: now() + 3600,
+        };
+        session.keep_id(&kept).unwrap();
+
+        let without = SignIn {
+            client_secret: None,
+            ..with_secret.clone()
+        };
+        assert!(login(&dir, &without, "openid", false, |_| unreachable!()).is_err());
+        let secret = session::signed_in(&dir).unwrap().client_secret;
+        assert_eq!(secret, with_secret.client_secret);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! virtx login [url]   sign in to the server at `url`: approve the code it shows, in a browser;
-//!                     nothing while the session kept for its provider gives a token, unless
-//!                     --force
+//!                     while the session kept for its provider gives a token, say who is
+//!                     signed in instead, unless --force
 //! virtx token         print an ID token, refreshed as needed; --json, with how long it
 //!                     lasts, as the SDKs run it for a token
 //! virtx whoami        who is signed in

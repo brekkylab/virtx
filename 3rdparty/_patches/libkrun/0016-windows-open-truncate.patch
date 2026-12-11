@@ -19,11 +19,11 @@ The overwrite also deleted the file's capabilities, which `HANDLE_KILLPRIV_V2` a
 
 When upstream's Windows passthrough empties a file for an `open` with `O_TRUNC` without deleting its named streams, and drops the file's capabilities on that truncate.
 ---
- .../src/virtio/fs/windows/passthrough.rs      | 65 ++++++++++++++++++-
- 1 file changed, 64 insertions(+), 1 deletion(-)
+ .../src/virtio/fs/windows/passthrough.rs      | 66 ++++++++++++++++++-
+ 1 file changed, 64 insertions(+), 2 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index 8d6fb145..e632a057 100644
+index 8d6fb145..e6479f2f 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
 @@ -1702,7 +1702,14 @@ impl PassthroughFs {
@@ -42,7 +42,7 @@ index 8d6fb145..e632a057 100644
  
          let is_dir = oflags.create_options & FILE_DIRECTORY_FILE != 0;
  
-@@ -1721,6 +1728,14 @@ impl PassthroughFs {
+@@ -1721,10 +1728,17 @@ impl PassthroughFs {
          }
  
          let h = self.open_inode(&data, &oflags).map_err(win_err_to_linux)?;
@@ -57,7 +57,11 @@ index 8d6fb145..e632a057 100644
  
          if kill_priv && matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
              let path = data.get_path();
-@@ -4031,6 +4046,54 @@ mod tests {
+-            remove_security_capability(&path);
+             if let Ok((_, _, Some(mode))) = read_override_stat(&path) {
+                 let new_mode = clear_suid_sgid(mode);
+                 if new_mode != mode
+@@ -4031,6 +4045,54 @@ mod tests {
          assert_eq!(entry.attr.st_mode, 0o100755);
      }
  

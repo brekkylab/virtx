@@ -1521,4 +1521,26 @@ mod tests {
     fn a_hidden_name_below_the_top_level_is_shown() {
         assert_eq!(shown("/data/proc").unwrap(), PathBuf::from("/data/proc"));
     }
+
+    #[test]
+    fn the_root_is_neither_removed_nor_moved() {
+        assert_eq!(below_root("/"), Err(IoFailure::Forbidden));
+    }
+
+    #[test]
+    fn the_root_behind_empty_parts_is_neither_removed_nor_moved() {
+        assert_eq!(below_root("//"), Err(IoFailure::Forbidden));
+    }
+
+    #[test]
+    fn a_path_below_the_root_comes_through_as_it_is() {
+        assert_eq!(below_root("/tmp"), Ok(PathBuf::from("/tmp")));
+    }
+
+    #[test]
+    fn the_refusals_of_shown_come_through_as_they_are() {
+        assert_eq!(below_root("data/a.txt"), Err(IoFailure::Forbidden));
+        assert_eq!(below_root("/data/../etc"), Err(IoFailure::Forbidden));
+        assert_eq!(below_root("/sys"), Err(IoFailure::NotFound));
+    }
 }

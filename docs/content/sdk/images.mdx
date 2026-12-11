@@ -262,7 +262,7 @@ Writes the image to an OCI image layout tar archive at `path`. Yields `Progress`
 <TabItem label="Python" icon="seti:python">
 
 ```python
-def download_image(reference: str, path: str | os.PathLike[str]) -> AsyncIterator[Event[ImageDownloadOutput, str]]
+def download_image(reference: str, path: str | os.PathLike[str]) -> AsyncGenerator[Event[ImageDownloadOutput, str], None]
 ```
 
 </TabItem>
@@ -290,7 +290,7 @@ Uploads the image in an OCI archive and points the tag `reference` at it. Yields
 <TabItem label="Python" icon="seti:python">
 
 ```python
-def upload_image(path: str | os.PathLike[str], reference: str) -> AsyncIterator[Event[ImageUploadOutput, str]]
+def upload_image(path: str | os.PathLike[str], reference: str) -> AsyncGenerator[Event[ImageUploadOutput, str], None]
 ```
 
 </TabItem>

@@ -43,7 +43,7 @@ Any of them will do: they all behave the same.
 | `virtx load -i FILE -t NAME[:TAG]` | Tags the image in an OCI archive, uploading what the server lacks. |
 | `virtx image prune` | Removes every image no ref points at and no sandbox uses. Asks first; `-f` skips asking. |
 
-Each command is also `virtx image <command>`, with `ls` and `rm` for `images` and `rmi`. Pass `-q` (`--quiet`) to `build`, `pull` or `push` to omit the job log, or to `save` or `load` to omit per-blob progress. A registry that wants credentials gets them with `-u USER`, its password or access token read from stdin, or `--token-stdin` for a bearer token. Ctrl-C during a build, pull or push cancels the job.
+Each command is also `virtx image <command>`, with `ls` and `rm` for `images` and `rmi`. With `-q` (`--quiet`), `build`, `pull` and `push` print only the ref and digest, without the log, and `save` and `load` leave out the line they print for each blob. A registry that wants credentials gets them with `-u USER`, its password or access token read from stdin, or `--token-stdin` for a bearer token. Ctrl-C during a build, pull or push cancels the job.
 
 ```sh
 virtx build -t jq:latest .
@@ -70,7 +70,7 @@ A local server, which `Client.spawn()` starts, needs no signing in.
 
 | Command | What it does |
 | --- | --- |
-| `virtx login [URL]` | Signs in: it shows a code and a page to approve it at, and opens the page in a browser where there is one; `--scope` sets the scopes requested from the provider (default `openid email profile offline_access`). |
+| `virtx login [URL]` | Signs in: it shows a code and a page to approve it at, and opens the page in a browser where there is one. `--scope` sets what is asked of the provider, by default `openid email profile offline_access`; `offline_access` is for a session that lasts. |
 | `virtx token` | Prints a token of the session, refreshed as needed; `--json` prints `{"token", "expires_in"}`, as the SDKs read it. |
 | `virtx whoami` | Says who is signed in. |
 | `virtx logout` | Signs out: the session is forgotten on this machine, and where it was signed in to is asked to end it. |

@@ -27,6 +27,8 @@ mod machine;
 mod net;
 mod ports;
 pub(crate) mod snapshot;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod spawn;
 pub mod wire;
 
 pub(crate) use boot::{tell_host, workdir};

@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -261,6 +262,13 @@ pub struct VolumeMount {
     pub read_only: bool,
 }
 
+/// A machine's process: on glibc's Linux started without a copy of this one's memory
+/// ([`spawn`](super::spawn)), elsewhere by std.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type Process = super::spawn::Spawned;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type Process = Child;
+
 /// A running machine: its process, and the control channel to it. Dropped, the process is
 /// killed, and what the guest had not yet written to its disk is lost.
 ///
@@ -268,7 +276,7 @@ pub struct VolumeMount {
 /// [`exec`](Machine::exec), [`signal`](Machine::signal), [`kill`](Machine::kill) and ask of its
 /// files with [`io`](Machine::io).
 pub struct Machine {
-    process: Mutex<Child>,
+    process: Mutex<Process>,
     ctrlin: Mutex<io::PipeWriter>,
     ctrlout: Mutex<io::PipeReader>,
     /// Where requests go to the thread that holds `ioin` and `ioout`, which asks them one at a
@@ -343,42 +351,71 @@ impl Machine {
             .snapshots
             .as_ref()
             .and_then(|_| super::snapshot::host(Path::new(program)));
+        let ends = [
+            raw(&their_ctrlin),
+            raw(&their_ctrlout),
+            raw(&their_ioin),
+            raw(&their_ioout),
+        ];
+        // Where the process has them: the spawn puts them in a row on glibc's Linux.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let at: [u64; 4] = std::array::from_fn(|i| (super::spawn::FIRST as usize + i) as u64);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let at = ends;
         let args = BootArgs {
             config,
             snapshot_host,
-            ctrlin: raw(&their_ctrlin),
-            ctrlout: raw(&their_ctrlout),
-            ioin: raw(&their_ioin),
-            ioout: raw(&their_ioout),
+            ctrlin: at[0],
+            ctrlout: at[1],
+            ioin: at[2],
+            ioout: at[3],
         };
-        let mut command = Command::new(program);
-        command
-            .args(cmd)
-            .arg(serde_json::to_string(&args).expect("a machine's boot args serialize"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(relay) = &args.config.client_ports {
-            command.env(CLIENT_KEY_ENV, &relay.key);
-        }
-        inherit(
-            &mut command,
-            [args.ctrlin, args.ctrlout, args.ioin, args.ioout],
-        )
-        .map_err(|e| Error::io("handing the machine its channels", e))?;
-        // A process group of its own, which is not sent what its starter's group is -- on Unix
-        // a terminal's ctrl-c, on Windows ctrl-break, and ctrl-c, which the group ignores: its
-        // starter stops it, rather than any of them ending it mid-write.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(
-            &mut command,
-            windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
-        );
-        let mut process = command
-            .spawn()
-            .map_err(|e| Error::io("starting the machine's process", e))?;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let mut process = {
+            let boot = OsString::from(
+                serde_json::to_string(&args).expect("a machine's boot args serialize"),
+            );
+            let argv: Vec<&std::ffi::OsStr> = cmd
+                .iter()
+                .map(|a| a.as_os_str())
+                .chain([boot.as_os_str()])
+                .collect();
+            let key = args
+                .config
+                .client_ports
+                .as_ref()
+                .map(|relay| (CLIENT_KEY_ENV, relay.key.as_str()));
+            super::spawn::spawn(program, &argv, key, ends.map(|e| e as i32))
+                .map_err(|e| Error::io("starting the machine's process", e))?
+        };
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        let mut process = {
+            let mut command = Command::new(program);
+            command
+                .args(cmd)
+                .arg(serde_json::to_string(&args).expect("a machine's boot args serialize"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(relay) = &args.config.client_ports {
+                command.env(CLIENT_KEY_ENV, &relay.key);
+            }
+            inherit(&mut command, ends)
+                .map_err(|e| Error::io("handing the machine its channels", e))?;
+            // A process group of its own, which is not sent what its starter's group is -- on Unix
+            // a terminal's ctrl-c, on Windows ctrl-break, and ctrl-c, which the group ignores: its
+            // starter stops it, rather than any of them ending it mid-write.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut command,
+                windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+            );
+            command
+                .spawn()
+                .map_err(|e| Error::io("starting the machine's process", e))?
+        };
         // The process's now: held here too, they would keep the channels open past its end.
         drop((their_ctrlin, their_ctrlout, their_ioin, their_ioout));
 
@@ -560,7 +597,7 @@ impl Machine {
 }
 
 /// A machine paused by [`Machine::pause`], resumed as this drops.
-pub struct Paused<'a>(std::sync::MutexGuard<'a, Child>);
+pub struct Paused<'a>(std::sync::MutexGuard<'a, Process>);
 
 impl Drop for Paused<'_> {
     fn drop(&mut self) {
@@ -677,7 +714,7 @@ fn raw(end: &impl std::os::windows::io::AsRawHandle) -> u64 {
 /// stdio. On macOS a pipe or a socket is made inheritable and only then marked otherwise, so
 /// one another thread is making as this forks would go to the machine too and stay open for as
 /// long as it runs: another machine's spawn, waiting on its status pipe, would wait that long.
-#[cfg(unix)]
+#[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
 fn inherit(command: &mut Command, ends: [u64; 4]) -> io::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
@@ -700,7 +737,7 @@ fn inherit(command: &mut Command, ends: [u64; 4]) -> io::Result<()> {
 
 /// What a child needs to mark every descriptor past its stdio to close on `exec`, between
 /// `fork` and `exec`, where nothing may allocate: made before the fork.
-#[cfg(unix)]
+#[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
 struct Descriptors {
     /// Below which every descriptor is, for when the open ones cannot be found otherwise.
     limit: libc::c_int,
@@ -710,7 +747,7 @@ struct Descriptors {
     listed: Vec<libc::proc_fdinfo>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
 impl Descriptors {
     fn new() -> Descriptors {
         // SAFETY: `sysconf` reads a limit.
@@ -811,7 +848,7 @@ impl Descriptors {
 }
 
 /// Mark `fd` to close on `exec`, if it is open and past stdio.
-#[cfg(unix)]
+#[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
 fn close_on_exec(fd: libc::c_int) {
     if fd < 3 {
         return;

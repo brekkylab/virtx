@@ -5,30 +5,30 @@ Subject: snapshot: a machine is written to a directory and restored from it
 
 virtx boots every sandbox of one shape -- vCPUs, memory, devices, root image -- to the same point, its agent waiting for what this machine is. A machine paused there and written out, and each later one of the shape restored from it, skips the guest kernel's boot and the agent's start.
 
-`VmmBuilder::restore(dir)` builds a machine whose memory, vCPUs and devices are set from `dir` rather than booted, and `VmmHandle::snapshot(dir)` pauses a running one at a quiescent point and writes it there: the vCPUs, the interrupt controllers and clock, each virtio transport with its queues, and the guest's RAM, sparse where a page is zero. A device keeps no state beyond its queues unless it says so; the console and virtio-fs say theirs. A restore reads the memory into the guest's huge anonymous pages by default, or maps it privately with `VIRTX_SNAPSHOT_MAPPED`.
+`VmmBuilder::restore(dir)` builds a machine whose memory, vCPUs and devices are set from `dir` rather than booted, and `VmmHandle::snapshot(dir)` pauses a running one at a quiescent point and writes it there: the vCPUs, the interrupt controllers and clock, each virtio transport with its queues, and the guest's RAM, sparse where a page is zero. A device keeps no state beyond its queues unless it says so; the console and virtio-fs say theirs. A restore reads the memory into the guest's huge anonymous pages by default, maps it privately with `VIRTX_SNAPSHOT_MAPPED`, or, with `VIRTX_SNAPSHOT_TEMPLATES` naming a hugetlbfs directory, maps its 2 MiB blocks of data privately from a copy there that every restore of the snapshot shares: a block the guest only reads is never copied, and one it writes is copied whole, where a read restore zero-fills and copies every block.
 
 KVM on x86_64 alone. A snapshot is a host's own: its vCPU state names the host's CPU features, and nothing checks them on another.
 
 It can go once libkrun saves and restores a machine itself, with the devices virtx attaches.
 ---
  src/arch/src/x86_64/linux/msr.rs              |   5 +
- src/devices/src/virtio/console/device.rs      |  72 ++--
+ src/devices/src/virtio/console/device.rs      |  72 ++-
  src/devices/src/virtio/console/port.rs        |   5 +
- src/devices/src/virtio/device.rs              |  92 +++++
- src/devices/src/virtio/fs/device.rs           |  24 ++
+ src/devices/src/virtio/device.rs              |  92 +++
+ src/devices/src/virtio/fs/device.rs           |  24 +
  src/devices/src/virtio/fs/server.rs           |  13 +-
  src/devices/src/virtio/fs/worker.rs           |  30 +-
  src/devices/src/virtio/mmio.rs                |  15 +
  src/devices/src/virtio/mod.rs                 |   1 +
- src/devices/src/virtio/snapshot.rs            |  70 ++++
+ src/devices/src/virtio/snapshot.rs            |  70 +++
  src/libkrun/src/api/vmm_builder.rs            |  33 ++
- src/libkrun/src/vmm/builder.rs                | 111 +++++-
+ src/libkrun/src/vmm/builder.rs                | 111 +++-
  .../src/vmm/device_manager/kvm/mmio.rs        |   8 +-
- src/libkrun/src/vmm/linux/vstate.rs           | 127 +++++-
- src/libkrun/src/vmm/mod.rs                    |  49 ++-
+ src/libkrun/src/vmm/linux/vstate.rs           | 127 +++-
+ src/libkrun/src/vmm/mod.rs                    |  49 +-
  src/libkrun/src/vmm/resources.rs              |   5 +
- src/libkrun/src/vmm/snapshot.rs               | 373 ++++++++++++++++++
- 17 files changed, 953 insertions(+), 80 deletions(-)
+ src/libkrun/src/vmm/snapshot.rs               | 551 ++++++++++++++++++
+ 17 files changed, 1131 insertions(+), 80 deletions(-)
  create mode 100644 src/devices/src/virtio/snapshot.rs
  create mode 100644 src/libkrun/src/vmm/snapshot.rs
 
@@ -1198,10 +1198,10 @@ index bf1b5f75..605a4961 100644
  
 diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
 new file mode 100644
-index 00000000..89cc7e88
+index 00000000..c8e36b0d
 --- /dev/null
 +++ b/src/libkrun/src/vmm/snapshot.rs
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,551 @@
 +//! A paused machine written to a directory, and read back to restore it in a fresh process on
 +//! the same host: KVM x86_64 only.
 +//!
@@ -1212,7 +1212,9 @@ index 00000000..89cc7e88
 +//! ```
 +//!
 +//! A restore reads `memory` into the guest's RAM before the guest runs; `VIRTX_SNAPSHOT_MAPPED`
-+//! maps it privately instead, a page read as the guest touches it. A snapshot is a host's own: its
++//! maps it privately instead, a page read as the guest touches it; `VIRTX_SNAPSHOT_TEMPLATES`, a
++//! hugetlbfs directory, maps its 2 MiB blocks of data privately from a copy there that every
++//! restore of it shares. A snapshot is a host's own: its
 +//! vCPU state names the host's CPU features, and nothing here checks them on another.
 +
 +use std::fs::{self, File};
@@ -1271,7 +1273,10 @@ index 00000000..89cc7e88
 +        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 +        let mut input = Reader(&bytes);
 +        if input.bytes()? != MAGIC {
-+            return Err(format!("{} is not a snapshot this libkrun reads", path.display()));
++            return Err(format!(
++                "{} is not a snapshot this libkrun reads",
++                path.display()
++            ));
 +        }
 +        let vcpus = (0..input.u64()?)
 +            .map(|_| VcpuState::read(&mut input))
@@ -1348,6 +1353,12 @@ index 00000000..89cc7e88
 +    }
 +    let path = dir.join("memory");
 +    let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
++    if let Some(templates) = std::env::var_os("VIRTX_SNAPSHOT_TEMPLATES") {
++        match map_template(Path::new(&templates), &file, mem) {
++            Ok(()) => return Ok(()),
++            Err(e) => log::warn!("{}: not mapped from a template, read: {e}", path.display()),
++        }
++    }
 +    // Read rather than mapped: under nested virtualization each 4 KiB page of a file mapping
 +    // the guest touches is a fault through both hypervisors, where huge anonymous pages are few.
 +    if std::env::var_os("VIRTX_SNAPSHOT_MAPPED").is_none() {
@@ -1375,6 +1386,169 @@ index 00000000..89cc7e88
 +            ));
 +        }
 +        offset += region.len();
++    }
++    Ok(())
++}
++
++const HUGE: u64 = 2 << 20;
++
++/// The 2 MiB blocks of `file` that hold data, as runs of `(offset, length)`.
++fn data_blocks(file: &File) -> io::Result<Vec<(u64, u64)>> {
++    let size = file.metadata()?.len() as i64;
++    let mut runs: Vec<(u64, u64)> = Vec::new();
++    let mut at = 0i64;
++    while at < size {
++        // SAFETY: plain calls on an open file.
++        let data = unsafe { libc::lseek(file.as_raw_fd(), at, libc::SEEK_DATA) };
++        if data < 0 {
++            break;
++        }
++        let hole = unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) }.min(size);
++        let start = data as u64 / HUGE * HUGE;
++        let end = (hole as u64).div_ceil(HUGE) * HUGE;
++        match runs.last_mut() {
++            Some((s, l)) if *s + *l >= start => *l = (*l).max(end - *s),
++            _ => runs.push((start, end - start)),
++        }
++        at = hole;
++    }
++    Ok(runs)
++}
++
++/// The guest's RAM, its blocks of data mapped privately from a hugetlbfs copy of `file` in
++/// `templates` -- made by the first restore of it -- and the rest left anonymous: a block the
++/// guest only reads stays the copy's, shared by every machine restored from it, and one it
++/// writes is copied 2 MiB at once, where a read restore zero-fills every block and copies its data.
++/// Under nested virtualization the blocks stay huge in the guest's tables, where a mapping of
++/// `file` itself faults 4 KiB at a time.
++fn map_template(templates: &Path, file: &File, mem: &GuestMemoryMmap) -> Result<(), String> {
++    use std::os::unix::fs::MetadataExt;
++    let meta = file.metadata().map_err(|e| e.to_string())?;
++    // A snapshot is moved into place whole and never written again: its inode names it.
++    let name = format!(
++        "{:x}-{:x}-{}",
++        meta.dev(),
++        meta.ino(),
++        meta.mtime_nsec() + meta.mtime() * 1_000_000_000
++    );
++    let blocks = data_blocks(file).map_err(|e| format!("finding its data: {e}"))?;
++    let path = templates.join(&name);
++    let template = match File::open(&path) {
++        Ok(template) => template,
++        Err(e) if e.kind() == io::ErrorKind::NotFound => {
++            make_template(templates, &name, file, &blocks)?
++        }
++        Err(e) => return Err(format!("{}: {e}", path.display())),
++    };
++    let mut offset = 0u64;
++    for region in mem.iter() {
++        let len = region.len();
++        let host = region.as_ptr() as u64;
++        if host % HUGE != 0 || offset % HUGE != 0 {
++            return Err(format!(
++                "a region at {host:#x}, {offset:#x} into the file, is not 2 MiB aligned"
++            ));
++        }
++        // SAFETY: the region's own mapping; the advice keeps its contents.
++        unsafe { libc::madvise(region.as_ptr().cast(), len as usize, libc::MADV_HUGEPAGE) };
++        for &(start, run) in &blocks {
++            let from = start.max(offset);
++            let to = (start + run).min(offset + len);
++            if from >= to {
++                continue;
++            }
++            // SAFETY: replaces part of the region's own mapping, 2 MiB aligned, with the
++            // template's pages; the guest has not run and nothing holds a reference into it.
++            let mapped = unsafe {
++                libc::mmap(
++                    (host + (from - offset)) as *mut libc::c_void,
++                    (to - from) as usize,
++                    libc::PROT_READ | libc::PROT_WRITE,
++                    libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE,
++                    template.as_raw_fd(),
++                    from as libc::off_t,
++                )
++            };
++            if mapped == libc::MAP_FAILED {
++                return Err(format!(
++                    "mapping {}: {}",
++                    path.display(),
++                    io::Error::last_os_error()
++                ));
++            }
++        }
++        offset += len;
++    }
++    Ok(())
++}
++
++/// A copy of `file`'s `blocks` in the hugetlbfs directory `templates`, named `name`: written
++/// beside it and renamed into place, so that a restore of it beside this one maps all of it.
++fn make_template(
++    templates: &Path,
++    name: &str,
++    file: &File,
++    blocks: &[(u64, u64)],
++) -> Result<File, String> {
++    let size = file
++        .metadata()
++        .map_err(|e| e.to_string())?
++        .len()
++        .div_ceil(HUGE)
++        * HUGE;
++    let partial = templates.join(format!("{name}.{}", std::process::id()));
++    let made = (|| -> io::Result<()> {
++        let out = fs::OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create_new(true)
++            .open(&partial)?;
++        out.set_len(size)?;
++        for &(start, len) in blocks {
++            // SAFETY: a new shared mapping of the file just made, unmapped below.
++            let at = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    len as usize,
++                    libc::PROT_READ | libc::PROT_WRITE,
++                    libc::MAP_SHARED,
++                    out.as_raw_fd(),
++                    start as libc::off_t,
++                )
++            };
++            if at == libc::MAP_FAILED {
++                return Err(io::Error::last_os_error());
++            }
++            // SAFETY: the mapping just made, `len` long.
++            let into = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), len as usize) };
++            let read = read_data(file, into, start);
++            unsafe { libc::munmap(at, len as usize) };
++            read?;
++        }
++        fs::rename(&partial, templates.join(name))
++    })();
++    if let Err(e) = made {
++        let _ = fs::remove_file(&partial);
++        return Err(format!("making a template in {}: {e}", templates.display()));
++    }
++    File::open(templates.join(name)).map_err(|e| e.to_string())
++}
++
++/// `into` filled from `file` at `at`, its holes left as they are: zero, in a new mapping.
++fn read_data(file: &File, into: &mut [u8], at: u64) -> io::Result<()> {
++    let end = at + into.len() as u64;
++    let mut pos = at;
++    while pos < end {
++        // SAFETY: plain calls on an open file.
++        let data = unsafe { libc::lseek(file.as_raw_fd(), pos as i64, libc::SEEK_DATA) };
++        if data < 0 || data as u64 >= end {
++            break;
++        }
++        let hole =
++            (unsafe { libc::lseek(file.as_raw_fd(), data, libc::SEEK_HOLE) } as u64).min(end);
++        let from = (data as u64 - at) as usize;
++        file.read_exact_at(&mut into[from..(hole - at) as usize], data as u64)?;
++        pos = hole;
 +    }
 +    Ok(())
 +}
@@ -1566,7 +1740,11 @@ index 00000000..89cc7e88
 +        let bytes = self.bytes()?;
 +        let size = std::mem::size_of::<T>();
 +        if bytes.len() % size != 0 {
-+            return Err(format!("{} bytes of {}", bytes.len(), std::any::type_name::<T>()));
++            return Err(format!(
++                "{} bytes of {}",
++                bytes.len(),
++                std::any::type_name::<T>()
++            ));
 +        }
 +        Ok(bytes
 +            .chunks_exact(size)

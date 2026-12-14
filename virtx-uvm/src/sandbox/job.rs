@@ -77,8 +77,9 @@ impl Job {
     }
 
     /// `job`, as a sandbox kept past its process had it, known again: ended as it ended, or,
-    /// one that ran then, as killed for its server's restart, ended as it is known again, as
-    /// is one a server that kept no times kept ended. Its log is its end alone.
+    /// one that ran then, as killed for its server's restart. One without an `ended_at` (one
+    /// killed so, or one an older server kept ended) ends as it is known again. Its log is its
+    /// end alone.
     pub(super) fn kept(mut job: SandboxJob) -> Arc<Job> {
         if job.running {
             (job.running, job.code) = (false, Some(128 + SIGKILL));
@@ -271,6 +272,8 @@ mod tests {
         let ended_at = ended.ended_at.expect("an ended job says when it ended");
         assert!(time(&ended_at) >= started_at);
 
+        // A millisecond on, so a second end that wrote its own time would show it.
+        std::thread::sleep(Duration::from_millis(2));
         job.end(1, false);
         assert_eq!(
             job.get().ended_at,

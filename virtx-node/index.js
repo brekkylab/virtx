@@ -1221,8 +1221,8 @@ class AppClient {
 if (Symbol.asyncDispose) AppClient.prototype[Symbol.asyncDispose] = AppClient.prototype.close
 
 // A process run in a sandbox (`id`, `kind`, `pid`, `cmd`, `running`, `startedAt`, `endedAt`,
-// `code`), and the client and sandbox, `sandboxId`, that reach it. Dropping it leaves the job;
-// `remove` removes it.
+// `code`, `reason`), and the client and sandbox, `sandboxId`, that reach it. Dropping it leaves
+// the job; `remove` removes it.
 class SandboxJob {
   constructor(client, sandbox, info) {
     Object.defineProperty(this, 'sandboxId', { value: sandbox })

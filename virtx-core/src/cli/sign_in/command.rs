@@ -175,9 +175,9 @@ fn announce(code: &str, page: &str, open: impl FnOnce(&str)) {
 }
 
 /// Sign in to `sign_in`'s provider asking for `scope`, the page to approve the code on opened
-/// by `open` -- unless the sign-in is not `force`d and the session kept for it refreshes, as the
-/// client and with the secret `sign_in` gives, whatever its ID token has left: that session is
-/// kept, the provider the one signed in to.
+/// by `open` -- unless the sign-in is not `force`d and the session kept for it, of this issuer,
+/// refreshes, as the client and with the secret `sign_in` gives, whatever its ID token has
+/// left: that session is kept, the provider the one signed in to.
 fn login(
     dir: &Path,
     sign_in: &SignIn,
@@ -185,9 +185,21 @@ fn login(
     force: bool,
     open: impl FnOnce(&str),
 ) -> anyhow::Result<()> {
-    if !force && let Ok(kept) = token(dir, sign_in, true) {
+    // Sessions are named lossily (`http://` as `https://`), so the one kept is this provider's
+    // only if its ID token names this issuer.
+    let ours = Session::new(dir, sign_in)
+        .kept_id()
+        .and_then(|kept| provider::claims(&kept.token).ok())
+        .is_some_and(|claims| claims["iss"] == sign_in.issuer.as_str());
+    if !force
+        && ours
+        && let Ok(kept) = token(dir, sign_in, true)
+    {
         session::keep_sign_in(dir, sign_in)?;
-        eprintln!("Already signed in as {}.", who(&kept.token));
+        eprintln!(
+            "Already signed in as {}; run virtx login --force to sign in again.",
+            who(&kept.token)
+        );
         return Ok(());
     }
     let provider = discover(sign_in)?;
@@ -220,8 +232,8 @@ fn login(
     bail!("the code expired; run virtx login again")
 }
 
-/// An ID token: the one kept while it has more than [`FRESH_FOR`] left and the server has not
-/// `refused` it, or else one refreshed from the session kept. All under the lock.
+/// An ID token: the one kept while it has more than [`FRESH_FOR`] left, unless `refused`, by a
+/// server or by `login`, or else one refreshed from the session kept. All under the lock.
 fn token(dir: &Path, sign_in: &SignIn, refused: bool) -> anyhow::Result<Kept> {
     let session = Session::new(dir, sign_in);
     let _lock = session.lock()?;
@@ -369,7 +381,14 @@ mod tests {
         assert!(signs_in(false), "the first asks for a code");
         // Each after it refreshes the session, and asks for no code.
         let signed_in = session.kept().unwrap().unwrap();
+        // Another provider signed in to since: this one is the one signed in to again.
+        let elsewhere = SignIn {
+            issuer: "https://idp.invalid".into(),
+            ..sign_in.clone()
+        };
+        session::keep_sign_in(&dir, &elsewhere).unwrap();
         assert!(!signs_in(false), "a session that gives a token is kept");
+        assert_eq!(session::signed_in(&dir).unwrap().issuer, sign_in.issuer);
         let refreshed = session.kept().unwrap().unwrap();
         assert_ne!(refreshed, signed_in);
 
@@ -379,6 +398,7 @@ mod tests {
 
         // Ended at the provider while the ID token kept has a day left: signed in again.
         assert!(!signs_in(false));
+        assert!(session.kept_id().unwrap().expires_at - now() > FRESH_FOR);
         let lasting = session.kept().unwrap().unwrap();
         discover(&sign_in).unwrap().revoke(&lasting);
         assert!(
@@ -386,6 +406,42 @@ mod tests {
             "a session ended at the provider is signed in again"
         );
         assert_ne!(session.kept().unwrap().unwrap(), lasting);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An ID token that names `issuer` as its `iss`, as one that provider issued does; its header
+    /// is `{}` (`e30`) and its signature none, which nothing here checks.
+    fn naming(issuer: &str) -> String {
+        use base64::Engine as _;
+        let claims = json!({ "iss": issuer }).to_string();
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+        format!("e30.{claims}.x")
+    }
+
+    #[test]
+    #[ignore = "against the fixture's provider, as `cargo xtask test` runs it"]
+    fn login_sends_no_refresh_token_of_a_session_another_issuer_signed_in_to() {
+        let (_, sign_in) = fixture();
+        let dir = std::env::temp_dir().join(format!("virtx-cli-issuer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        login(&dir, &sign_in, "openid", false, |_| {}).unwrap();
+        // The session kept under the fixture's name is of its issuer over `https`, which is
+        // named the same.
+        let session = Session::new(&dir, &sign_in);
+        let https = sign_in.issuer.replacen("http://", "https://", 1);
+        let kept = Kept {
+            token: naming(&https),
+            expires_at: now() + 3600,
+        };
+        session.keep_id(&kept).unwrap();
+        let theirs = session.kept().unwrap().unwrap();
+
+        let mut opened = false;
+        login(&dir, &sign_in, "openid", false, |_| opened = true).unwrap();
+        assert!(opened, "a session of another issuer is signed in again");
+        // The provider replaces a refresh token it is sent: this one was not sent.
+        let refreshed = discover(&sign_in).unwrap().refresh(&theirs).unwrap();
+        assert!(refreshed.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -403,7 +459,7 @@ mod tests {
         let session = Session::new(&dir, &with_secret);
         session.keep("r-kept").unwrap();
         let kept = Kept {
-            token: "id-kept".into(),
+            token: naming(&with_secret.issuer),
             expires_at: now() + 3600,
         };
         session.keep_id(&kept).unwrap();

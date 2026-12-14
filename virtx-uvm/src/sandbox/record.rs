@@ -26,8 +26,27 @@ pub(super) struct Record {
     pub(super) exited: bool,
     /// Its jobs as they were when one last started or ended: each that ran then ran when its
     /// process let it go, and is known again as ended so.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "kept_jobs"
+    )]
     pub(super) jobs: Vec<SandboxJob>,
+}
+
+/// A record's jobs, each that a server which kept no times kept read as started now, as it is
+/// known again: the wire's `SandboxJob` has `started_at` always.
+fn kept_jobs<'de, D: serde::Deserializer<'de>>(read: D) -> Result<Vec<SandboxJob>, D::Error> {
+    use serde::de::Error as _;
+    let jobs = Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(read)?;
+    let now = super::job::now();
+    jobs.into_iter()
+        .map(|mut job| {
+            job.entry("started_at")
+                .or_insert_with(|| now.clone().into());
+            serde_json::from_value(job.into()).map_err(D::Error::custom)
+        })
+        .collect()
 }
 
 impl Record {
@@ -93,5 +112,26 @@ mod tests {
         assert_eq!(Record::read(dir.path(), "kept").unwrap(), record);
         assert!(!Record::part(dir.path(), "kept").exists());
         assert!(Record::read(dir.path(), "none").is_err());
+    }
+
+    #[test]
+    fn a_job_a_server_kept_without_times_is_read_as_started_when_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let before = super::super::job::now();
+        let record = serde_json::json!({
+            "args": SandboxCreateArgs::new(digest),
+            "jobs": [
+                {"id": "ran", "kind": "exec", "pid": 7, "cmd": ["sleep", "60"], "running": true},
+                {
+                    "id": "done", "kind": "exec", "pid": 8, "cmd": ["true"], "running": false,
+                    "started_at": "2026-12-10T05:00:00.000Z", "code": 0,
+                },
+            ],
+        });
+        fs::write(Record::path(dir.path(), "old"), record.to_string()).unwrap();
+        let jobs = Record::read(dir.path(), "old").unwrap().jobs;
+        assert!(jobs[0].started_at >= before, "{}", jobs[0].started_at);
+        assert_eq!(jobs[1].started_at, "2026-12-10T05:00:00.000Z");
     }
 }

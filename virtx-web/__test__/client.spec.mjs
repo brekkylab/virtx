@@ -121,7 +121,10 @@ test("a sandbox's job is started, its log iterated and its end answered", async 
 
     const job = await sandbox.exec(['true'])
     assert.equal(await job.complete(), 0)
-    assert.equal((await job.get()).running, false)
+    const ended = await job.get()
+    assert.equal(ended.running, false)
+    assert.equal(ended.startedAt, job.startedAt)
+    assert.ok(Date.parse(ended.endedAt) >= Date.parse(ended.startedAt), ended.endedAt)
   } finally {
     await sandbox.remove()
     await client.close()

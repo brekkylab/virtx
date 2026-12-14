@@ -48,6 +48,7 @@ export VIRTX_STDIO=~/.local/bin/virtx-stdio       # what Client.spawn() starts, 
 ```
 
 - The first `build kernel` is a full kernel build, 10 to 20 minutes; `LIBKRUNFW_REBUILD=1` builds it again. `build` and `test` refuse a kernel not built from the libkrunfw tag, kernel commit and patches the checkout pins, until `build kernel` builds it again. `build abin` and `build alib` (which needs Docker) make what sandboxes get at `/abin` and `/alib`, and `install` copies them with the rest. The first `build abin` fetches about 560 MB, ONNX Runtime's source and dependencies and `docread`'s models, and builds ONNX Runtime, several minutes more; on Linux it needs the `cmake` and `ninja-build` packages.
+- `VIRTX_ABIN_DOWNLOADS` sets the browser abin's download cache, defaulting to `downloads` under the build output (`OUT_DIR`); set it to a directory outside `target/` when rebuilding often so the downloads survive `cargo clean`.
 - `cargo xtask build` and `test` put the guest kernel beside a server, where it looks for it, and on macOS sign the server with `com.apple.security.hypervisor`, which Hypervisor.framework requires; `cargo xtask run` only signs. A plain `cargo build`, `run` or `test`, an IDE's Run button included, does neither, and its server cannot boot a machine.
 - Set no library search path for the servers: one wide enough to find the kernel lets another virglrenderer, such as krunkit's, stand in for the one in `build/`, silently.
 - `KRUN_LOG=debug` (or `info`, `warn`, `trace`) turns on libkrun's log, which reaches the server with the guest's console.

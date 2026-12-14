@@ -1748,6 +1748,7 @@ mod tests {
         let digest = digest.unwrap().to_string();
         let dir = demo.join("sandbox");
         std::fs::create_dir_all(&dir).unwrap();
+        // As an older server kept them, with no times.
         let jobs = json!([
             { "id": "ran", "kind": "exec", "pid": 7, "cmd": ["sleep", "60"], "running": true },
             { "id": "done", "kind": "exec", "pid": 8, "cmd": ["true"], "running": false, "code": 0 },
@@ -1803,7 +1804,15 @@ mod tests {
             .send("GET", "sandboxes/kept/jobs/", Some("demo"), "")
             .await;
         assert_eq!(status, StatusCode::OK);
-        let jobs: Value = serde_json::from_str(&jobs).unwrap();
+        let mut jobs: Value = serde_json::from_str(&jobs).unwrap();
+        // Each has the times it was known again at, which order as their strings do.
+        for job in jobs.as_array_mut().unwrap() {
+            let job = job.as_object_mut().unwrap();
+            let started_at = job.remove("started_at").unwrap();
+            let ended_at = job.remove("ended_at").unwrap();
+            let (started_at, ended_at) = (started_at.as_str().unwrap(), ended_at.as_str().unwrap());
+            assert!(ended_at >= started_at, "{ended_at} < {started_at}");
+        }
         assert_eq!(
             jobs,
             json!([

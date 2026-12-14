@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use virtx_core::{
     ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJob, SandboxJobEndReason,
-    SandboxJobEntry, SandboxJobKind, SandboxPort, SandboxResizeArgs, SandboxResources,
+    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources,
 };
 
 use super::client_ports::{ClientPortTaker, ClientPorts};
@@ -1252,18 +1252,7 @@ impl Sandbox {
                         let mut jobs = self.jobs.lock().unwrap();
                         keep_ended(&mut jobs, KEEP_ENDED);
                         let id = pick(|id| jobs.contains_key(id));
-                        let job = Job::new(
-                            SandboxJob {
-                                id: id.clone(),
-                                kind: SandboxJobKind::Exec,
-                                pid,
-                                cmd,
-                                running: true,
-                                code: None,
-                                reason: None,
-                            },
-                            stdin,
-                        );
+                        let job = Job::started(id.clone(), pid, cmd, stdin);
                         jobs.insert(id, Arc::clone(&job));
                         running.insert(pid, Arc::clone(&job));
                         job
@@ -1842,18 +1831,7 @@ mod tests {
     #[test]
     fn the_ended_jobs_past_the_limit_go_the_first_ended_first_and_none_that_runs() {
         let job = |id: &str, ended: bool| {
-            let job = Job::new(
-                SandboxJob {
-                    id: id.into(),
-                    kind: SandboxJobKind::Exec,
-                    pid: 1,
-                    cmd: vec!["true".into()],
-                    running: true,
-                    code: None,
-                    reason: None,
-                },
-                false,
-            );
+            let job = Job::started(id.into(), 1, vec!["true".into()], false);
             if ended {
                 job.end(0, false);
             }

@@ -3,6 +3,7 @@ against the fixture's ``virtx-stdio``, and its ``virtx-server-tcp`` where a port
 
 import asyncio
 import logging
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -164,6 +165,7 @@ async def test_a_signal_ends_a_process(client: Client) -> None:
     sandbox = await client.create_sandbox(ALPINE)
     sleep = await sandbox.exec(["sleep", "60"])
     assert sleep.running
+    assert sleep.started_at.utcoffset() == timedelta(0) and sleep.ended_at is None
     await sleep.signal("SIGTERM")
     log = [entry.entry async for entry in sleep.log()]
     assert log[-1] == SandboxJobEnd(128 + 15)
@@ -171,6 +173,8 @@ async def test_a_signal_ends_a_process(client: Client) -> None:
     got = await client.get_sandbox(sandbox.id)
     ended = await got.job(sleep.id)
     assert not ended.running and ended.reason is None
+    assert ended.started_at == sleep.started_at
+    assert ended.ended_at is not None and ended.ended_at >= ended.started_at
     await sandbox.remove()
 
 

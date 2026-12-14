@@ -1102,8 +1102,9 @@ pub unsafe extern "C" fn virtx_client_list_sandbox_job(
 
 /// Starts a process, given `{"sandbox": "...", "cmd": ["..."], "stdin": bool,
 /// "timeout_ms": n}`, `stdin` and `timeout_ms` optional. Answers with its job, as
-/// `{"id": "...", "kind": "exec", "pid": n, "cmd": ["..."], "running": bool, "code": n}`,
-/// `code` once it has ended. Its output is `virtx_client_sandbox_job_log`'s.
+/// `{"id": "...", "kind": "exec", "pid": n, "cmd": ["..."], "running": bool,
+/// "started_at": "...", "ended_at": "...", "code": n}`, `ended_at` and `code` once it has
+/// ended, the times RFC 3339 in UTC. Its output is `virtx_client_sandbox_job_log`'s.
 ///
 /// # Safety
 ///

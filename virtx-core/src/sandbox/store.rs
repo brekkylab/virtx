@@ -32,7 +32,7 @@ pub struct Sandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
 
-    /// Where its VM is: up, parked, or exited. From a server that answers none, `Up` while
+    /// Where its VM is: up, parked, or exited. From a server that answers none, or one this client does not know, `Up` while
     /// `running`, which does not tell up from parked, and `Exited` otherwise.
     pub state: SandboxState,
 
@@ -81,7 +81,7 @@ struct SandboxRead {
     image: String,
     #[serde(default)]
     tag: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_state")]
     state: Option<SandboxState>,
     #[serde(default)]
     running: Option<bool>,
@@ -123,6 +123,15 @@ impl From<SandboxRead> for Sandbox {
             error: read.error,
         }
     }
+}
+
+/// A `state` as read: one this client does not know, as a later server may answer, is none, and
+/// told by `running`.
+fn known_state<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SandboxState>, D::Error> {
+    let said = Option::<String>::deserialize(d)?;
+    Ok(said.and_then(|said| {
+        SandboxState::deserialize(de::value::StrDeserializer::<de::value::Error>::new(&said)).ok()
+    }))
 }
 
 /// Where a sandbox's VM is.
@@ -776,9 +785,15 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(state).unwrap(), said);
         }
-        let mut running = serde_json::to_value(&by_digest).unwrap();
-        running["state"] = json!("running");
-        assert!(serde_json::from_value::<Sandbox>(running).is_err());
+    }
+
+    /// A `state` this client does not know, as a later server may answer, is told by `running`.
+    #[test]
+    fn a_state_not_known_here_is_told_by_running() {
+        for (running, state) in [(true, SandboxState::Up), (false, SandboxState::Exited)] {
+            let read = made(json!({"state": "starting", "running": running}));
+            assert_eq!((read.state, read.running), (state, running));
+        }
     }
 
     /// A server before `state` answers `running` alone: up while it runs -- up and parked are

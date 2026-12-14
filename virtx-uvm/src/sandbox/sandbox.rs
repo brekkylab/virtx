@@ -153,13 +153,21 @@ struct Made {
 }
 
 impl Made {
-    /// As `record` says, or, from a server before it kept when, made when `disk` was: the time
-    /// written into `record` too, so that it is kept from then on.
-    fn of(record: &mut Record, disk: &Path) -> Made {
-        let created_at = record.created_at.get_or_insert_with(|| made_at(disk));
+    /// As `record`, sandbox `id`'s under `dir`, says, or, from a server before it kept when, made
+    /// when `disk` was: the time then written into `record` on disk, so that it stays.
+    fn of(record: &mut Record, dir: &Path, id: &str, disk: &Path) -> Made {
+        if record.created_at.is_none() {
+            record.created_at = Some(made_at(disk));
+            if let Err(e) = record.write(dir, id) {
+                eprintln!(
+                    "sandbox {id}'s record under {} not written: {e}",
+                    dir.display()
+                );
+            }
+        }
         Made {
             tag: record.tag.clone(),
-            created_at: created_at.clone(),
+            created_at: record.created_at.clone().unwrap_or_default(),
         }
     }
 }
@@ -1635,13 +1643,13 @@ impl Sandbox {
             let id = upper.id.clone();
             let mut read = Record::read(&dir, &id);
             if let Ok(record) = &mut read {
-                Made::of(record, &upper.path);
+                Made::of(record, &dir, &id, &upper.path);
             }
             let mut record = read.as_ref().ok().cloned();
             let known = read.and_then(|mut record| {
                 let digest = record.image()?;
-                let (args, made) = (record.args.clone(), Made::of(&mut record, &upper.path));
-                let kept = (Some(upper), Some(record));
+                let made = Made::of(&mut record, &dir, &id, &upper.path);
+                let (args, kept) = (record.args.clone(), (Some(upper), Some(record)));
                 let (vm, backing) = (vm.clone(), backing.clone());
                 Sandbox::build(
                     images, root, volumes, &args, digest, made, vm, park_after, kept, backing,
@@ -1654,7 +1662,7 @@ impl Sandbox {
                     // Let go as the sandbox not made was dropped, kept; held again here.
                     if let Some(upper) = Upper::kept_one(&dir, &id) {
                         let made = match &mut record {
-                            Some(record) => Made::of(record, &upper.path),
+                            Some(record) => Made::of(record, &dir, &id, &upper.path),
                             None => Made {
                                 tag: None,
                                 created_at: made_at(&upper.path),
@@ -1713,8 +1721,10 @@ impl Sandbox {
         }
         let (images, root, volumes) = (images.clone(), root.to_owned(), volumes.clone());
         let backing = backing.clone();
+        let id = id.to_owned();
         let built = move || {
-            let (args, made) = (record.args.clone(), Made::of(&mut record, &upper.path));
+            let made = Made::of(&mut record, &dir, &id, &upper.path);
+            let args = record.args.clone();
             let kept = (Some(upper), Some(record));
             Sandbox::build(
                 &images, &root, &volumes, &args, digest, made, vm, park_after, kept, backing,
@@ -1774,7 +1784,7 @@ impl Unknown {
 
     /// It as a sandbox is answered, `exited`, why in `error`, with no ports, since none is
     /// open: its image, tag and size as its record says, where it reads -- otherwise no image,
-    /// a size of `0`, and made when its disk was.
+    /// no size, and made when its disk was.
     pub fn answer(&self) -> virtx_core::Sandbox {
         let args = self.record.as_ref().map(|record| &record.args);
         let image = args.and_then(|args| match &args.image {
@@ -1782,7 +1792,7 @@ impl Unknown {
             ImageName::Tag { .. } => None,
         });
         let size = |asked: fn(&SandboxCreateArgs) -> Option<u32>, default| {
-            args.map_or(0, |args| asked(args).unwrap_or(default))
+            args.map(|args| asked(args).unwrap_or(default))
         };
         virtx_core::Sandbox {
             id: self.id.clone(),
@@ -1791,9 +1801,9 @@ impl Unknown {
             tag: self.made.tag.clone(),
             state: SandboxState::Exited,
             running: false,
-            vcpus: Some(size(|args| args.vcpus.map(u32::from), DEFAULT_VCPUS.into()) as u8),
-            memory_mib: Some(size(|args| args.memory_mib, DEFAULT_MEMORY_MIB)),
-            disk_gib: Some(size(|args| args.disk_gib, DEFAULT_DISK_GIB)),
+            vcpus: size(|args| args.vcpus.map(u32::from), DEFAULT_VCPUS.into()).map(|n| n as u8),
+            memory_mib: size(|args| args.memory_mib, DEFAULT_MEMORY_MIB),
+            disk_gib: size(|args| args.disk_gib, DEFAULT_DISK_GIB),
             created_at: Some(self.made.created_at.clone()),
             ports: Vec::new(),
             abins: Vec::new(),

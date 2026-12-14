@@ -1056,13 +1056,16 @@ async fn sandbox_resize(
     Whole(request): Whole,
 ) -> Answer {
     let args: SandboxResizeArgs = body(&request)?;
-    let resized = home.sandbox(&id)?.resize(&args).await?;
-    let sandboxes = home.sandboxes.lock().unwrap();
-    let held = sandboxes
-        .get(&id)
-        .ok_or_else(|| not_found(format!("no sandbox here has the id {id}")))?;
+    let (sandbox, ports) = {
+        let sandboxes = home.sandboxes.lock().unwrap();
+        let held = sandboxes
+            .get(&id)
+            .ok_or_else(|| not_found(format!("no sandbox here has the id {id}")))?;
+        (Arc::clone(&held.sandbox), held.ports.clone())
+    };
+    let resized = sandbox.resize(&args).await?;
     Ok(json(&virtx_uvm::resize_answer(&virtx_core::Sandbox {
-        ports: held.ports.clone(),
+        ports,
         ..resized
     })))
 }

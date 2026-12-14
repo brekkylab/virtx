@@ -1805,6 +1805,10 @@ mod tests {
                 .unwrap()
                 .to_utc();
         assert!(since.num_seconds() < 60, "{since}");
+        // And kept in its record from then on, as it is known again.
+        let record = std::fs::read(dir.join("kept.json")).unwrap();
+        let record: Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["created_at"], made);
         assert_eq!(
             listed,
             [
@@ -2013,7 +2017,6 @@ mod tests {
                 }),
                 json!({
                     "id": "unread", "image": "", "state": "exited", "running": false,
-                    "vcpus": 0, "memory_mib": 0, "disk_gib": 0,
                 }),
             ]
         );

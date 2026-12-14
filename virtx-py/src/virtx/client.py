@@ -7,7 +7,7 @@ import ctypes
 import json
 import os
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Generic, Self, TypeVar
 
@@ -282,7 +282,7 @@ class Client:
 
     async def _events(
         self, name: str, args: bytes, output: Callable[[Any], T]
-    ) -> AsyncIterator[Event[T, Any]]:
+    ) -> AsyncGenerator[Event[T, Any], None]:
         async for item in self._items(name, args):
             yield _event(item, output)
 
@@ -358,7 +358,7 @@ class Client:
 
     def download_image(
         self, reference: str, path: str | os.PathLike[str]
-    ) -> AsyncIterator[Event[ImageDownloadOutput, str]]:
+    ) -> AsyncGenerator[Event[ImageDownloadOutput, str], None]:
         """Write the image ``reference`` names to ``path``, as an OCI image layout in a tar
         archive, replacing what is there once all of it is written. Its events are a line of log
         a blob, then what it wrote."""
@@ -370,7 +370,7 @@ class Client:
 
     def upload_image(
         self, path: str | os.PathLike[str], reference: str
-    ) -> AsyncIterator[Event[ImageUploadOutput, str]]:
+    ) -> AsyncGenerator[Event[ImageUploadOutput, str], None]:
         """Upload the image in the OCI image layout archive at ``path``, and point the tag
         ``reference`` (``name:tag``) at it: the archive's only image, or the one it names by that
         tag. Its events are a line of log a blob, then what it uploaded."""

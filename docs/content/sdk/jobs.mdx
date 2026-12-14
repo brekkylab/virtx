@@ -146,7 +146,7 @@ Its output, from its start or after entry `after`, until its end entry: a `LogEn
 <TabItem label="Python" icon="seti:python">
 
 ```python
-async def log(after: int | None = None) -> AsyncIterator[LogEntry[SandboxJobEntry]]
+async def log(after: int | None = None) -> AsyncGenerator[LogEntry[SandboxJobEntry], None]
 ```
 
 </TabItem>

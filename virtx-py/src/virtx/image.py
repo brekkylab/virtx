@@ -11,7 +11,7 @@ from __future__ import annotations
 import builtins
 import re
 import sys
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import Enum
@@ -170,7 +170,7 @@ class ImageJob:
         output = await self.client._call("virtx_client_get_image_job", args(id=self.id))
         return ImageJob.from_dict(self.client, output)
 
-    async def log(self, after: int | None = None) -> AsyncIterator[LogEntry[ImageJobEntry]]:
+    async def log(self, after: int | None = None) -> AsyncGenerator[LogEntry[ImageJobEntry], None]:
         """Its log, from its start or after its ``after``th entry, until its ``ImageJobEnd``,
         or the ``VirtxError`` in its place if the job failed. Closing it leaves the job as it
         is."""

@@ -21,6 +21,13 @@ pub struct SandboxJob {
     /// Whether its process runs still.
     pub running: bool,
 
+    /// When its process started, as an RFC 3339 time in UTC.
+    pub started_at: String,
+
+    /// Once it has ended, when, as an RFC 3339 time in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+
     /// Once it has ended, its exit status; `128 + signal` for one a signal ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
@@ -292,6 +299,8 @@ mod tests {
             "pid": 7,
             "cmd": ["true"],
             "running": false,
+            "started_at": "2026-12-10T05:00:00.000Z",
+            "ended_at": "2026-12-10T05:00:01.000Z",
             "code": 0,
             "cell": "c1",
         });
@@ -313,6 +322,8 @@ mod tests {
             pid: 7,
             cmd: vec!["sleep".into(), "9".into()],
             running: false,
+            started_at: "2026-12-10T05:00:00.000Z".into(),
+            ended_at: Some("2026-12-10T05:00:09.000Z".into()),
             code: Some(137),
             reason: None,
         };
@@ -322,6 +333,8 @@ mod tests {
             "pid": 7,
             "cmd": ["sleep", "9"],
             "running": false,
+            "started_at": "2026-12-10T05:00:00.000Z",
+            "ended_at": "2026-12-10T05:00:09.000Z",
             "code": 137,
         });
         assert_eq!(serde_json::to_value(&job).unwrap(), value);
@@ -398,7 +411,14 @@ mod tests {
 
     #[test]
     fn an_exec_read_with_its_log_is_its_job_then_its_entries() {
-        let job = json!({"id": "j", "kind": "exec", "pid": 1, "cmd": ["x"], "running": true});
+        let job = json!({
+            "id": "j",
+            "kind": "exec",
+            "pid": 1,
+            "cmd": ["x"],
+            "running": true,
+            "started_at": "2026-12-10T05:00:00.000Z",
+        });
         let item: SandboxExecItem = serde_json::from_value(json!({"job": job})).unwrap();
         assert!(matches!(&item, SandboxExecItem::Job(job) if job.id == "j"));
         assert_eq!(serde_json::to_value(&item).unwrap(), json!({"job": job}));

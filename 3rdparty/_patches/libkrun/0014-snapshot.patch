@@ -1198,7 +1198,7 @@ index bf1b5f75..605a4961 100644
  
 diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
 new file mode 100644
-index 00000000..c55f5b58
+index 00000000..91a0435b
 --- /dev/null
 +++ b/src/libkrun/src/vmm/snapshot.rs
 @@ -0,0 +1,603 @@
@@ -1505,7 +1505,7 @@ index 00000000..c55f5b58
 +        }
 +        // SAFETY: the region's own mapping; the advice keeps its contents.
 +        unsafe { libc::madvise(region.as_ptr().cast(), len as usize, libc::MADV_HUGEPAGE) };
-+        for &(start, run) in &blocks {
++        for &(start, run) in blocks {
 +            let from = start.max(offset);
 +            let to = (start + run).min(offset + len);
 +            if from >= to {

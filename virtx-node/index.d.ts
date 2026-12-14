@@ -604,6 +604,10 @@ export interface SandboxJobInfo {
   pid: number
   cmd: string[]
   running: boolean
+  /** When its process started: an RFC 3339 time in UTC, as `Date.parse` reads one. */
+  startedAt: string
+  /** When it ended, once it has: an RFC 3339 time in UTC. */
+  endedAt?: string
   /** Its exit code, once it has ended. */
   code?: number
   /** Why it ended, once it has, if it did not end by itself. */
@@ -626,6 +630,8 @@ export class SandboxJob implements SandboxJobInfo {
   pid: number
   cmd: string[]
   running: boolean
+  startedAt: string
+  endedAt?: string
   code?: number
   reason?: SandboxJobEndReason
   /** It as the server has it now. */

@@ -145,7 +145,8 @@ drop(forwarder);
 
 The user's machine is theirs to offer, so ports on local are asked for as the sandbox is made, not by the package.
 A process in the sandbox then reaches the port at `10.0.2.2`, while the app forwards it, as [A port on local](/docs/tutorials/networks-ports/#a-port-on-local) describes.
-Here the sandbox reaches the user's browser at its debugging port, 9222, as in [Driving your browser from a sandbox](/docs/guides/your-browser/):
+Here the sandbox reads what a browser on the user's machine, started with `--remote-debugging-port=9222`, says about itself at `/json/version`, as in that tutorial's example.
+The browser the user is signed in to answers that request with `404` once remote debugging is allowed at `chrome://inspect`; [Driving your browser from a sandbox](/docs/guides/your-browser/) connects to its WebSocket instead:
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">

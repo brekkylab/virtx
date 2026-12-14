@@ -127,7 +127,10 @@ test("a sandbox's job is started, its log iterated and its end answered, and it 
 
     const job = await sandbox.exec(['true'])
     assert.equal(await job.complete(), 0)
-    assert.equal((await job.get()).running, false)
+    const ended = await job.get()
+    assert.equal(ended.running, false)
+    assert.equal(ended.startedAt, job.startedAt)
+    assert.ok(Date.parse(ended.endedAt) >= Date.parse(ended.startedAt), ended.endedAt)
 
     const resized = await sandbox.resize({ vcpus: 1 })
     assert.ok(resized instanceof Sandbox)

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import builtins
 import sys
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -191,7 +191,6 @@ class Sandbox(Files):
 
     @classmethod
     def from_dict(cls, client: Client, value: Mapping[str, Any]) -> Sandbox:
-        created_at = value.get("created_at")
         return cls(
             client,
             value["id"],
@@ -203,7 +202,7 @@ class Sandbox(Files):
             vcpus=value.get("vcpus"),
             memory_mib=value.get("memory_mib"),
             disk_gib=value.get("disk_gib"),
-            created_at=None if created_at is None else datetime.fromisoformat(created_at),
+            created_at=_time(value.get("created_at")),
             ports=[SandboxPort.from_dict(port) for port in value.get("ports", ())],
             abins=list(value.get("abins", ())),
             error=value.get("error"),
@@ -325,6 +324,12 @@ class SandboxJob:
     running: bool
     """Whether its process runs still."""
 
+    started_at: datetime
+    """When its process started, in UTC."""
+
+    ended_at: datetime | None = None
+    """Once it has ended, when, in UTC."""
+
     code: int | None = None
     """Once it has ended, its exit code."""
 
@@ -342,6 +347,8 @@ class SandboxJob:
             value["pid"],
             list(value["cmd"]),
             value["running"],
+            datetime.fromisoformat(value["started_at"]),
+            _time(value.get("ended_at")),
             value.get("code"),
             _reason(value),
         )
@@ -366,7 +373,9 @@ class SandboxJob:
             "virtx_client_write_sandbox_job_stdin", self._args(data=data, eof=eof or None)
         )
 
-    async def log(self, after: int | None = None) -> AsyncIterator[LogEntry[SandboxJobEntry]]:
+    async def log(
+        self, after: int | None = None
+    ) -> AsyncGenerator[LogEntry[SandboxJobEntry], None]:
         """Its log, its process's output, from its start or after its ``after``th entry, until
         its ``SandboxJobEnd``. Closing it leaves the job as it is."""
         async for item in self.client._items(
@@ -439,6 +448,11 @@ def _state(value: Mapping[str, Any]) -> SandboxState:
     if state is not None:
         return SandboxState(state)
     return SandboxState.UP if value["running"] else SandboxState.EXITED
+
+
+def _time(value: str | None) -> datetime | None:
+    """An RFC 3339 time, if there is one."""
+    return None if value is None else datetime.fromisoformat(value)
 
 
 def _reason(value: Mapping[str, Any]) -> SandboxJobEndReason | str | None:

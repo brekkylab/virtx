@@ -1,12 +1,12 @@
-//! The X server: Xvfb, the image's own when it has one and else one built into this program,
-//! its screen in a file.
+//! The X server: Xvfb, the image's own when it has one that starts and else one built into this
+//! program, its screen in a file.
 
 use std::{
     ffi::OsStr,
     fs::File,
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::{
-        fd::{AsRawFd as _, FromRawFd as _},
+        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
         unix::{fs::PermissionsExt as _, process::CommandExt as _},
     },
     path::{Path, PathBuf},
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long the X server has to put up its socket and its screen.
+/// How long the X server has to start: to say it takes connections, and put up its screen.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The directory a display's screen file and log are in.
@@ -29,7 +29,7 @@ pub fn framebuffer_path(display: u16) -> PathBuf {
 
 /// The Xvfb built into this program, as `build.rs` fetched it: static, with its keymaps and fonts
 /// inside it, so it needs nothing of the image. It has no GLX, so the image's own Xvfb, which a
-/// distribution builds with GLX, is run in its place when there is one.
+/// distribution builds with GLX, is run in its place when there is one that starts.
 const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Xvfb"));
 
 /// Where the image's Xvfb is looked for when nothing sets `PATH`.
@@ -39,13 +39,47 @@ const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/s
 pub struct Server {
     child: Child,
     framebuffer: PathBuf,
-    /// The image's Xvfb, when it is the one running; `None` for the one built in.
-    image_xvfb: Option<PathBuf>,
+    running: Running,
+}
+
+/// Which Xvfb a [`Server`] runs.
+#[derive(Debug)]
+pub enum Running {
+    /// The image's, which has GLX.
+    Image,
+    /// The one built into this program, which has no GLX: the image has none.
+    Own,
+    /// The one built in, in place of the image's, which did not start, for the reason given.
+    OwnForImage(String),
 }
 
 impl Server {
-    /// Start `:display` with one `width`×`height` screen at 24 bits, and wait for it to be up.
+    /// Start `:display` with one `width`×`height` screen at 24 bits, and wait for it to be up: on
+    /// the image's Xvfb when it has one that starts, and else on the one built in.
     pub fn start(display: u16, width: u16, height: u16) -> Result<Self, String> {
+        Self::start_on(display, width, height, &env_path())
+    }
+
+    /// [`start`](Self::start), with the image's Xvfb looked for in the directories of `path`.
+    fn start_on(display: u16, width: u16, height: u16, path: &OsStr) -> Result<Self, String> {
+        let Some(image_xvfb) = find("Xvfb", path) else {
+            return Self::start_with(display, width, height, None);
+        };
+        Self::start_with(display, width, height, Some(&image_xvfb)).or_else(|why| {
+            let mut server = Self::start_with(display, width, height, None)
+                .map_err(|own| format!("{why}\n{own}"))?;
+            server.running = Running::OwnForImage(why);
+            Ok(server)
+        })
+    }
+
+    /// Start `:display` on the image's Xvfb at `image_xvfb`, or on the one built in.
+    fn start_with(
+        display: u16,
+        width: u16,
+        height: u16,
+        image_xvfb: Option<&Path>,
+    ) -> Result<Self, String> {
         let dir = dir(display);
         std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
         let framebuffer = framebuffer_path(display);
@@ -54,12 +88,27 @@ impl Server {
         let log = std::fs::File::create(&log_path)
             .map_err(|e| format!("creating {}: {e}", log_path.display()))?;
 
-        let image_xvfb = find("Xvfb", &env_path());
-        let what = match &image_xvfb {
-            Some(path) => format!("the image's X server, {}", path.display()),
-            None => "the X server".to_owned(),
+        let what = match image_xvfb {
+            Some(path) => format!("the image's X server at {}", path.display()),
+            None => format!("{}'s own X server", crate::NAME),
         };
-        let (mut command, _program) = command(image_xvfb.as_deref())?;
+        let (mut command, _program) = command(image_xvfb)?;
+        // The X server writes its display's number here once it takes connections, its start done.
+        // Its socket and screen are up early in that start, before a keymap it cannot compile ends
+        // it, so they do not say it started. With -displayfd it writes no /tmp/.X<n>-lock; another
+        // server on the display still fails, at its socket.
+        let (mut said, saying) = pipe()?;
+        let saying_fd = saying.as_raw_fd();
+        command.arg("-displayfd").arg(saying_fd.to_string());
+        // SAFETY: `fcntl` is async-signal-safe, and clears close-on-exec in the child alone.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(saying_fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         command
             .arg(format!(":{display}"))
             .args(["-screen", "0", &format!("{width}x{height}x24")])
@@ -73,15 +122,20 @@ impl Server {
         let child = command
             .spawn()
             .map_err(|e| format!("starting {what}: {e}"))?;
+        drop(saying);
         let mut server = Self {
             child,
             framebuffer,
-            image_xvfb,
+            running: match image_xvfb {
+                Some(_) => Running::Image,
+                None => Running::Own,
+            },
         };
 
-        let socket = PathBuf::from(format!("/tmp/.X11-unix/X{display}"));
         let deadline = Instant::now() + START_TIMEOUT;
-        while !(socket.exists() && server.framebuffer.exists()) {
+        let mut up = false;
+        while !(up && server.framebuffer.exists()) {
+            up |= said.read(&mut [0; 8]).is_ok_and(|n| n > 0);
             if let Ok(Some(status)) = server.child.try_wait() {
                 return Err(format!(
                     "{what} ended as it started ({status}):\n{}",
@@ -105,10 +159,9 @@ impl Server {
         &self.framebuffer
     }
 
-    /// The image's Xvfb, when it is the one running, which has GLX; `None` when it is the one
-    /// built into this program, which has not.
-    pub fn image_xvfb(&self) -> Option<&Path> {
-        self.image_xvfb.as_deref()
+    /// Which Xvfb runs: only the image's has GLX.
+    pub fn running(&self) -> &Running {
+        &self.running
     }
 
     /// Wait for the X server to end, which is an error: nothing here ends it but [`stop`].
@@ -152,6 +205,17 @@ fn command(image_xvfb: Option<&Path>) -> Result<(Command, Option<File>), String>
     let mut command = Command::new(format!("/proc/self/fd/{}", program.as_raw_fd()));
     command.arg0("Xvfb");
     Ok((command, Some(program)))
+}
+
+/// A pipe for `-displayfd`, whose ends neither block nor stay open across an exec.
+fn pipe() -> Result<(File, OwnedFd), String> {
+    let mut fds = [0; 2];
+    // SAFETY: room for the two fds it writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == -1 {
+        return Err(format!("pipe2: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: two fds just opened, which nothing else owns.
+    Ok(unsafe { (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 /// `PATH`, or [`DEFAULT_PATH`] when nothing sets it.
@@ -234,5 +298,38 @@ mod tests {
         let path = std::env::join_paths([&relative]).unwrap();
         assert_eq!(find("Xvfb", &path), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_xvfb_built_in_runs_in_place_of_an_images_that_does_not_start() {
+        let dir = dir_with("failing", &[("Xvfb", 0o755)]);
+        let xvfb = dir.join("Xvfb");
+        // Its socket and screen are up before it ends, as an Xvfb's are before it compiles its
+        // keymap.
+        let script = "#!/bin/sh\n\
+            mkdir -p -m 1777 /tmp/.X11-unix && rm -f /tmp/.X11-unix/X197\n\
+            : > /tmp/.X11-unix/X197 && : > /tmp/display-197/Xvfb_screen0\n\
+            sleep 0.2\n\
+            echo no screen here >&2\n\
+            exit 1\n";
+        std::fs::write(&xvfb, script).unwrap();
+        let path = std::env::join_paths([&dir]).unwrap();
+
+        let mut server = Server::start_on(197, 64, 48, &path).unwrap();
+        let Running::OwnForImage(why) = server.running() else {
+            panic!("{:?}", server.running());
+        };
+        let said = format!(
+            "the image's X server at {} ended as it started",
+            xvfb.display()
+        );
+        assert!(why.contains(&said), "{why}");
+        assert!(why.contains("no screen here"), "{why}");
+        assert!(server.framebuffer().exists());
+        server.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+        // What the server, killed, leaves behind.
+        let _ = std::fs::remove_dir_all("/tmp/display-197");
+        let _ = std::fs::remove_file("/tmp/.X11-unix/X197");
     }
 }

@@ -146,7 +146,7 @@ An agent learns them from `/abin/skills/display/SKILL.md`, and an [Ailoy](https:
 ## Draw with OpenGL
 
 A program that draws with OpenGL through GLX, such as Blender, needs the image's own Xvfb: the X server that comes with `display` has no GLX.
-`display` runs the image's Xvfb in its place when there is one, and says so when there is none.
+`display` runs the image's Xvfb in its place when there is one; when there is none, or it does not start, `display` runs its own and says so.
 Install it with the program and Mesa's drivers: `apt install xvfb libgl1-mesa-dri` on Debian and Ubuntu, `apk add xvfb mesa-dri-gallium` on Alpine.
 Without a GPU, the program draws in software.
 

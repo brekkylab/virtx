@@ -798,6 +798,9 @@ fn serve() -> io::Result<()> {
         .write(true)
         .open(find(PORT_NAME)?)?;
     let out: Out = Arc::new(Mutex::new(input.try_clone()?));
+    // Before the snapshot: the first memory cgroup has the kernel rewrite its own code, which a
+    // machine restored from it would otherwise copy out of the snapshot it shares.
+    JOBS.get_or_init(jobs_cgroup);
     // Everything before is the same for every machine of one shape: where its snapshot is taken.
     send(&out, &CtrlResp::Waiting);
     let asked = wire::recv(&mut input)?
@@ -816,7 +819,6 @@ fn serve() -> io::Result<()> {
         }
     });
 
-    JOBS.get_or_init(jobs_cgroup);
     thread::spawn(watch_thrashing);
     send(&out, &CtrlResp::Ready(Vec::new()));
     let stdins = Stdins::default();

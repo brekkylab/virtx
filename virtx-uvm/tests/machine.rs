@@ -2375,19 +2375,24 @@ async fn a_sandbox_s_iptables_adds_the_rules_a_container_engine_does(home: Home)
     close(sandbox).await;
 }
 
-/// What a container engine gives a container: a bridge with a veth pair into a network namespace,
-/// whose traffic iptables sees, and the message queues it mounts at the container's `/dev/mqueue`.
+/// What a container engine gives its containers: a bridge with a veth pair into each one's network
+/// namespace, whose traffic between them iptables sees, as Docker's `--icc=false` drops it, and the
+/// message queues it mounts at a container's `/dev/mqueue`.
 async fn a_sandbox_bridges_a_network_namespace_as_a_container_engine_does(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let network = "apk add --no-cache -q iproute2 iptables >/dev/null || exit 9
         ip link add docker0 type bridge && ip addr add 172.17.0.1/16 dev docker0 || exit 1
-        ip link set docker0 up && ip netns add box || exit 2
-        ip link add veth0 type veth peer name eth0 netns box || exit 3
-        ip link set veth0 master docker0 up && ip -n box link set eth0 up || exit 4
-        ip -n box addr add 172.17.0.2/16 dev eth0 || exit 5
+        ip link set docker0 up || exit 2
+        for n in 2 3; do
+            ip netns add box$n && ip link add veth$n type veth peer name eth0 netns box$n || exit 3
+            ip link set veth$n master docker0 up && ip -n box$n link set eth0 up || exit 4
+            ip -n box$n addr add 172.17.0.$n/16 dev eth0 || exit 5
+        done
         sysctl -qw net.bridge.bridge-nf-call-iptables=1 || exit 6
-        ip netns exec box ping -qc 1 -W 10 172.17.0.1 >/dev/null || exit 7
-        mkdir /tmp/mqueue && mount -t mqueue mqueue /tmp/mqueue || exit 8";
+        ip netns exec box2 ping -qc 1 -W 10 172.17.0.3 >/dev/null || exit 7
+        iptables -A FORWARD -i docker0 -o docker0 -j DROP || exit 8
+        ip netns exec box2 ping -qc 1 -W 1 172.17.0.3 >/dev/null && exit 10
+        mkdir /tmp/mqueue && mount -t mqueue mqueue /tmp/mqueue || exit 11";
     let ran = run(&sandbox, &["sh", "-c", network], None).await.unwrap();
     assert_eq!(ran, (vec![], 0));
     close(sandbox).await;

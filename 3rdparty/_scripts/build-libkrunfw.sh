@@ -58,9 +58,9 @@ LIBKRUNFW_TAG="${LIBKRUNFW_TAG:-v6.0.0}"
 # branch's tarball. Upstream tags such a commit (`v5.6.4-6.12.115` for 6.12) only later, and
 # until then a force-push to the branch can take this one from GitHub's archives.
 LIBKRUNFW_KERNEL="${LIBKRUNFW_KERNEL:-68236f25ff94d308744506a41071f9e5bea49e88}"
-KERNEL_ARGS="KERNEL_REMOTE=https://github.com/libkrun/linux/archive/$LIBKRUNFW_KERNEL.tar.gz"
-KERNEL_ARGS="$KERNEL_ARGS KERNEL_TARBALL=tarballs/linux-$LIBKRUNFW_KERNEL.tar.gz"
-KERNEL_ARGS="$KERNEL_ARGS KERNEL_SOURCES=linux-$LIBKRUNFW_KERNEL"
+KERNEL_REMOTE="https://github.com/libkrun/linux/archive/$LIBKRUNFW_KERNEL.tar.gz"
+KERNEL_TARBALL="tarballs/linux-$LIBKRUNFW_KERNEL.tar.gz"
+KERNEL_SOURCES="linux-$LIBKRUNFW_KERNEL"
 IMAGE="${LIBKRUNFW_IMAGE:-ubuntu:24.04}"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -180,8 +180,16 @@ cd "$SRC"
 # The tree is shared by the targets one tag, kernel commit and patches build, so a library
 # another target linked here would be copied out with this one's.
 rm -f libkrunfw*
+# The kernel's source is fetched here, since make's own rule tries once and saves an error's
+# body as the tarball, which the volume keeps and the next build fails on.
+if ! gzip -t "$KERNEL_TARBALL" 2>/dev/null; then
+    mkdir -p tarballs
+    curl -fSL --no-progress-meter --retry 8 --retry-all-errors -o "$KERNEL_TARBALL" "$KERNEL_REMOTE"
+    gzip -t "$KERNEL_TARBALL"
+fi
 # bin2cbundle.py needs pyelftools; the kernel build needs the rest.
-make ${KERNEL_ARGS} ${MAKE_ARGS:-} -j"$(nproc)"
+make KERNEL_REMOTE="$KERNEL_REMOTE" KERNEL_TARBALL="$KERNEL_TARBALL" \
+    KERNEL_SOURCES="$KERNEL_SOURCES" ${MAKE_ARGS:-} -j"$(nproc)"
 cp -v libkrunfw* /out/ 2>/dev/null || true
 if [ -n "${COPY_BACK:-}" ]; then
     cp -v $COPY_BACK /build/libkrunfw/
@@ -192,7 +200,9 @@ EOF
     # is what stops it turning the container-side ones into Windows paths.
     MSYS_NO_PATHCONV=1 docker run --rm \
         -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
-        -e KERNEL_ARGS="$KERNEL_ARGS" \
+        -e KERNEL_REMOTE="$KERNEL_REMOTE" \
+        -e KERNEL_TARBALL="$KERNEL_TARBALL" \
+        -e KERNEL_SOURCES="$KERNEL_SOURCES" \
         -e MAKE_ARGS="${MAKE_ARGS:-}" \
         -e COPY_BACK="${COPY_BACK:-}" \
         -v "$BUILD:/build" \

@@ -227,7 +227,7 @@ let client = Client::connect(
   - **ホスト:** <img src="https://cdn.simpleicons.org/linux/000000/ffffff" width="16"/> Linux · <img src="https://cdn.simpleicons.org/apple/000000/ffffff" width="16"/> macOS · <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/windows11/windows11-original.svg" width="16"/> Windows
 - **エージェントをアプリとして配布:** virtxでアプリを作ってユーザーに配布すれば、ユーザーごとに専用のサンドボックスが用意され、運用するバックエンドもいりません。詳しくは[アプリの作り方](https://virtx.sh/docs/tutorials/app-client/)を参照してください。
 - **セットアップはほぼ不要:** パッケージを入れればすぐに使え、Dockerも常駐させるデーモンもいりません。
-- **どのエージェントフレームワークでも:** サンドボックスは他のツールと同じように使えるので、どのフレームワークやコーディングエージェントからでも操作できます。オープンソースのエージェントSDK [Ailoy](https://github.com/brekkylab/ailoy) もその一つです。
+- **どのエージェントフレームワークでも:** サンドボックスは他のツールと同じように使えるので、どのフレームワークやコーディングエージェントからでも操作できます。オープンソースのエージェントSDK [Ailoy](https://ailoy.co) もその一つです。
 
 ## 動作要件
 

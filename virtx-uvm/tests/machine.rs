@@ -2271,8 +2271,8 @@ async fn the_embedder_decides_and_hears_of_each_flow_to_the_internet(home: Home)
 
 /// A sandbox's machine booted where the server asked for samples measures itself once it is up:
 /// each window, the time its vCPUs ran -- most of the window while a command spins on one of
-/// them -- and the memory its process holds, its peak no less, which reach the server with the
-/// sandbox they came from.
+/// them -- the memory its process holds, its peak no less, and the memory the guest used as its
+/// agent says it, of all the guest has, which reach the server with the sandbox they came from.
 #[cfg(target_os = "linux")]
 async fn a_sandbox_s_machine_measures_itself_where_the_server_asked(home: Home) {
     use virtx_uvm::samples::{self, Sample};
@@ -2306,6 +2306,20 @@ async fn a_sandbox_s_machine_measures_itself_where_the_server_asked(home: Home) 
         );
         assert!(sample.memory >= 16 << 20, "its memory held: {sample:?}");
         assert!(sample.memory_peak >= sample.memory, "{sample:?}");
+    }
+    // A window the agent said nothing in, as one ending while the machine shuts down, has none.
+    let guests: Vec<_> = measured.iter().filter_map(|sample| sample.guest).collect();
+    assert!(guests.len() >= 2, "the guest's memory said: {measured:?}");
+    for guest in &guests {
+        // All of the 1 GiB the guest has but what its kernel keeps for itself.
+        assert!(
+            (512 << 20..=1 << 30).contains(&guest.total),
+            "the guest's all: {guest:?}"
+        );
+        assert!(
+            0 < guest.used && guest.used <= guest.used_peak && guest.used_peak <= guest.total,
+            "{guest:?}"
+        );
     }
     let busiest = measured.iter().max_by_key(|sample| sample.cpu_ns).unwrap();
     assert!(

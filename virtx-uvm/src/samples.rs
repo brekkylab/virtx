@@ -13,15 +13,19 @@
 //! guest's, and a guest that only moves bytes would read as busy with them. The memory is the
 //! process's resident set, which holds the guest's memory as the guest touched it, less what its
 //! balloon reported free and gave back, and libkrun's own beside it; a guest's memory in huge
-//! pages is added, which the resident set does not count.
+//! pages is added, which the resident set does not count. That is what the sandbox costs its
+//! host, not what its programs use: a guest's page cache is in it. So each sample also carries
+//! the memory the guest used ([`GuestMemory`]), as its agent says it every second once asked,
+//! which leaves the caches out; it is the guest's word, for showing, not for metering.
 //!
-//! Measured on Linux alone, from `/proc/self`; a machine elsewhere says nothing.
+//! Measured on Linux alone, from `/proc/self`; a machine elsewhere says nothing, and asks its
+//! agent for nothing.
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-pub use crate::machine::wire::Sample;
+pub use crate::machine::wire::{GuestMemory, Sample};
 
 /// How often a machine reads the time its vCPUs ran: the second the busiest is told by, the
 /// same for every server, so that a sample's peak means one thing.
@@ -65,6 +69,29 @@ pub(crate) fn sampled(sandbox: &str, root: &Path, sample: Sample) {
     }
 }
 
+/// What the agent has said of the guest's memory in the window so far: kept by the machine's
+/// process as it reads the agent, and taken by its samples as each window ends.
+#[derive(Debug, Default)]
+pub(crate) struct Said(Option<GuestMemory>);
+
+impl Said {
+    /// The agent says the guest has `total` and uses `used`.
+    pub(crate) fn said(&mut self, total: u64, used: u64) {
+        let used_peak = self.0.map_or(used, |said| said.used_peak.max(used));
+        self.0 = Some(GuestMemory {
+            total,
+            used,
+            used_peak,
+        });
+    }
+
+    /// What it said in the window that ends now; nothing in the next until it says more.
+    #[cfg(any(target_os = "linux", test))]
+    fn take(&mut self) -> Option<GuestMemory> {
+        self.0.take()
+    }
+}
+
 /// What a window has added up so far: when it started, by this host's monotonic clock, the time
 /// the vCPUs ran in it, and the most they ran in one second of it.
 #[cfg(any(target_os = "linux", test))]
@@ -98,8 +125,14 @@ impl Window {
     }
 
     /// The window as it ends at `ended`, `at_ms` by the wall clock, with the memory resident
-    /// then and the most resident in it.
-    fn sample(&self, ended: std::time::Instant, at_ms: u64, memory: Memory) -> Sample {
+    /// then and the most resident in it, and the guest's as its agent said it.
+    fn sample(
+        &self,
+        ended: std::time::Instant,
+        at_ms: u64,
+        memory: Memory,
+        guest: Option<GuestMemory>,
+    ) -> Sample {
         let window = ended.saturating_duration_since(self.started);
         Sample {
             at_ms,
@@ -108,6 +141,7 @@ impl Window {
             cpu_peak_ns: self.cpu_peak_ns,
             memory: memory.resident,
             memory_peak: memory.peak.max(memory.resident),
+            guest,
         }
     }
 }
@@ -176,21 +210,41 @@ fn is_vcpu(comm: &str) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) use linux::start;
 
-/// A machine's process measures nothing off Linux.
+/// A machine's process measures nothing off Linux, and asks its agent for nothing.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn start(_window: Duration, _send: impl Fn(Sample) + Send + 'static) {}
+pub(crate) fn start(
+    _window: Duration,
+    _ask: impl FnOnce() + Send + 'static,
+    _said: Arc<std::sync::Mutex<Said>>,
+    _send: impl Fn(Sample) + Send + 'static,
+) {
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use super::{Memory, Sample, TICK, Window, is_vcpu, schedstat_ns, stat_ticks};
+    use super::{Memory, Said, Sample, TICK, Window, is_vcpu, schedstat_ns, stat_ticks};
 
     /// Measure this process from a thread of its own, the [`Sample`] of each `window` handed to
-    /// `send`, for as long as the process runs. Called once its guest is up, when its vCPUs'
+    /// `send` with what the agent [`Said`] of the guest's memory in it, for as long as the
+    /// process runs; `ask` has the agent start saying it, from a thread of its own, so a guest
+    /// that reads nothing holds up no sample. Called once its guest is up, when its vCPUs'
     /// threads are there to be found.
-    pub(crate) fn start(window_of: Duration, send: impl Fn(Sample) + Send + 'static) {
+    pub(crate) fn start(
+        window_of: Duration,
+        ask: impl FnOnce() + Send + 'static,
+        said: Arc<Mutex<Said>>,
+        send: impl Fn(Sample) + Send + 'static,
+    ) {
+        if let Err(e) = std::thread::Builder::new()
+            .name("samples ask".into())
+            .spawn(ask)
+        {
+            log::warn!("a machine not asking its agent for the guest's memory: {e}");
+        }
         let spawned = std::thread::Builder::new()
             .name("samples".into())
             .spawn(move || {
@@ -208,7 +262,8 @@ mod linux {
                     if now.0.duration_since(window.started) >= window_of {
                         let memory = memory().unwrap_or_default();
                         reset_peak();
-                        send(window.sample(now.0, wall_ms(), memory));
+                        let guest = said.lock().unwrap().take();
+                        send(window.sample(now.0, wall_ms(), memory, guest));
                         window = Window::new(now.0);
                     }
                 }
@@ -320,10 +375,35 @@ mod tests {
         assert_eq!(Memory::of_status("Name:\tvirtx\n"), None);
     }
 
+    /// A window has the guest's memory as the agent last said it in it, with the most it said
+    /// used; a window it said nothing in has none, and the next starts its peak anew.
+    #[test]
+    fn a_window_has_what_the_guest_last_said_and_the_most_used_in_it() {
+        let mut said = Said::default();
+        assert_eq!(said.take(), None);
+        said.said(1000, 300);
+        said.said(1000, 700);
+        said.said(1000, 400);
+        let window = Some(GuestMemory {
+            total: 1000,
+            used: 400,
+            used_peak: 700,
+        });
+        assert_eq!(said.take(), window);
+        assert_eq!(said.take(), None);
+        said.said(1000, 200);
+        let window = Some(GuestMemory {
+            total: 1000,
+            used: 200,
+            used_peak: 200,
+        });
+        assert_eq!(said.take(), window);
+    }
+
     /// A window is whole ticks long, one at the least; it counts every tick's run time, its peak
     /// the busiest tick's as a second's worth -- half a second's run in half a second is a whole
     /// second's -- and its sample is as long as it ran, with a peak never under what is resident
-    /// as it ends.
+    /// as it ends, and the guest's memory as the agent said it.
     #[test]
     fn a_window_counts_each_tick_and_its_peak_is_the_busiest_second() {
         assert_eq!(
@@ -340,7 +420,13 @@ mod tests {
             resident: 2048,
             peak: 1024,
         };
-        let sample = window.sample(started + Duration::from_secs(10), 1_700_000_000_000, memory);
+        let guest = GuestMemory {
+            total: 4096,
+            used: 512,
+            used_peak: 1024,
+        };
+        let ended = started + Duration::from_secs(10);
+        let sample = window.sample(ended, 1_700_000_000_000, memory, Some(guest));
         assert_eq!(
             sample,
             Sample {
@@ -350,6 +436,7 @@ mod tests {
                 cpu_peak_ns: 1_000_000_000,
                 memory: 2048,
                 memory_peak: 2048,
+                guest: Some(guest),
             }
         );
     }

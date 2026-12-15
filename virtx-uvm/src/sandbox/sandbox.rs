@@ -1380,7 +1380,11 @@ impl Sandbox {
                 }
                 CtrlResp::Told(message) => crate::outward::told(&self.id, &self.root, message),
                 CtrlResp::Sampled(sample) => crate::samples::sampled(&self.id, &self.root, sample),
-                CtrlResp::Ready(_) | CtrlResp::Log { .. } | CtrlResp::Pong | CtrlResp::Waiting => {}
+                CtrlResp::Ready(_)
+                | CtrlResp::Log { .. }
+                | CtrlResp::Pong
+                | CtrlResp::Memory { .. }
+                | CtrlResp::Waiting => {}
             }
         }
         // Gone, and what ran in it with it: killed, as far as anything in it can tell. Parked,

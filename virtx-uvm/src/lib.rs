@@ -18,6 +18,7 @@ mod package;
 pub mod ports;
 mod project;
 mod public_addresses;
+pub mod samples;
 mod sandbox;
 mod volume;
 

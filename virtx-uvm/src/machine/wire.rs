@@ -182,6 +182,30 @@ pub enum CtrlResp {
     /// What the embedder's code in the machine's process told its server: said by the
     /// machine's process, never by the agent.
     Told(serde_json::Value),
+    /// What the machine's process measured of itself over a window, where its server asked
+    /// (`MachineConfig::samples`): said by the machine's process, never by the agent.
+    Sampled(Sample),
+}
+
+/// What a machine's process measured of itself over a window (`crate::samples`): the time the
+/// guest's vCPUs ran in it, and the memory the process held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sample {
+    /// When the window ended: milliseconds since the epoch, by the host's wall clock.
+    pub at_ms: u64,
+    /// How long the window was, in milliseconds: about what the server chose
+    /// (`samples::set_sampled`), longer where the process was stopped meanwhile.
+    pub window_ms: u64,
+    /// The time the vCPUs ran in it, summed over them, in nanoseconds: `window_ms` in
+    /// nanoseconds times the vCPUs where each ran all of it.
+    pub cpu_ns: u64,
+    /// The most the vCPUs ran, summed over them, in any one second of it, in nanoseconds: the
+    /// busiest second, which the window's sum averages away.
+    pub cpu_peak_ns: u64,
+    /// The memory resident as it ended, in bytes.
+    pub memory: u64,
+    /// The most memory resident at once in it, in bytes: never less than `memory`.
+    pub memory_peak: u64,
 }
 
 /// What became of a [`Stdin`](CtrlReq::Stdin) write, in its [`Written`](CtrlResp::Written).

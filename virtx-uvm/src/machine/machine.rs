@@ -88,6 +88,13 @@ pub struct MachineConfig {
     /// build's machine does.
     #[serde(default)]
     pub snapshots: Option<PathBuf>,
+
+    /// The window, in milliseconds, over which its process measures what it uses once the guest
+    /// is up, and tells the host ([`samples`](crate::samples)): a sandbox's machine's, booted
+    /// where the server [`set_sampled`](crate::samples::set_sampled). `None`, as a build's
+    /// machine has, measures nothing.
+    #[serde(default)]
+    pub samples: Option<u64>,
 }
 
 /// A sandbox's upper disk, as its machine is handed it.
@@ -1057,6 +1064,7 @@ mod tests {
                 source: Some(PathBuf::from("/run/disk.sock")),
             }),
             snapshots: Some(PathBuf::from("/home/snapshots")),
+            samples: Some(10_000),
         };
         let read: MachineConfig =
             serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
@@ -1069,6 +1077,7 @@ mod tests {
         assert_eq!(read.ports, sent.ports);
         assert_eq!(read.sandbox_disk, sent.sandbox_disk);
         assert_eq!(read.snapshots, sent.snapshots);
+        assert_eq!(read.samples, sent.samples);
         // All of the relay but its key, which goes in the process's environment.
         let relay = read.client_ports.unwrap();
         assert_eq!(relay.address, "127.0.0.1:4000".parse().unwrap());

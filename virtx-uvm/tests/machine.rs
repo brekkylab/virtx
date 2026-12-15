@@ -2269,6 +2269,55 @@ async fn the_embedder_decides_and_hears_of_each_flow_to_the_internet(home: Home)
     );
 }
 
+/// A sandbox's machine booted where the server asked for samples measures itself once it is up:
+/// each window, the time its vCPUs ran -- most of the window while a command spins on one of
+/// them -- and the memory its process holds, its peak no less, which reach the server with the
+/// sandbox they came from.
+#[cfg(target_os = "linux")]
+async fn a_sandbox_s_machine_measures_itself_where_the_server_asked(home: Home) {
+    use virtx_uvm::samples::{self, Sample};
+
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    // Windows of 5 s, not virtx cloud's 10: the server's to choose.
+    samples::set_sampled(Duration::from_secs(5), {
+        let heard = Arc::clone(&heard);
+        move |sandbox, root, sample| {
+            (heard.lock().unwrap()).push((sandbox.to_owned(), root.to_owned(), sample));
+        }
+    });
+    let sandbox = home.sandbox(&small(), None).await;
+    // One vCPU spun for two windows and more.
+    let spin = "timeout 13 sh -c 'while :; do :; done'; true";
+    let (lines, code) = run(&sandbox, &["sh", "-c", spin], None).await.unwrap();
+    assert_eq!(code, 0, "{lines:?}");
+    let id = sandbox.id().to_owned();
+    close(sandbox).await;
+
+    let measured: Vec<Sample> = (heard.lock().unwrap().iter())
+        .filter(|(_, root, _)| *root == home.root)
+        .inspect(|(sandbox, _, _)| assert_eq!(*sandbox, id))
+        .map(|(_, _, sample)| *sample)
+        .collect();
+    assert!(measured.len() >= 2, "measured too little: {measured:?}");
+    for sample in &measured {
+        assert!(
+            (5_000..10_000).contains(&sample.window_ms),
+            "a window of its own length: {sample:?}"
+        );
+        assert!(sample.memory >= 16 << 20, "its memory held: {sample:?}");
+        assert!(sample.memory_peak >= sample.memory, "{sample:?}");
+    }
+    let busiest = measured.iter().max_by_key(|sample| sample.cpu_ns).unwrap();
+    assert!(
+        busiest.cpu_ns >= busiest.window_ms * 1_000_000 * 3 / 4,
+        "a vCPU spun for the whole window: {busiest:?}"
+    );
+    assert!(
+        busiest.cpu_peak_ns >= 750_000_000,
+        "a second of it spun whole: {busiest:?}"
+    );
+}
+
 /// Each way through a port, the guest's listener on its loopback alone for the way in.
 async fn a_sandbox_s_published_ports_carry_megabytes_each_way(home: Home) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -3235,6 +3284,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
         client_ports: None,
         sandbox_disk: None,
         snapshots: None,
+        samples: None,
     };
     let started = tokio::task::spawn_blocking(move || Machine::start(config, &vm()))
         .await
@@ -4407,6 +4457,11 @@ fn main() -> ExitCode {
     // The x86_64 kernels are seeded by their CPU.
     #[cfg(target_arch = "aarch64")]
     beside.extend(tests![a_guest_s_kernel_boots_seeded]);
+    // A machine measures itself from `/proc` alone.
+    #[cfg(target_os = "linux")]
+    beside.extend(tests![
+        a_sandbox_s_machine_measures_itself_where_the_server_asked
+    ]);
     // A guest is the host's architecture, and only an x86_64 one runs i386 programs.
     #[cfg(target_arch = "x86_64")]
     beside.extend(tests![a_32_bit_program_runs_in_an_x86_64_guest]);

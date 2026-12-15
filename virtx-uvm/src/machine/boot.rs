@@ -616,6 +616,8 @@ pub(super) fn boot(
         let info_after = info.clone();
         let rootfs = machine.rootfs.clone();
         let snapshots = machine.snapshots.clone();
+        // Measured from the guest's coming up, its vCPUs' threads there to be found, and once.
+        let mut sampling = machine.samples;
         move || {
             // Read only where a snapshot is taken, on x86_64 Linux.
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -675,6 +677,11 @@ pub(super) fn boot(
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                         if let Some(dir) = &restored {
                             snapshot::restore_ready(dir);
+                        }
+                        if let Some(window) = sampling.take() {
+                            crate::samples::start(Duration::from_millis(window), |sample| {
+                                let _ = send(&CtrlResp::Sampled(sample));
+                            });
                         }
                         send(&CtrlResp::Ready(addresses.clone()))
                     }

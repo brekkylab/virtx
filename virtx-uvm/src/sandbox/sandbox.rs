@@ -637,6 +637,8 @@ impl Sandbox {
             // Set as each of its machines boots ([`Sandbox::wake`]).
             sandbox_disk: None,
             snapshots: Some(root.join(SNAPSHOTS)),
+            // Set as each of its machines boots ([`Sandbox::wake`]).
+            samples: None,
         };
         let disk_gib = args.disk_gib.unwrap_or(DEFAULT_DISK_GIB);
         let exited = record.as_ref().is_some_and(|record| record.exited);
@@ -1180,6 +1182,8 @@ impl Sandbox {
             *booting.served.lock().unwrap() = Some(source.is_some());
             config.sandbox_disk = Some(SandboxDisk { source });
             config.spec.outward = crate::outward::given(&booting.root);
+            config.samples = crate::samples::wanted()
+                .map(|window| u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
             Ok::<_, Error>((Machine::start(config, &vm)?, held))
         });
         let (machine, held) = machine.await??;
@@ -1375,6 +1379,7 @@ impl Sandbox {
                     }
                 }
                 CtrlResp::Told(message) => crate::outward::told(&self.id, &self.root, message),
+                CtrlResp::Sampled(sample) => crate::samples::sampled(&self.id, &self.root, sample),
                 CtrlResp::Ready(_) | CtrlResp::Log { .. } | CtrlResp::Pong | CtrlResp::Waiting => {}
             }
         }

@@ -211,6 +211,15 @@ mod tests {
     }
 
     #[test]
+    fn claims_read_the_payload_as_url_safe_base64() {
+        let claims_in = json!({"name": "Zoë"});
+        let payload = URL_SAFE_NO_PAD.encode(claims_in.to_string());
+        assert!(payload.contains('_'), "{payload} should be URL-safe");
+        let token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.signature");
+        assert_eq!(claims(&token).unwrap(), claims_in);
+    }
+
+    #[test]
     fn claims_refuse_a_string_with_no_dot() {
         let err = claims("eyJhbGciOiJSUzI1NiJ9").unwrap_err();
         assert_eq!(err.to_string(), "not an ID token");

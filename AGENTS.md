@@ -107,6 +107,8 @@ cargo xtask fixture -- <command>                  # any command, against the fix
 
 - The fixture is `virtx-stdio` and `virtx-server-tcp`, built and signed, over a home of the run's own, removed once it ends, and an OpenID Connect provider of the run's own, which the server takes the tokens of and `virtx login` signs in to. `cargo xtask fixture` serves it and names it to the tests in `VIRTX_TEST_STDIO`, `VIRTX_TEST_URL`, `VIRTX_TEST_TOKEN` and `VIRTX_TEST_PROJECT`, and the tokens of two more projects' members in `VIRTX_TEST_USERS`; a test reads those, and starts no server of its own.
 - A run already under the fixture, as `cargo xtask test` runs `npm test` and `uv run pytest`, serves no other.
+- `VIRTX_MACHINE_TESTS_AT_ONCE` sets how many of `virtx-uvm`'s tests that boot machines run beside each other (`virtx-uvm/tests/machine.rs`). By default it is half the host's CPUs, up to 8, and at least 1, since each test's machines have 4 vCPUs of their own; the run prints the number it took.
+- `VIRTX_TEST_GPU=1` adds the GPU tests to those, and pulls their image: set it only on a host with a GPU and a Vulkan driver, with `virtx-uvm` built with its `gpu` feature, as CI does (`--features virtx-uvm/gpu`). Set on a build without the feature, the GPU tests fail rather than pass on nothing. Unset, or anything but `1`, they are left out.
 
 ## Lint and the gate
 

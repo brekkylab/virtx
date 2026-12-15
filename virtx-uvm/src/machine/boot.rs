@@ -705,7 +705,7 @@ pub(super) fn boot(
                     }
                     CtrlResp::Pong => Ok(()),
                     CtrlResp::Memory { total, used } => {
-                        said.lock().unwrap().said(total, used);
+                        said.lock().unwrap().said(Instant::now(), total, used);
                         Ok(())
                     }
                     // This process's to say: the guest's goes no further.

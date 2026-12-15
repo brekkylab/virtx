@@ -2307,7 +2307,8 @@ async fn a_sandbox_s_machine_measures_itself_where_the_server_asked(home: Home) 
         assert!(sample.memory >= 16 << 20, "its memory held: {sample:?}");
         assert!(sample.memory_peak >= sample.memory, "{sample:?}");
     }
-    // A window the agent said nothing in, as one ending while the machine shuts down, has none.
+    // A window ending two seconds past the agent's last saying, as while the machine shuts down,
+    // has none.
     let guests: Vec<_> = measured.iter().filter_map(|sample| sample.guest).collect();
     assert!(guests.len() >= 2, "the guest's memory said: {measured:?}");
     for guest in &guests {

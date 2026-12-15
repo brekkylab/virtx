@@ -217,8 +217,8 @@ pub struct Sample {
     pub memory: u64,
     /// The most memory the process held at once in it, in bytes: never less than `memory`.
     pub memory_peak: u64,
-    /// The memory the guest used in it, as its agent said it every second: none where it said
-    /// nothing in it. It is the guest's to say, so a guest can make it up.
+    /// The memory the guest used, as its agent says it every second: none where it has said
+    /// nothing in the last two seconds of it. It is the guest's to say, so a guest can make it up.
     pub guest: Option<GuestMemory>,
 }
 
@@ -229,9 +229,10 @@ pub struct Sample {
 pub struct GuestMemory {
     /// All there is: `/proc/meminfo`'s `MemTotal`.
     pub total: u64,
-    /// What was used, `MemTotal` less `MemAvailable`, as the agent last said it in the window.
+    /// What was used, `MemTotal` less `MemAvailable`, as the agent last said it.
     pub used: u64,
-    /// The most used the agent said in the window: never less than `used`.
+    /// The most used the agent said in the window, or `used` where it said nothing new in it:
+    /// never less than `used`.
     pub used_peak: u64,
 }
 

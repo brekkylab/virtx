@@ -23,7 +23,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use crate::machine::wire::{GuestMemory, Sample};
 
@@ -69,26 +69,40 @@ pub(crate) fn sampled(sandbox: &str, root: &Path, sample: Sample) {
     }
 }
 
-/// What the agent has said of the guest's memory in the window so far: kept by the machine's
-/// process as it reads the agent, and taken by its samples as each window ends.
+/// How recently the agent must have said the guest's memory for a window to have it: two of the
+/// seconds it says it every, so a window that ends between two of its sayings has the last, and
+/// one whose agent has gone quiet has none.
+#[cfg(any(target_os = "linux", test))]
+const SAID_WITHIN: Duration = Duration::from_secs(2);
+
+/// What the agent has said of the guest's memory: the last, and when, and the most used it said
+/// in the window so far. Kept by the machine's process as it reads the agent, and taken by its
+/// samples as each window ends.
 #[derive(Debug, Default)]
-pub(crate) struct Said(Option<GuestMemory>);
+pub(crate) struct Said {
+    last: Option<(Instant, u64, u64)>,
+    peak: u64,
+}
 
 impl Said {
-    /// The agent says the guest has `total` and uses `used`.
-    pub(crate) fn said(&mut self, total: u64, used: u64) {
-        let used_peak = self.0.map_or(used, |said| said.used_peak.max(used));
-        self.0 = Some(GuestMemory {
-            total,
-            used,
-            used_peak,
-        });
+    /// The agent says, `at`, that the guest has `total` and uses `used`.
+    pub(crate) fn said(&mut self, at: Instant, total: u64, used: u64) {
+        self.last = Some((at, total, used));
+        self.peak = self.peak.max(used);
     }
 
-    /// What it said in the window that ends now; nothing in the next until it says more.
+    /// The guest's memory for the window ending `now`: the last the agent said, where it said it
+    /// in the last [`SAID_WITHIN`], with the most used it said in the window, or the last where it
+    /// said nothing new in it. The next window's peak starts anew.
     #[cfg(any(target_os = "linux", test))]
-    fn take(&mut self) -> Option<GuestMemory> {
-        self.0.take()
+    fn take(&mut self, now: Instant) -> Option<GuestMemory> {
+        let peak = std::mem::take(&mut self.peak);
+        let (at, total, used) = self.last?;
+        (now.saturating_duration_since(at) <= SAID_WITHIN).then_some(GuestMemory {
+            total,
+            used,
+            used_peak: peak.max(used),
+        })
     }
 }
 
@@ -262,7 +276,7 @@ mod linux {
                     if now.0.duration_since(window.started) >= window_of {
                         let memory = memory().unwrap_or_default();
                         reset_peak();
-                        let guest = said.lock().unwrap().take();
+                        let guest = said.lock().unwrap().take(now.0);
                         send(window.sample(now.0, wall_ms(), memory, guest));
                         window = Window::new(now.0);
                     }
@@ -375,29 +389,38 @@ mod tests {
         assert_eq!(Memory::of_status("Name:\tvirtx\n"), None);
     }
 
-    /// A window has the guest's memory as the agent last said it in it, with the most it said
-    /// used; a window it said nothing in has none, and the next starts its peak anew.
+    /// A window has the guest's memory as the agent last said it, with the most used it said in
+    /// the window: the last again in a window it said nothing new in, as long as it said it in
+    /// the last two seconds, and none once it is older. Each window's peak starts anew.
     #[test]
     fn a_window_has_what_the_guest_last_said_and_the_most_used_in_it() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let memory = |used, used_peak| {
+            Some(GuestMemory {
+                total: 1000,
+                used,
+                used_peak,
+            })
+        };
         let mut said = Said::default();
-        assert_eq!(said.take(), None);
-        said.said(1000, 300);
-        said.said(1000, 700);
-        said.said(1000, 400);
-        let window = Some(GuestMemory {
-            total: 1000,
-            used: 400,
-            used_peak: 700,
-        });
-        assert_eq!(said.take(), window);
-        assert_eq!(said.take(), None);
-        said.said(1000, 200);
-        let window = Some(GuestMemory {
-            total: 1000,
-            used: 200,
-            used_peak: 200,
-        });
-        assert_eq!(said.take(), window);
+        assert_eq!(said.take(at(0)), None);
+        said.said(at(100), 1000, 300);
+        said.said(at(1100), 1000, 700);
+        said.said(at(2100), 1000, 400);
+        assert_eq!(said.take(at(2500)), memory(400, 700));
+        assert_eq!(
+            said.take(at(3500)),
+            memory(400, 400),
+            "nothing new, the last"
+        );
+        assert_eq!(
+            said.take(at(4200)),
+            None,
+            "the last more than two seconds old"
+        );
+        said.said(at(4300), 1000, 200);
+        assert_eq!(said.take(at(4500)), memory(200, 200));
     }
 
     /// A window is whole ticks long, one at the least; it counts every tick's run time, its peak

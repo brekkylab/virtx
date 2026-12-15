@@ -27,8 +27,8 @@ It can go once libkrun saves and restores a machine itself, with the devices vir
  src/libkrun/src/vmm/linux/vstate.rs           | 127 +++-
  src/libkrun/src/vmm/mod.rs                    |  49 +-
  src/libkrun/src/vmm/resources.rs              |   5 +
- src/libkrun/src/vmm/snapshot.rs               | 603 ++++++++++++++++++
- 17 files changed, 1183 insertions(+), 80 deletions(-)
+ src/libkrun/src/vmm/snapshot.rs               | 604 ++++++++++++++++++
+ 17 files changed, 1184 insertions(+), 80 deletions(-)
  create mode 100644 src/devices/src/virtio/snapshot.rs
  create mode 100644 src/libkrun/src/vmm/snapshot.rs
 
@@ -1198,10 +1198,10 @@ index bf1b5f75..605a4961 100644
  
 diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
 new file mode 100644
-index 00000000..91a0435b
+index 00000000..bbf2408d
 --- /dev/null
 +++ b/src/libkrun/src/vmm/snapshot.rs
-@@ -0,0 +1,603 @@
+@@ -0,0 +1,604 @@
 +//! A paused machine written to a directory, and read back to restore it in a fresh process on
 +//! the same host: KVM x86_64 only.
 +//!
@@ -1410,7 +1410,8 @@ index 00000000..91a0435b
 +            Some((s, l)) if *s + *l >= start => *l = (*l).max(end - *s),
 +            _ => runs.push((start, end - start)),
 +        }
-+        at = hole;
++        // On from the block's end: the data left in it changes nothing.
++        at = end as i64;
 +    }
 +    Ok(runs)
 +}

@@ -128,7 +128,7 @@ pub enum CtrlReq {
     /// hears a guest that is up. The host never sends it.
     Ping,
     /// Has the agent say the guest's memory, [`Memory`](CtrlResp::Memory), every second from
-    /// now on: from the machine's process, once, as its samples (`crate::samples`) start. The
+    /// now on: from the machine's process, once, as its samples (`crate::usage`) start. The
     /// host never sends it.
     Memory,
 }
@@ -196,7 +196,7 @@ pub enum CtrlResp {
     Sampled(Sample),
 }
 
-/// What a machine's process measured of itself over a window (`crate::samples`): the time the
+/// What a machine's process measured of itself over a window (`crate::usage`): the time the
 /// guest's vCPUs ran in it, the memory the process held, and the memory the guest used as its
 /// agent said it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,7 +204,7 @@ pub struct Sample {
     /// When the window ended: milliseconds since the epoch, by the host's wall clock.
     pub at_ms: u64,
     /// How long the window was, in milliseconds: about what the server chose
-    /// (`samples::set_sampled`), longer where the process was stopped meanwhile.
+    /// (`usage::set_sampled`), longer where the process was stopped meanwhile.
     pub window_ms: u64,
     /// The time the vCPUs ran in it, summed over them, in nanoseconds: `window_ms` in
     /// nanoseconds times the vCPUs where each ran all of it.
@@ -215,7 +215,8 @@ pub struct Sample {
     /// The memory the process held on the host as it ended, in bytes: the guest's as far as the
     /// guest has touched it, its page cache among it, and libkrun's own.
     pub memory: u64,
-    /// The most memory the process held at once in it, in bytes: never less than `memory`.
+    /// The most memory the process held at once in it, in bytes: never less than `memory`. On
+    /// macOS, where it held no more in it than it ever had before, the most at any of its seconds.
     pub memory_peak: u64,
     /// The memory the guest used, as its agent says it every second: none where it has said
     /// nothing in the last two seconds of it. It is the guest's to say, so a guest can make it up.

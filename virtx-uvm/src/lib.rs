@@ -18,8 +18,8 @@ mod package;
 pub mod ports;
 mod project;
 mod public_addresses;
-pub mod samples;
 mod sandbox;
+pub mod usage;
 mod volume;
 
 pub use admission::{Admission, NoRoom, Room, admit, set_admission};

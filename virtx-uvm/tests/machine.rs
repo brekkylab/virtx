@@ -2273,13 +2273,13 @@ async fn the_embedder_decides_and_hears_of_each_flow_to_the_internet(home: Home)
 /// each window, the time its vCPUs ran -- most of the window while a command spins on one of
 /// them -- the memory its process holds, its peak no less, and the memory the guest used as its
 /// agent says it, of all the guest has, which reach the server with the sandbox they came from.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn a_sandbox_s_machine_measures_itself_where_the_server_asked(home: Home) {
-    use virtx_uvm::samples::{self, Sample};
+    use virtx_uvm::usage::{self, Sample};
 
     let heard = Arc::new(Mutex::new(Vec::new()));
     // Windows of 5 s, not virtx cloud's 10: the server's to choose.
-    samples::set_sampled(Duration::from_secs(5), {
+    usage::set_sampled(Duration::from_secs(5), {
         let heard = Arc::clone(&heard);
         move |sandbox, root, sample| {
             (heard.lock().unwrap()).push((sandbox.to_owned(), root.to_owned(), sample));
@@ -4472,8 +4472,8 @@ fn main() -> ExitCode {
     // The x86_64 kernels are seeded by their CPU.
     #[cfg(target_arch = "aarch64")]
     beside.extend(tests![a_guest_s_kernel_boots_seeded]);
-    // A machine measures itself from `/proc` alone.
-    #[cfg(target_os = "linux")]
+    // A machine measures itself on Linux and macOS alone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     beside.extend(tests![
         a_sandbox_s_machine_measures_itself_where_the_server_asked
     ]);

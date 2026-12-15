@@ -1182,7 +1182,7 @@ impl Sandbox {
             *booting.served.lock().unwrap() = Some(source.is_some());
             config.sandbox_disk = Some(SandboxDisk { source });
             config.spec.outward = crate::outward::given(&booting.root);
-            config.samples = crate::samples::wanted()
+            config.samples = crate::usage::wanted()
                 .map(|window| u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
             Ok::<_, Error>((Machine::start(config, &vm)?, held))
         });
@@ -1379,7 +1379,7 @@ impl Sandbox {
                     }
                 }
                 CtrlResp::Told(message) => crate::outward::told(&self.id, &self.root, message),
-                CtrlResp::Sampled(sample) => crate::samples::sampled(&self.id, &self.root, sample),
+                CtrlResp::Sampled(sample) => crate::usage::sampled(&self.id, &self.root, sample),
                 CtrlResp::Ready(_)
                 | CtrlResp::Log { .. }
                 | CtrlResp::Pong

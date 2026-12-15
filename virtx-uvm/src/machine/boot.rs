@@ -621,7 +621,7 @@ pub(super) fn boot(
         let mut sampling = machine
             .samples
             .map(|window| (window, Arc::clone(&for_guest)));
-        let said = Arc::new(Mutex::new(crate::samples::Said::default()));
+        let said = Arc::new(Mutex::new(crate::usage::Said::default()));
         move || {
             // Read only where a snapshot is taken, on x86_64 Linux.
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -692,7 +692,7 @@ pub(super) fn boot(
                                     wire::send(&mut *for_samples.lock().unwrap(), &CtrlReq::Memory);
                             };
                             let said = Arc::clone(&said);
-                            crate::samples::start(
+                            crate::usage::start(
                                 Duration::from_millis(window),
                                 ask,
                                 said,

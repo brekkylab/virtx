@@ -181,10 +181,14 @@ cd "$SRC"
 # another target linked here would be copied out with this one's.
 rm -f libkrunfw*
 # The kernel's source is fetched here, since make's own rule tries once and saves an error's
-# body as the tarball, which the volume keeps and the next build fails on.
+# body as the tarball, which the volume keeps and the next build fails on. `--retry-all-errors`
+# retries a download cut short too. Without `-f` it leaves a 404 alone, and `gzip -t` fails on
+# the body that came with it.
 if ! gzip -t "$KERNEL_TARBALL" 2>/dev/null; then
     mkdir -p tarballs
-    curl -fSL --no-progress-meter --retry 8 --retry-all-errors -o "$KERNEL_TARBALL" "$KERNEL_REMOTE"
+    curl -SL --no-progress-meter --retry 8 --retry-all-errors --connect-timeout 30 \
+        --speed-limit 1024 --speed-time 60 -w 'HTTP %{http_code}\n' \
+        -o "$KERNEL_TARBALL" "$KERNEL_REMOTE"
     gzip -t "$KERNEL_TARBALL"
 fi
 # bin2cbundle.py needs pyelftools; the kernel build needs the rest.

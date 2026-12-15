@@ -2985,6 +2985,18 @@ async fn a_sandbox_s_sync_flushes_its_disk(home: Home) {
     close(sandbox).await;
 }
 
+/// Both of a sandbox's disks read ahead a megabyte, not the kernel's twice their largest request.
+async fn a_sandbox_s_disks_read_ahead_a_megabyte(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let script = "cat /sys/block/vda/queue/read_ahead_kb /sys/block/vdb/queue/read_ahead_kb";
+    let (lines, code) = run(&sandbox, &["sh", "-c", script], None).await.unwrap();
+    assert_eq!(
+        (lines, code),
+        (vec!["1024".to_owned(), "1024".to_owned()], 0)
+    );
+    close(sandbox).await;
+}
+
 /// A sandbox's disk is mounted once as its guest starts, never remounted.
 async fn a_sandbox_s_disk_is_mounted_once(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
@@ -4065,6 +4077,7 @@ fn main() -> ExitCode {
         a_guest_whose_memory_reaches_past_4_gib_sets_aside_no_bounce_buffer,
         a_sandbox_s_sync_flushes_its_disk,
         a_sandbox_s_disk_is_mounted_once,
+        a_sandbox_s_disks_read_ahead_a_megabyte,
         a_signal_ends_a_job_with_every_process_it_started,
         a_job_given_no_input_reads_its_end,
         sandboxes_made_at_once_each_run_their_own,

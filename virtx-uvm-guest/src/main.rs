@@ -417,6 +417,10 @@ const UPPER_DIR: &str = "/upper/upper";
 const WORK_DIR: &str = "/upper/work";
 const NEW_ROOT: &str = "/newroot";
 
+/// How far a disk reads past what is asked of it. The kernel's own is twice its largest request,
+/// which on a fault in a program's binary reads megabytes of it the program never touches.
+const READ_AHEAD: libc::c_ulong = 1 << 20;
+
 /// Seeds the guest's random pool with the host's `seed`, crediting it, and has the kernel's
 /// generator take it at once; and sets the wall clock to the host's.
 fn renew(asked: &wire::MachineInfo) -> io::Result<()> {
@@ -441,12 +445,15 @@ fn renew(asked: &wire::MachineInfo) -> io::Result<()> {
         }
     }
     // A restored guest may hold what its snapshot's disks' first blocks were: dropped, so the
-    // disks are read as they are.
+    // disks are read as they are. And each reads ahead `READ_AHEAD`.
     for device in [&asked.lower_device, &asked.upper_device] {
         if let Ok(disk) = File::open(device) {
-            // BLKFLSBUF, _IO(0x12, 97).
-            // SAFETY: takes no argument.
-            unsafe { libc::ioctl(disk.as_raw_fd(), 0x1261 as _) };
+            // BLKFLSBUF and BLKRASET, _IO(0x12, 97) and _IO(0x12, 98).
+            // SAFETY: the first takes no argument, the second a count of sectors by value.
+            unsafe {
+                libc::ioctl(disk.as_raw_fd(), 0x1261 as _);
+                libc::ioctl(disk.as_raw_fd(), 0x1262 as _, READ_AHEAD / 512);
+            }
         }
     }
     if let Some((secs, nanos)) = asked.now {

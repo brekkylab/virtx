@@ -1089,8 +1089,8 @@ fn file_upload(store: &Store, uploads: &Path, path: &Path, digest: &str) -> Resu
 
 /// `name:tag` as the store names it, which also checks both are what the spec takes.
 fn tagged(name: &str, tag: &str) -> Result<Reference> {
-    // A name in a path never has a port or a digest in it: the spec's grammar has neither.
-    if name.contains([':', '@']) {
+    // A name in a path never has a digest in it; a registry domain may carry `:port`.
+    if name.contains('@') {
         return Err(refusal(StatusCode::BAD_REQUEST, "NAME_INVALID", name));
     }
     format!("{name}:{tag}")

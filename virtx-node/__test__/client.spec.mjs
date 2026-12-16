@@ -9,11 +9,25 @@ import virtx from '../index.js'
 
 import { ALPINE, alpine, fixture, unique } from './fixture.mjs'
 
-const { Client, PortForwarder } = virtx
+const { Client, PortForwarder, VirtxError } = virtx
 
 test('a second library is refused', () => {
   assert.throws(() => virtx.load('/nonexistent/libvirtx_core'), /is open already/)
   assert.notEqual(virtx.libraryPath(), null)
+})
+
+test('a VirtxError keeps what it was made with', () => {
+  const err = new VirtxError('something failed')
+  assert.equal(err.message, 'something failed')
+  assert.equal(err.status, null)
+  assert.equal(err.body, null)
+  assert.equal(err.code, null)
+  assert.equal(err.source, 'client')
+
+  const withStatusAndBody = new VirtxError('service unavailable', 503, '<html>error</html>')
+  assert.equal(withStatusAndBody.message, 'service unavailable')
+  assert.equal(withStatusAndBody.status, 503)
+  assert.equal(withStatusAndBody.body, '<html>error</html>')
 })
 
 test('an image is named by its spelling', () => {

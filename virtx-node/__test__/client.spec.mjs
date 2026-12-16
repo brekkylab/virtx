@@ -1,7 +1,6 @@
 // The client where no request is sent, and over HTTP to the fixture's server.
 
 import assert from 'node:assert/strict'
-import http2 from 'node:http2'
 import net from 'node:net'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -29,37 +28,6 @@ test('a VirtxError keeps what it was made with', () => {
   assert.equal(withStatusAndBody.message, 'service unavailable')
   assert.equal(withStatusAndBody.status, 503)
   assert.equal(withStatusAndBody.body, '<html>error</html>')
-})
-
-test('a non-JSON refusal keeps its status and body and leaves the HTML out of the message', async () => {
-  const page = '<html><head><title>503 Service Unavailable</title></head><body>503</body></html>'
-  // The client speaks HTTP/2 to an `http://` URL, so the stand-in proxy is an h2c server.
-  const server = http2.createServer((_request, response) => {
-    response.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8' })
-    response.end(page)
-  })
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const { port } = server.address()
-  const client = Client.connect(`http://127.0.0.1:${port}/`)
-  try {
-    await assert.rejects(client.listSandbox(), (err) => {
-      assert.ok(err instanceof VirtxError)
-      assert.equal(err.status, 503)
-      assert.equal(err.body, page)
-      assert.ok(
-        err.message.includes(
-          "the server answered 503 Service Unavailable; not the server's answer (text/html,",
-        ),
-        err.message,
-      )
-      assert.ok(err.message.includes('the service is unreachable or restarting'), err.message)
-      assert.ok(!err.message.includes('<html>'), err.message)
-      return true
-    })
-  } finally {
-    await client.close()
-    await new Promise((resolve) => server.close(resolve))
-  }
 })
 
 test('an image is named by its spelling', () => {

@@ -3778,7 +3778,7 @@ async fn an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume(h
         .readonly_volume("data", "/data")
         .anonymous_volume("/data/scratch");
     let sandbox = home.sandbox(&args, None).await;
-    let write = "echo here > /data/scratch/file && cat /data/scratch/file; touch /data/file";
+    let write = "echo here > /data/scratch/file && cat /data/scratch/file; touch /data/file 2>&1";
     let (said, code) = run(&sandbox, &["sh", "-c", write], None).await.unwrap();
     assert_eq!(said[0], "here", "{said:?}");
     assert_ne!(code, 0, "{said:?}");

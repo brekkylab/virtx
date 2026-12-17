@@ -15,8 +15,9 @@ use crate::machine::wire::{IoFailure, IoMeta, IoReq, IoResp, MAX_DATA};
 /// A sandbox's files for one request, and what holds it for a conditional write.
 pub(super) struct Files {
     pub(super) machine: Arc<Machine>,
-    /// Each volume the sandbox mounts writable: where in the guest, and its own directory.
-    pub(super) mounts: Arc<[(String, PathBuf)]>,
+    /// Each volume the sandbox mounts: where in the guest, and its own directory, of one kept on
+    /// this host and mounted writable.
+    pub(super) mounts: Arc<[(String, Option<PathBuf>)]>,
     /// The sandbox's hold for a conditional write, taken before its volumes'.
     pub(super) writing: Arc<tokio::sync::Mutex<()>>,
     /// Each volume it mounts writable, once, in the order of their directories: this process's
@@ -143,12 +144,12 @@ impl Filesystem for Files {
         Ok(Box::new((sandbox, held)))
     }
 
-    /// In a volume the sandbox mounts writable, the volume's own files on this host are asked,
-    /// not the guest: the guest may still hold what it saw at the path a moment ago, before a
-    /// write through the volume's files or another sandbox's moved another file there. A path
-    /// those files do not [answer for](crate::Volume::answers), through a link in the volume, by
-    /// a name they refuse or in a mount of the volume's own, is asked of the guest, which sees
-    /// it.
+    /// In a volume kept on this host that the sandbox mounts writable, the volume's own files
+    /// are asked, not the guest: the guest may still hold what it saw at the path a moment ago,
+    /// before a write through the volume's files or another sandbox's moved another file there.
+    /// A path those files do not [answer for](crate::Volume::answers), through a link in the
+    /// volume, by a name they refuse or in a mount of the volume's own, is asked of the guest,
+    /// which sees it.
     async fn stat_latest(&self, path: &str) -> io::Result<Meta> {
         if let Some((dir, within)) = mounted(&self.mounts, &at(path)) {
             let volume = crate::Volume::open(&dir).map_err(super::volume::failed)?;
@@ -165,15 +166,16 @@ impl Filesystem for Files {
 
 /// The volume of `mounts` that `path`, absolute in the guest, is in: its own directory, and
 /// `path` in its files. The deepest mount `path` is under, so a volume mounted in another's
-/// mount is the one its paths are in. A mount's own place is the guest's, not a path in the
-/// volume, and a path a symlink in the guest leads into a mount is not seen as in it.
-fn mounted(mounts: &[(String, PathBuf)], path: &str) -> Option<(PathBuf, String)> {
-    mounts
+/// mount is the one its paths are in, and none where that one has no directory to ask: one
+/// mounted read-only, or an anonymous one. A mount's own place is the guest's, not a path in
+/// the volume, and a path a symlink in the guest leads into a mount is not seen as in it.
+fn mounted(mounts: &[(String, Option<PathBuf>)], path: &str) -> Option<(PathBuf, String)> {
+    let (within, dir) = mounts
         .iter()
         .filter_map(|(at, dir)| Some((path.strip_prefix(at.as_str())?.strip_prefix('/')?, dir)))
         .filter(|(within, _)| !within.is_empty())
-        .min_by_key(|(within, _)| within.len())
-        .map(|(within, dir)| (dir.clone(), within.to_owned()))
+        .min_by_key(|(within, _)| within.len())?;
+    Some((dir.clone()?, within.to_owned()))
 }
 
 /// `path`, relative to the root, as the guest spells it: absolute, and the root `/`.
@@ -211,8 +213,16 @@ mod tests {
     #[test]
     fn a_path_is_in_the_deepest_mount_it_is_under() {
         let mounts = vec![
-            ("/data".to_owned(), PathBuf::from("/home/volume/data")),
-            ("/data/sub".to_owned(), PathBuf::from("/home/volume/sub")),
+            ("/data".to_owned(), Some(PathBuf::from("/home/volume/data"))),
+            (
+                "/data/sub".to_owned(),
+                Some(PathBuf::from("/home/volume/sub")),
+            ),
+            ("/data/scratch".to_owned(), None),
+            (
+                "/data/scratch/kept".to_owned(),
+                Some(PathBuf::from("/home/volume/kept")),
+            ),
         ];
         let at = |path| mounted(&mounts, path);
         assert_eq!(
@@ -233,5 +243,12 @@ mod tests {
         assert_eq!(at("/data"), None);
         assert_eq!(at("/data/"), None);
         assert_eq!(at("/tmp/a.txt"), None);
+        // In a mount with no directory to ask, though that one is in a mount with one.
+        assert_eq!(at("/data/scratch/a.txt"), None);
+        assert_eq!(at("/data/scratch/dir/a.txt"), None);
+        assert_eq!(
+            at("/data/scratch/kept/a.txt"),
+            Some((PathBuf::from("/home/volume/kept"), "a.txt".to_owned()))
+        );
     }
 }

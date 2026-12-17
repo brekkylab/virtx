@@ -209,7 +209,7 @@ pub struct Sandbox {
     /// Its volumes, held against removal for each of its machines and between them, until it
     /// is closed.
     volume_holds: Mutex<Vec<VolumeHold>>,
-    /// Each volume it mounts, by name, and whether read-only.
+    /// Each volume it mounts that is kept under a name, by it, and whether read-only.
     mounted: Vec<(String, bool)>,
     /// Where its disk and volumes are kept beyond this machine, if anywhere.
     backing: Backing,
@@ -278,8 +278,23 @@ impl Sandbox {
         }
         let mut at = HashSet::new();
         for volume in &args.volumes {
+            let anonymous = volume.volume.is_none();
             let why = match crate::mount_point(&volume.path) {
                 Err(why) => why,
+                Ok(_) if anonymous && volume.readonly => {
+                    "it starts empty, and read-only nothing could write to it"
+                }
+                // Where the agent mounts the kernel's own filesystems, which are no place of
+                // the sandbox's disk.
+                Ok(path)
+                    if anonymous
+                        && ["/proc", "/sys", "/dev"].iter().any(|kernel| {
+                            path.strip_prefix(kernel)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                        }) =>
+                {
+                    "none is at or under /proc, /sys or /dev"
+                }
                 Ok(path) => match at.insert(path) {
                     false => "another volume is there",
                     true => continue,
@@ -287,7 +302,8 @@ impl Sandbox {
             };
             return Err(Error::Invalid(format!(
                 "volumes: {} at {}: {why}",
-                volume.volume, volume.path
+                volume.volume.as_deref().unwrap_or("an anonymous volume"),
+                volume.path
             )));
         }
         check_size(args.vcpus, args.memory_mib, args.disk_gib)?;
@@ -417,8 +433,12 @@ impl Sandbox {
             }
         };
         if let Some(backend) = backend {
-            for asked in &args.volumes {
-                backend.bring_up(Stored::Volume(&asked.volume)).await?;
+            for named in args
+                .volumes
+                .iter()
+                .filter_map(|asked| asked.volume.as_ref())
+            {
+                backend.bring_up(Stored::Volume(named)).await?;
             }
         }
         // What it boots as every time: the image by the digest it boots now.
@@ -516,10 +536,17 @@ impl Sandbox {
             .volumes
             .iter()
             .map(|asked| {
-                let volume = volumes.open(&asked.volume)?;
-                volume_holds.push(volume.hold()?);
+                // An anonymous one is no volume of the store's: its machine's disk holds it.
+                let path = match &asked.volume {
+                    Some(named) => {
+                        let volume = volumes.open(named)?;
+                        volume_holds.push(volume.hold()?);
+                        Some(volume.path().to_owned())
+                    }
+                    None => None,
+                };
                 Ok(VolumeMount {
-                    path: volume.path().to_owned(),
+                    path,
                     at: asked.path.clone(),
                     read_only: asked.readonly,
                 })
@@ -595,7 +622,7 @@ impl Sandbox {
             abin: Mutex::new(abin),
             volume_holds: Mutex::new(volume_holds),
             mounted: (args.volumes.iter())
-                .map(|asked| (asked.volume.clone(), asked.readonly))
+                .filter_map(|asked| Some((asked.volume.clone()?, asked.readonly)))
                 .collect(),
             backing,
             config: Mutex::new(config),
@@ -829,16 +856,18 @@ impl Sandbox {
         &self.writing
     }
 
-    /// Each volume it mounts writable: where in the guest, spelled as the guest is given it,
-    /// and the volume's own directory.
-    pub(crate) fn mounts(&self) -> Vec<(String, PathBuf)> {
+    /// Each volume it mounts: where in the guest, spelled as the guest is given it, and the
+    /// volume's own directory, of one kept on this host and mounted writable.
+    pub(crate) fn mounts(&self) -> Vec<(String, Option<PathBuf>)> {
         self.config
             .lock()
             .unwrap()
             .volumes
             .iter()
-            .filter(|mount| !mount.read_only)
-            .filter_map(|mount| Some((crate::mount_point(&mount.at).ok()?, mount.path.clone())))
+            .filter_map(|mount| {
+                let dir = mount.path.clone().filter(|_| !mount.read_only);
+                Some((crate::mount_point(&mount.at).ok()?, dir))
+            })
             .collect()
     }
 
@@ -1661,8 +1690,8 @@ impl Sandbox {
         let digest = record.image()?;
         if let Some(backend) = backing.get() {
             backend.want(Wanted::Image(&digest)).await.map_err(failed)?;
-            for asked in &record.args.volumes {
-                backend.bring_up(Stored::Volume(&asked.volume)).await?;
+            for named in (record.args.volumes.iter()).filter_map(|asked| asked.volume.as_ref()) {
+                backend.bring_up(Stored::Volume(named)).await?;
             }
         }
         let (images, root, volumes) = (images.clone(), root.to_owned(), volumes.clone());

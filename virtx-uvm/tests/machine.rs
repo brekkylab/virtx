@@ -610,12 +610,12 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
     let mut args = small();
     args.volumes = vec![
         SandboxVolume {
-            volume: "rw".into(),
+            volume: Some("rw".into()),
             path: "/rw".into(),
             readonly: false,
         },
         SandboxVolume {
-            volume: "ro".into(),
+            volume: Some("ro".into()),
             path: "/ro".into(),
             readonly: true,
         },
@@ -1257,7 +1257,7 @@ async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_wit
     home.volumes.create("data").unwrap();
     let args = SandboxCreateArgs {
         volumes: vec![SandboxVolume {
-            volume: "data".to_owned(),
+            volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: false,
         }],
@@ -1719,7 +1719,7 @@ async fn a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_w
     // clean, with what was written before it.
     let checking = SandboxCreateArgs {
         volumes: vec![SandboxVolume {
-            volume: "copies".into(),
+            volume: Some("copies".into()),
             path: "/copies".into(),
             readonly: false,
         }],
@@ -1989,7 +1989,7 @@ async fn a_sandbox_s_args_are_what_it_was_made_with_as_last_resized(home: Home) 
     let asked = SandboxCreateArgs {
         name: Some("named".to_owned()),
         volumes: vec![SandboxVolume {
-            volume: "data".to_owned(),
+            volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: true,
         }],
@@ -2472,7 +2472,7 @@ async fn an_image_s_working_directory_under_a_volume_is_made_in_the_volume(home:
     let image = small_working_in(&home, "/data/app");
     let mounting = |readonly| SandboxCreateArgs {
         volumes: vec![SandboxVolume {
-            volume: "data".into(),
+            volume: Some("data".into()),
             path: "/data".into(),
             readonly,
         }],
@@ -3176,7 +3176,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
             outward: None,
         },
         volumes: vec![VolumeMount {
-            path: volume.path().to_path_buf(),
+            path: Some(volume.path().to_path_buf()),
             at: "/data".into(),
             read_only: false,
         }],
@@ -3207,7 +3207,7 @@ async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Hom
     home.volumes.create("data").unwrap();
     let mounting = |readonly| SandboxCreateArgs {
         volumes: vec![SandboxVolume {
-            volume: "data".into(),
+            volume: Some("data".into()),
             path: "/data".into(),
             readonly,
         }],
@@ -3239,7 +3239,7 @@ async fn a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode(home: Home)
     home.volumes.create("data").unwrap();
     let args = SandboxCreateArgs {
         volumes: vec![SandboxVolume {
-            volume: "data".to_owned(),
+            volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: false,
         }],
@@ -3275,7 +3275,7 @@ async fn a_sandbox_mounting_many_volumes_reaches_each(home: Home) {
         volumes: names
             .iter()
             .map(|name| SandboxVolume {
-                volume: name.to_string(),
+                volume: Some(name.to_string()),
                 path: format!("/{name}"),
                 readonly: false,
             })
@@ -3532,7 +3532,7 @@ async fn a_parked_sandbox_holds_its_volume_against_removal(home: Home) {
     home.volumes.create("data").unwrap();
     let mounting = SandboxCreateArgs {
         volumes: vec![SandboxVolume {
-            volume: "data".into(),
+            volume: Some("data".into()),
             path: "/data".into(),
             readonly: false,
         }],
@@ -3560,7 +3560,7 @@ async fn a_volume_mounted_over_etc_is_left_without_a_resolver_file(home: Home) {
     home.volumes.create("etc").unwrap();
     let mounting = SandboxCreateArgs {
         volumes: vec![SandboxVolume {
-            volume: "etc".into(),
+            volume: Some("etc".into()),
             path: "/etc".into(),
             readonly: false,
         }],
@@ -3572,6 +3572,244 @@ async fn a_volume_mounted_over_etc_is_left_without_a_resolver_file(home: Home) {
     close(sandbox).await;
     let files = home.volumes.open("etc").unwrap().files();
     assert_eq!(std::fs::read_dir(files).unwrap().count(), 0);
+}
+
+/// An anonymous volume is its sandbox's disk's own filesystem, outside the overlay that is its
+/// root, so an overlay is mounted under it, which the root refuses: what a container engine's
+/// storage needs. It hides what the image has at its path, and the files endpoints read and
+/// write under it as under the rest of the root.
+async fn an_anonymous_volume_takes_an_overlay_which_the_root_refuses(home: Home) {
+    use http_body_util::BodyExt as _;
+    let sandbox = home
+        .sandbox(&small().anonymous_volume("/media"), None)
+        .await;
+    let said = async |cmd: &str, dir: &str| run(&sandbox, &["sh", "-c", cmd, dir], None).await;
+    // Alpine's image has directories in `/media`.
+    let is = "ls -A $0; awk -v at=$0 '$2 == at {print $3}' /proc/mounts";
+    assert_eq!(said(is, "/media").await.unwrap(), (vec!["ext4".into()], 0));
+    assert_eq!(said(is, "/").await.unwrap().0.last().unwrap(), "overlay");
+
+    let overlay = "cd $0 && mkdir lower upper work merged && echo below > lower/file \
+        && mount -t overlay overlay -o lowerdir=lower,upperdir=upper,workdir=work merged \
+        && echo above > merged/new && cat merged/file upper/new";
+    let mounted = said(overlay, "/media").await.unwrap();
+    assert_eq!(mounted, (vec!["below".into(), "above".into()], 0));
+    let (refused, code) = said(overlay, "/root").await.unwrap();
+    assert_ne!(code, 0, "{refused:?}");
+    // On the disk it is beside the overlay's own directories, with nothing of it in them.
+    let disk = "mkdir $0 && mount -t ext4 /dev/vdb $0 && cd $0 \
+        && cat volumes/*/upper/new && find upper work -name new | wc -l && ls";
+    let beside = said(disk, "/mnt/disk").await.unwrap();
+    assert!(
+        beside.0.starts_with(&["above".into(), "0".into()]),
+        "{beside:?}"
+    );
+    assert!(beside.0.iter().any(|at| at == "volumes"), "{beside:?}");
+    assert_eq!(said("umount $0", "/mnt/disk").await.unwrap(), (vec![], 0));
+
+    let files = Files::new(home.volumes.clone());
+    let sent = async |method: Method, path: &str, body: &'static str| {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/sandboxes/sb/files{path}"))
+            .body(Body::from(body))
+            .unwrap();
+        let machine = sandbox.machine().await.unwrap();
+        let response = files
+            .sandbox("sb", machine, sandbox.activity(), request)
+            .await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    };
+    let got = sent(Method::GET, "/media/merged/new", "").await;
+    assert_eq!(got, (StatusCode::OK, "above\n".into()));
+    let (status, _) = sent(Method::PUT, "/media/put", "sent").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let read = said("cat $0", "/media/put").await.unwrap();
+    assert_eq!(read, (vec!["sent".into()], 0));
+    close(sandbox).await;
+}
+
+/// An anonymous volume starts with the mode and owner of what it is mounted over, a directory
+/// made for it where the image has none, and counts against its sandbox's disk. What is written
+/// to it, and the mode and owner a job gave it, are kept across its machine's stops, its disk's
+/// growing and its server's ending, and go with the sandbox.
+async fn an_anonymous_volume_keeps_what_it_holds_as_the_rest_of_its_disk_does(home: Home) {
+    let mut args = small()
+        .anonymous_volume("/tmp")
+        .anonymous_volume("/made/here");
+    args.disk_gib = Some(1);
+    let sandbox = home.making(&args, None, true).await.unwrap();
+    let said = async |sandbox: &Arc<Sandbox>, cmd: &str| -> Vec<String> {
+        run(sandbox, &["sh", "-c", cmd], None).await.unwrap().0
+    };
+    // Each one's mode and owner, and its filesystem's size in GiB, rounded, beside the root's.
+    let stat = "stat -c '%a %u:%g' /tmp /made/here /made; \
+        df -k /tmp / | awk 'NR > 1 {print int(($2 + 524288) / 1048576)}'";
+    let made = ["1777 0:0", "755 0:0", "755 0:0", "1", "1"];
+    assert_eq!(said(&sandbox, stat).await, made);
+    // With a file an overlay there deleted, which its upper directory keeps as a whiteout.
+    let write = "echo kept > /tmp/kept && echo kept > /made/here/kept \
+        && chown 1000:1000 /made/here && chmod 700 /made/here \
+        && cd /tmp && mkdir lower upper work merged && touch lower/gone \
+        && mount -t overlay overlay -o lowerdir=lower,upperdir=upper,workdir=work merged \
+        && rm merged/gone && umount merged";
+    said(&sandbox, write).await;
+
+    // Booted again over its disk grown, which is written anew, whole.
+    let grow = SandboxResizeArgs {
+        vcpus: None,
+        memory_mib: None,
+        disk_gib: Some(2),
+    };
+    sandbox.resize(&grow).await.unwrap();
+    sandbox.park().await.unwrap();
+    let kept = format!("cat /tmp/kept /made/here/kept; stat -c '%F %t,%T' /tmp/upper/gone; {stat}");
+    let grown = [
+        "kept",
+        "kept",
+        "character special file 0,0",
+        "1777 0:0",
+        "700 1000:1000",
+        "755 0:0",
+        "2",
+        "2",
+    ];
+    assert_eq!(said(&sandbox, &kept).await, grown);
+
+    leave(sandbox).await;
+    let known = home.kept();
+    let again = &known[0];
+    assert_eq!(said(again, &kept).await, grown);
+    close(Arc::clone(again)).await;
+    assert_eq!(home.left(), Vec::<String>::new());
+}
+
+/// Anonymous volumes are mounted in `volumes`' order with the named ones. One inside a named
+/// volume has its mount point made in that volume and nothing else of it kept there, and a named
+/// volume inside an anonymous one is the named volume.
+async fn an_anonymous_volume_is_mounted_in_order_with_the_named_ones(home: Home) {
+    let outer = home.volumes.create("outer").unwrap();
+    let inner = home.volumes.create("inner").unwrap();
+    let args = small()
+        .volume("outer", "/outer")
+        .anonymous_volume("/outer/scratch")
+        .volume("inner", "/outer/scratch/inner");
+    let sandbox = home.sandbox(&args, None).await;
+    let write = "for at in /outer /outer/scratch /outer/scratch/inner; do \
+        echo $at > $at/file || exit 1; done; \
+        awk '$2 ~ \"^/outer\" {print $2, $3}' /proc/mounts";
+    let (mounts, code) = run(&sandbox, &["sh", "-c", write], None).await.unwrap();
+    let mounted = [
+        "/outer virtiofs",
+        "/outer/scratch ext4",
+        "/outer/scratch/inner virtiofs",
+    ];
+    assert_eq!(mounts, mounted, "exit {code}");
+    assert_eq!(code, 0);
+
+    // A conditional write under the anonymous volume is held to the file there, which the
+    // volume it is inside has none of at that path.
+    let files = Files::new(home.volumes.clone());
+    let put = async |condition: header::HeaderName, body: &'static str| {
+        let request = Request::builder()
+            .method(Method::PUT)
+            .uri("/sandboxes/sb/files/outer/scratch/file")
+            .header(condition, "*")
+            .body(Body::from(body))
+            .unwrap();
+        let machine = sandbox.machine().await.unwrap();
+        let response = files
+            .sandbox("sb", machine, sandbox.activity(), request)
+            .await;
+        response.status()
+    };
+    let lost = put(header::IF_NONE_MATCH, "lost").await;
+    assert_eq!(lost, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(put(header::IF_MATCH, "put").await, StatusCode::NO_CONTENT);
+    let read = run(&sandbox, &["cat", "/outer/scratch/file"], None).await;
+    assert_eq!(read.unwrap(), (vec!["put".into()], 0));
+    close(sandbox).await;
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+    assert_eq!(read(outer.files().join("file")), "/outer\n");
+    let scratch = outer.files().join("scratch");
+    assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0);
+    assert_eq!(read(inner.files().join("file")), "/outer/scratch/inner\n");
+}
+
+/// A sandbox is refused, and nothing left of it, whose anonymous volume cannot be mounted where
+/// it was asked as its machine first boots: over a file of its image's, and under a read-only
+/// volume with no directory for it.
+async fn a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused(home: Home) {
+    home.volumes.create("data").unwrap();
+    for (args, why) in [
+        (
+            small().anonymous_volume("/etc/hostname"),
+            "an anonymous volume at /etc/hostname: File exists (os error 17)",
+        ),
+        (
+            small()
+                .readonly_volume("data", "/data")
+                .anonymous_volume("/data/scratch"),
+            "an anonymous volume at /data/scratch: Read-only file system (os error 30)",
+        ),
+    ] {
+        // Told why with and without this host's paths, as each server answers it.
+        let (account, told) = match home.making(&args, None, false).await {
+            Err(SandboxError::Machine(MachineError::DidNotStart { account, told })) => {
+                (account, told)
+            }
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("made with {:?}", args.volumes),
+        };
+        assert!(account.contains(why), "{account}");
+        assert!(told.contains(why), "{told}");
+        assert_eq!(home.left(), Vec::<String>::new());
+    }
+}
+
+/// An anonymous volume is mounted over a directory a read-only volume has, and written to there,
+/// which leaves the volume as it was.
+async fn an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume(home: Home) {
+    let data = home.volumes.create("data").unwrap();
+    std::fs::create_dir(data.files().join("scratch")).unwrap();
+    let args = small()
+        .readonly_volume("data", "/data")
+        .anonymous_volume("/data/scratch");
+    let sandbox = home.sandbox(&args, None).await;
+    let write = "echo here > /data/scratch/file && cat /data/scratch/file; touch /data/file";
+    let (said, code) = run(&sandbox, &["sh", "-c", write], None).await.unwrap();
+    assert_eq!(said[0], "here", "{said:?}");
+    assert_ne!(code, 0, "{said:?}");
+    close(sandbox).await;
+    assert_eq!(
+        std::fs::read_dir(data.files().join("scratch"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+/// A sandbox whose job left a file in the way of an anonymous volume's mount point boots again
+/// without the volume, its guest's kernel log saying why, and with what the volume held once a
+/// job has cleared the way.
+async fn a_sandbox_boots_without_an_anonymous_volume_whose_way_a_job_blocked(home: Home) {
+    let park = Some(Duration::from_millis(500));
+    let sandbox = home.sandbox(&small().anonymous_volume("/a/b"), park).await;
+    let said = async |cmd: &str| run(&sandbox, &["sh", "-c", cmd], None).await.unwrap();
+    let block = "echo kept > /a/b/kept && mv /a /moved && touch /a";
+    assert_eq!(said(block).await, (vec![], 0));
+    until("parked", || sandbox.up_since().is_none()).await;
+    let ask = "ls /a/b 2>/dev/null; dmesg | grep -o 'virtx-uvm-guest: .*'";
+    let why = "virtx-uvm-guest: an anonymous volume at /a/b: Not a directory (os error 20); \
+        booting without it";
+    assert_eq!(said(ask).await, (vec![why.into()], 0));
+
+    assert_eq!(said("rm /a && mkdir -p /a/b").await, (vec![], 0));
+    until("parked", || sandbox.up_since().is_none()).await;
+    assert_eq!(said("cat /a/b/kept").await, (vec!["kept".into()], 0));
+    close(sandbox).await;
 }
 
 async fn a_put_to_a_sandbox_s_file_answers_the_etag_of_the_file_it_wrote(home: Home) {
@@ -3726,7 +3964,7 @@ async fn of_two_conditional_writes_to_a_mounted_volume_s_file_one_lands(home: Ho
     home.volumes.create("data").unwrap();
     let mounting = SandboxCreateArgs {
         volumes: vec![SandboxVolume {
-            volume: "data".into(),
+            volume: Some("data".into()),
             path: "/data".into(),
             readonly: false,
         }],
@@ -4104,6 +4342,12 @@ fn main() -> ExitCode {
         a_sandbox_mounting_many_volumes_reaches_each,
         a_parked_sandbox_holds_its_volume_against_removal,
         a_volume_mounted_over_etc_is_left_without_a_resolver_file,
+        an_anonymous_volume_takes_an_overlay_which_the_root_refuses,
+        an_anonymous_volume_keeps_what_it_holds_as_the_rest_of_its_disk_does,
+        an_anonymous_volume_is_mounted_in_order_with_the_named_ones,
+        a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,
+        an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume,
+        a_sandbox_boots_without_an_anonymous_volume_whose_way_a_job_blocked,
         a_put_to_a_sandbox_s_file_answers_the_etag_of_the_file_it_wrote,
         a_patch_of_a_sandbox_s_file_is_not_allowed_and_leaves_it,
         of_two_conditional_writes_to_one_file_in_a_sandbox_one_lands,

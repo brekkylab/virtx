@@ -32,18 +32,18 @@ Any of them will do: they all behave the same.
 
 | Command | What it does |
 | --- | --- |
-| `virtx build -t NAME[:TAG] [PATH]` | Builds an image from the Dockerfile in `PATH`, `.` by default, or the one `-f` names. The log goes to stderr and `NAME:TAG sha256:…` to stdout. |
+| `virtx build -t NAME[:TAG] [PATH]` | Builds an image from the Dockerfile in `PATH`, `.` by default, or the one `-f` (`--file`) names; `-` in either place reads the Dockerfile from stdin. `-t` (`--tag`) names the ref. The log goes to stderr and `NAME:TAG sha256:…` to stdout. |
 | `virtx images` | Lists images; `--digests` adds each image's digest, and `-q` (`--quiet`) prints only image IDs (or digests with `--digests`). |
 | `virtx inspect IMAGE…` | Prints images as JSON, each by a ref (`name:tag`), image ID or digest. |
 | `virtx tag SOURCE TARGET[:TAG]` | Points a ref at an image, moving the ref if it is in use. |
-| `virtx rmi IMAGE…` | Untags refs, removing an image with its last ref, or removes images by image ID or digest with every ref on them. An image a sandbox or a build uses keeps its last ref. Asks first before removing an image named by ID or digest that has several refs; `-f` skips asking. |
+| `virtx rmi IMAGE…` | Untags refs, removing an image with its last ref, or removes images by image ID or digest with every ref on them. An image a sandbox or a build uses keeps its last ref. Asks first before removing an image named by ID or digest that has several refs; `-f` (`--force`) skips asking. |
 | `virtx pull NAME[:TAG]` | Pulls an image from a registry, tagged as it is named. |
 | `virtx push NAME[:TAG]` | Pushes an image to the registry its ref names. |
-| `virtx save -o FILE IMAGE` | Writes an image to an OCI archive. |
-| `virtx load -i FILE -t NAME[:TAG]` | Tags the image in an OCI archive, uploading what the server lacks. |
-| `virtx image prune` | Removes every image no ref points at and no sandbox uses. Asks first; `-f` skips asking. |
+| `virtx save -o FILE IMAGE` | Writes an image to the OCI archive that `-o` (`--output`) names. |
+| `virtx load -i FILE -t NAME[:TAG]` | Tags the image in the OCI archive named by `-i` (`--input`) with the ref named by `-t` (`--tag`), uploading what the server lacks. |
+| `virtx image prune` | Removes every image no ref points at and no sandbox uses. Asks first; `-f` (`--force`) skips asking. |
 
-Each command is also `virtx image <command>`, with `ls` and `rm` for `images` and `rmi`. With `-q` (`--quiet`), `build`, `pull` and `push` print only the ref and digest, without the log, and `save` and `load` leave out the line they print for each blob. A registry that wants credentials gets them with `-u USER`, its password or access token read from stdin, or `--token-stdin` for a bearer token. Ctrl-C during a build, pull or push cancels the job. When `rmi` asks first, a terminal shows the image it asks about in bold, unless `NO_COLOR` is set to anything but an empty string.
+Each command is also `virtx image <command>`, with `ls` and `rm` for `images` and `rmi`. With `-q` (`--quiet`), `build`, `pull` and `push` print only the ref and digest, without the log, and `save` and `load` leave out the line they print for each blob. A registry that wants credentials gets them with `-u` (`--username`) USER, its password or access token read from stdin, or `--token-stdin` for a bearer token. Ctrl-C during a build, pull or push cancels the job. When `rmi` asks first, a terminal shows the image it asks about in bold, unless `NO_COLOR` is set to anything but an empty string.
 
 ```sh
 virtx build -t jq:latest .

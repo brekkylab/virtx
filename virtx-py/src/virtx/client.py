@@ -132,7 +132,9 @@ class Client:
         that fetch alone, on the event loop."""
         lib = library()
         if program is None:
-            program = lib.wait(lib.virtx_ensure_virtx())
+            # `Library.wait` returns `Any`, which narrows nothing; the fetched path is a str.
+            fetched: str = lib.wait(lib.virtx_ensure_virtx())
+            program = fetched
         argv = [arg.encode() for arg in args]
         array = (ctypes.c_char_p * len(argv))(*argv)
         raw = ctypes.c_void_p()

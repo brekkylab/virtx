@@ -317,4 +317,31 @@ mod tests {
             "team/base@sha256:45e0aaaa"
         );
     }
+
+    #[test]
+    fn a_ref_without_a_tag_gets_latest_and_its_repository_drops_the_tag() {
+        // `:5000` after a registry host is a port, not a tag.
+        for (reference, tagged, repo) in [
+            ("alpine", "alpine:latest", "alpine"),
+            ("alpine:3.20", "alpine:3.20", "alpine"),
+            ("ghcr.io/me/jq", "ghcr.io/me/jq:latest", "ghcr.io/me/jq"),
+            ("ghcr.io/me/jq:1", "ghcr.io/me/jq:1", "ghcr.io/me/jq"),
+            (
+                "localhost:5000/app",
+                "localhost:5000/app:latest",
+                "localhost:5000/app",
+            ),
+            (
+                "localhost:5000/app:1",
+                "localhost:5000/app:1",
+                "localhost:5000/app",
+            ),
+        ] {
+            assert_eq!(with_tag(reference), tagged, "{reference}");
+            assert_eq!(repository(reference), repo, "{reference}");
+            assert_eq!(repository(tagged), repo, "{tagged}");
+        }
+        let pinned = format!("alpine@sha256:{}", "0".repeat(64));
+        assert_eq!(with_tag(&pinned), pinned);
+    }
 }

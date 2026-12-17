@@ -78,18 +78,15 @@ impl fmt::Display for Reference {
     }
 }
 
-/// Whether `name` is a repository's, optionally prefixed with a registry `domain[:port]/`: path
-/// components of lower-case letters, digits and `.`, `_` and `-`, joined by `/`, each starting
-/// and ending with a letter or digit and containing no `..`.
+/// Whether `name` is a repository's: [`is_component`]s joined by `/`. With more after it, the
+/// first may be a registry instead, an [`is_domain`] with a `.` or a `:`, as `ghcr.io` or
+/// `localhost:5000`.
 fn is_name(name: &str) -> bool {
     let Some((first, rest)) = name.split_once('/') else {
         return is_component(name);
     };
-    let rest_ok = rest.split('/').all(is_component);
-    if first.contains(':') {
-        return is_domain(first) && rest_ok;
-    }
-    (is_component(first) || (first.contains('.') && is_domain(first))) && rest_ok
+    let registry = first.contains(['.', ':']) && is_domain(first);
+    (registry || is_component(first)) && rest.split('/').all(is_component)
 }
 
 /// Whether `domain` is a Docker registry host with an optional `:port`: `.`-separated labels of
@@ -116,6 +113,8 @@ fn is_domain(domain: &str) -> bool {
         })
 }
 
+/// Whether `component` is one of a repository's path components: lower-case letters, digits
+/// and `.`, `_` and `-`, starting and ending with a letter or digit, with no `..`.
 fn is_component(component: &str) -> bool {
     let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     let bytes = component.as_bytes();

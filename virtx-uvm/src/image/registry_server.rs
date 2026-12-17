@@ -2227,4 +2227,55 @@ mod tests {
             );
         }
     }
+
+    /// A name whose registry has a port is carried through the paths and the catalog as any
+    /// other name; a `:` anywhere past the registry is refused.
+    #[tokio::test]
+    async fn a_registry_port_in_a_name_is_carried_through_the_paths() {
+        let scratch = Scratch::new("port");
+        let server = &scratch.1;
+        let layer = erofs(b"port");
+        let config = config(&[&layer]);
+        for blob in [&layer, &config] {
+            let post = format!(
+                "/images/v2/localhost:5000/team/app/blobs/uploads/?digest={}",
+                sha256(blob)
+            );
+            let (status, _, _) = send(server, Method::POST, &post, blob).await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        let manifest = manifest(&config, &[(EROFS_LAYER, &layer)]);
+        let tagged = "/images/v2/localhost:5000/team/app/manifests/v1";
+
+        let (status, _, _) = send(server, Method::PUT, tagged, &manifest).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _, body) = send(server, Method::GET, tagged, b"").await;
+        assert_eq!((status, &body), (StatusCode::OK, &manifest));
+        let tags = "/images/v2/localhost:5000/team/app/tags/list";
+        let (_, _, body) = send(server, Method::GET, tags, b"").await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["tags"],
+            json!(["v1"])
+        );
+        let (_, _, body) = send(server, Method::GET, "/images/v2/_catalog", b"").await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["repositories"],
+            json!(["localhost:5000/team/app"])
+        );
+        let (status, _, _) = send(server, Method::DELETE, tagged, b"").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let (status, _, _) = send(server, Method::GET, tagged, b"").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        for name in ["localhost:http/team/app", "team/app:5000/x"] {
+            let path = format!("/images/v2/{name}/manifests/v1");
+            let (status, _, body) = send(server, Method::PUT, &path, &manifest).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["errors"][0]["code"],
+                "NAME_INVALID",
+                "{name}"
+            );
+        }
+    }
 }

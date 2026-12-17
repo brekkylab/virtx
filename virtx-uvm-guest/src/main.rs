@@ -815,7 +815,12 @@ fn serve() -> io::Result<()> {
     let stdins = Stdins::default();
     while let Some(message) = wire::recv(&mut input)? {
         match message {
-            CtrlReq::Exec { cmd, stdin } => exec(&out, &stdins, cmd, stdin),
+            CtrlReq::Exec {
+                cmd,
+                stdin,
+                env,
+                cwd,
+            } => exec(&out, &stdins, cmd, stdin, env, cwd),
             // Handed to its writer, never written here: a process not reading holds up no other.
             // Answered `Closed` at once for a process with no stdin here. An `eof` not queued
             // leaves the stdin open.
@@ -909,14 +914,28 @@ fn find_in(dev: &Path, ports: &Path, name: &str, wait: Duration) -> io::Result<P
 
 /// Start `cmd` in a process group of its own, its stdin a pipe if `stdin`, answer the host with
 /// its pid -- before anything it writes, which goes after -- and send how it ended once it has.
-fn exec(out: &Out, stdins: &Stdins, cmd: Vec<String>, stdin: bool) {
+fn exec(
+    out: &Out,
+    stdins: &Stdins,
+    cmd: Vec<String>,
+    stdin: bool,
+    env: Vec<(String, String)>,
+    cwd: Option<String>,
+) {
     let mut command = Command::new(&cmd[0]);
     command
         .args(&cmd[1..])
+        .envs(env)
         .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    // A working directory is created if it is not there yet, so the caller can name one without a
+    // preceding command to make it; left as the guest's default when unset.
+    if let Some(cwd) = &cwd {
+        let _ = fs::create_dir_all(cwd);
+        command.current_dir(cwd);
+    }
     let cgroup = in_jobs(&mut command);
     let started = command.spawn();
     // Its process is in it, or never will be: the descriptor that put it there is done.

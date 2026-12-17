@@ -693,6 +693,8 @@ impl Sandbox {
         cmd: Vec<String>,
         stdin: bool,
         timeout: Option<Duration>,
+        env: Vec<(String, String)>,
+        cwd: Option<String>,
     ) -> Result<Arc<Job>, Error> {
         // In use until the job runs, which keeps it in use from there.
         let _activity = self.activity();
@@ -705,7 +707,7 @@ impl Sandbox {
         };
         {
             let mut starting = starting.lock().unwrap();
-            machine.exec(cmd.clone(), stdin)?;
+            machine.exec(cmd.clone(), stdin, env, cwd)?;
             starting.push_back((cmd, stdin, waiter));
         }
         drop(starting);

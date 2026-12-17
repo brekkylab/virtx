@@ -195,7 +195,7 @@ async fn step_further(
     let cmd = cmd.map(str::to_owned).to_vec();
     let (lines, mut said) = tokio::sync::mpsc::unbounded_channel();
     let ran = tokio::task::spawn_blocking(move || {
-        machine.exec(cmd, false)?;
+        machine.exec(cmd, false, Vec::new(), None)?;
         let id = loop {
             match machine.recv() {
                 Some(CtrlResp::Started(started)) => {

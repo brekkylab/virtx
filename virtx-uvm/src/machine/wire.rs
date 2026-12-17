@@ -90,6 +90,13 @@ pub enum CtrlReq {
         /// Its stdin a pipe, written with [`Stdin`](CtrlReq::Stdin): empty if not.
         #[serde(default)]
         stdin: bool,
+        /// Extra environment for the process, on top of what the guest already has. Each pair is
+        /// set (or overridden) before it starts; empty leaves the guest's own environment.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        env: Vec<(String, String)>,
+        /// Its working directory, created if it does not yet exist; the guest's default when unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// Send `signal` to the process `id` and everything it started. Numbered as the guest's
     /// Linux numbers it, which is not every host's: `SIGUSR1` is 10 there and 30 on macOS. Not

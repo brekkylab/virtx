@@ -59,16 +59,29 @@ pub struct SandboxExecArgs {
     /// Milliseconds before it is killed, with no grace period. Without it, no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+
+    /// Extra environment for the process, set on top of the guest's own before it starts. Empty
+    /// leaves the guest's environment as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<(String, String)>,
+
+    /// The process's working directory, created if it is not there yet. The guest's default when
+    /// unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 impl SandboxExecArgs {
-    /// `cmd`, with an empty stdin and no limit; [`stdin`](Self::stdin) and
-    /// [`timeout_ms`](Self::timeout_ms) chain after it.
+    /// `cmd`, with an empty stdin, no limit, the guest's own environment and working directory;
+    /// [`stdin`](Self::stdin), [`timeout_ms`](Self::timeout_ms), [`env`](Self::env) and
+    /// [`cwd`](Self::cwd) chain after it.
     pub fn new(cmd: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             cmd: cmd.into_iter().map(Into::into).collect(),
             stdin: false,
             timeout_ms: None,
+            env: Vec::new(),
+            cwd: None,
         }
     }
 
@@ -81,6 +94,21 @@ impl SandboxExecArgs {
     /// Kill it after `ms` milliseconds.
     pub fn timeout_ms(mut self, ms: u64) -> Self {
         self.timeout_ms = Some(ms);
+        self
+    }
+
+    /// Set extra environment for the process, on top of the guest's own.
+    pub fn env(mut self, env: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>) -> Self {
+        self.env = env
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        self
+    }
+
+    /// Run it in `dir`, created in the guest if it is not there yet.
+    pub fn cwd(mut self, dir: impl Into<String>) -> Self {
+        self.cwd = Some(dir.into());
         self
     }
 }

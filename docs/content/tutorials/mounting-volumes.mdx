@@ -7,6 +7,7 @@ import { Tabs, TabItem } from "@astrojs/starlight/components";
 
 A **volume** is named storage that exists apart from any sandbox.
 You mount it at a path in a sandbox, read-write or read-only, and it is kept when the sandbox is removed.
+An [anonymous volume](#give-a-sandbox-an-anonymous-volume) is the other kind: part of one sandbox's own disk, for what can't be kept on the sandbox's root, such as Docker's storage.
 
 Use a volume instead of the sandbox's own disk when:
 
@@ -152,6 +153,58 @@ for entry in volume.read_dir("docs/notion").await? {
 
 `remove` deletes the volume and everything in it. It fails with `409` while a sandbox has the volume mounted, so remove those sandboxes first.
 
+## Give a sandbox an anonymous volume
+
+A sandbox's root filesystem is an overlay: its image below, its own disk above.
+Linux does not take an overlay as the upper directory of another one, so an overlay whose upper directory is on the root fails to mount.
+Docker mounts one for a container it runs, its upper directory in Docker's storage, `/var/lib/docker`.
+With that on the root, `dockerd` in the `docker:dind` image starts and pulls an image, and `docker run` then fails as it mounts the container's overlay.
+
+An **anonymous volume** is a directory of the sandbox's own disk, outside that overlay, mounted at the path you give.
+An entry of `volumes` with a path and no volume makes one:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+sandbox = await client.create_sandbox(
+    "docker:dind",
+    disk_gib=16,
+    volumes=[SandboxVolume(None, "/var/lib/docker")],
+)
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="node">
+
+```js
+const sandbox = await client.createSandbox('docker:dind', {
+  diskGib: 16,
+  volumes: [{ path: '/var/lib/docker' }],
+})
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+let args = SandboxCreateArgs::new("docker:dind")
+    .disk_gib(16)
+    .anonymous_volume("/var/lib/docker");
+let sandbox = client.create_sandbox(&args).await?;
+```
+
+</TabItem>
+</Tabs>
+
+- It starts empty, and hides what the image has at its path. If the image has nothing there, the directory is made.
+- What is written to it counts against `disk_gib`, and is kept as long as the sandbox is, while its VM is stopped too.
+- It is removed with the sandbox. No other sandbox mounts it, and your code reads its files as the sandbox's files.
+- It can't be `readonly`, and its path can't be at or under `/proc`, `/sys` or `/dev`.
+- An image's `VOLUME` paths are not made anonymous volumes for you: name each path you want one at.
+
+A sandbox can mount named and anonymous volumes together, in the order you list them.
+
 ## Troubleshooting
 
 1. **`409`, `exists`, `a volume named … is already here`**
@@ -201,6 +254,18 @@ for entry in volume.read_dir("docs/notion").await? {
    **Cause:** The store refused the credentials, or they are malformed.
 
    **Fix:** Check the API key or refresh token, and for Google Drive the `drive.readonly` scope.
+
+9. **`400`, `invalid`, `… an anonymous volume at …`**
+
+   **Cause:** An anonymous volume that is `readonly`, or whose path is at or under `/proc`, `/sys` or `/dev`.
+
+   **Fix:** Leave `readonly` out, and give it a path on the sandbox's own filesystem.
+
+10. **`boot_failed`, `… an anonymous volume at …`**
+
+    **Cause:** The volume could not be mounted at its path as the sandbox was made: the image has a file there, or the path is inside a read-only volume that has no directory for it.
+
+    **Fix:** Give it a path that is a directory, or that nothing is at yet.
 
 ## Next
 

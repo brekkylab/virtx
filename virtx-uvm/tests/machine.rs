@@ -367,12 +367,24 @@ async fn a_kept_sandbox_is_known_again_past_its_server_parked_with_what_it_wrote
     let write = ["sh", "-c", "echo kept > /root/kept"];
     assert_eq!(run(&kept, &write, None).await.unwrap().1, 0);
     let running = kept
-        .exec(vec!["sleep".into(), "600".into()], false, None, Vec::new(), None)
+        .exec(
+            vec!["sleep".into(), "600".into()],
+            false,
+            None,
+            Vec::new(),
+            None,
+        )
         .await;
     let running = running.unwrap();
     let sleeping = running.get().id;
     let deleted = gone
-        .exec(vec!["sleep".into(), "600".into()], false, None, Vec::new(), None)
+        .exec(
+            vec!["sleep".into(), "600".into()],
+            false,
+            None,
+            Vec::new(),
+            None,
+        )
         .await;
     let deleted = deleted.unwrap();
     assert!(
@@ -754,7 +766,10 @@ async fn a_removed_job_is_killed_and_its_sandbox_kept(home: Home) {
     let cmd = ["sh", "-c", "sleep 30 & echo started; sleep 30"]
         .map(String::from)
         .to_vec();
-    let job = sandbox.exec(cmd, false, None, Vec::new(), None).await.unwrap();
+    let job = sandbox
+        .exec(cmd, false, None, Vec::new(), None)
+        .await
+        .unwrap();
     let mut events = std::pin::pin!(Arc::clone(job.log()).events(&HeaderMap::new()));
     let first = events.next().await.unwrap().unwrap();
     assert_eq!(entry(&first), SandboxJobEntry::Stdout("started".into()));
@@ -862,7 +877,10 @@ async fn a_job_s_stdin_is_written_until_it_is_closed(home: Home) {
     let cmd = ["sh", "-c", "tr a-z A-Z; echo done"]
         .map(String::from)
         .to_vec();
-    let job = sandbox.exec(cmd, true, None, Vec::new(), None).await.unwrap();
+    let job = sandbox
+        .exec(cmd, true, None, Vec::new(), None)
+        .await
+        .unwrap();
     let id = job.get().id;
     sandbox
         .write_stdin(&id, "hello\n".into(), false)
@@ -896,7 +914,10 @@ async fn a_job_s_stdin_is_written_until_it_is_closed(home: Home) {
     let cmd = ["sh", "-c", "sleep 1; cat; echo eof"]
         .map(String::from)
         .to_vec();
-    let job = sandbox.exec(cmd, false, None, Vec::new(), None).await.unwrap();
+    let job = sandbox
+        .exec(cmd, false, None, Vec::new(), None)
+        .await
+        .unwrap();
     let refused = sandbox.write_stdin(&job.get().id, "x".into(), false).await;
     assert!(
         matches!(refused, Err(SandboxError::JobEnded(_))),
@@ -912,7 +933,10 @@ async fn a_job_s_stdin_is_written_until_it_is_closed(home: Home) {
 async fn stdin_a_job_does_not_read_holds_back_its_writer_and_nothing_else(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let cmd = ["sleep", "600"].map(String::from).to_vec();
-    let sleeper = sandbox.exec(cmd, true, None, Vec::new(), None).await.unwrap();
+    let sleeper = sandbox
+        .exec(cmd, true, None, Vec::new(), None)
+        .await
+        .unwrap();
     let id = sleeper.get().id;
     // Far past what its pipe holds: not written while nothing reads it.
     let writing = {
@@ -950,7 +974,10 @@ async fn a_stdin_its_process_closes_refuses_writes_and_says_how_much_went_in(hom
 
     // An empty write asks whether the stdin still has a reader.
     let cmd = ["sh", "-c", "cat >/dev/null"].map(String::from).to_vec();
-    let reading = sandbox.exec(cmd, true, None, Vec::new(), None).await.unwrap();
+    let reading = sandbox
+        .exec(cmd, true, None, Vec::new(), None)
+        .await
+        .unwrap();
     let id = reading.get().id;
     sandbox
         .write_stdin(&id, String::new(), false)
@@ -963,7 +990,10 @@ async fn a_stdin_its_process_closes_refuses_writes_and_says_how_much_went_in(hom
     let cmd = ["sh", "-c", "exec 0<&-; echo closed; sleep 300"]
         .map(String::from)
         .to_vec();
-    let closed = sandbox.exec(cmd, true, None, Vec::new(), None).await.unwrap();
+    let closed = sandbox
+        .exec(cmd, true, None, Vec::new(), None)
+        .await
+        .unwrap();
     let id = closed.get().id;
     let mut events = std::pin::pin!(Arc::clone(closed.log()).events(&HeaderMap::new()));
     let first = events.next().await.unwrap().unwrap();
@@ -977,7 +1007,10 @@ async fn a_stdin_its_process_closes_refuses_writes_and_says_how_much_went_in(hom
     let cmd = ["sh", "-c", "head -c 1 >/dev/null; exec 0<&-; sleep 300"]
         .map(String::from)
         .to_vec();
-    let cut = sandbox.exec(cmd, true, None, Vec::new(), None).await.unwrap();
+    let cut = sandbox
+        .exec(cmd, true, None, Vec::new(), None)
+        .await
+        .unwrap();
     let id = cut.get().id;
     let of = 1u64 << 20;
     let refused = sandbox
@@ -1003,7 +1036,10 @@ async fn writes_past_what_the_guest_holds_are_turned_away_and_leave_its_stdin_op
     ]
     .map(String::from)
     .to_vec();
-    let counter = sandbox.exec(cmd, true, None, Vec::new(), None).await.unwrap();
+    let counter = sandbox
+        .exec(cmd, true, None, Vec::new(), None)
+        .await
+        .unwrap();
     let id = counter.get().id;
     // Writes given up on unanswered: the first past what its pipe holds, the rest held in the
     // guest behind it, until one finds no room.
@@ -1060,7 +1096,10 @@ async fn a_job_s_end_says_why_the_server_ended_it_and_only_then(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let start = async |cmd: &[&str], timeout: Option<Duration>| {
         let cmd = cmd.iter().map(|arg| arg.to_string()).collect();
-        sandbox.exec(cmd, false, timeout, Vec::new(), None).await.unwrap()
+        sandbox
+            .exec(cmd, false, timeout, Vec::new(), None)
+            .await
+            .unwrap()
     };
     // The last entry of `job`'s log, read to its end.
     let end = async |job: &SandboxJob| {
@@ -1126,7 +1165,10 @@ async fn a_job_s_end_says_why_the_server_ended_it_and_only_then(home: Home) {
     // so, apart from its own removal.
     let deleting = home.sandbox(&small(), None).await;
     let cmd = ["sleep", "300"].map(String::from).to_vec();
-    let job = deleting.exec(cmd, false, None, Vec::new(), None).await.unwrap();
+    let job = deleting
+        .exec(cmd, false, None, Vec::new(), None)
+        .await
+        .unwrap();
     let reading = tokio::spawn({
         let job = Arc::clone(&job);
         async move { end(&job).await }
@@ -1148,7 +1190,10 @@ async fn a_command_its_memory_runs_out_of_ends_oom_and_one_killed_otherwise_does
     // How `cmd` ended, read from its log to its end.
     let ended = async |cmd: &[&str]| {
         let cmd = cmd.iter().map(|arg| arg.to_string()).collect();
-        let job = sandbox.exec(cmd, false, None, Vec::new(), None).await.unwrap();
+        let job = sandbox
+            .exec(cmd, false, None, Vec::new(), None)
+            .await
+            .unwrap();
         let mut events = std::pin::pin!(Arc::clone(job.log()).events(&HeaderMap::new()));
         let mut last = None;
         while let Some(Ok(event)) = events.next().await {
@@ -1485,7 +1530,10 @@ async fn a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway(home: Hom
 
     // A job boots it again, over what it wrote; while one runs, it is refused.
     let cmd = ["sleep", "30"].map(String::from).to_vec();
-    let job = sandbox.exec(cmd, false, None, Vec::new(), None).await.unwrap();
+    let job = sandbox
+        .exec(cmd, false, None, Vec::new(), None)
+        .await
+        .unwrap();
     assert!(sandbox.is_up());
     assert!(matches!(sandbox.park().await, Err(SandboxError::InUse(_))));
     assert!(sandbox.is_up());
@@ -1685,7 +1733,13 @@ async fn a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_w
     let writes =
         "i=0; while :; do i=$((i+1)); head -c 65536 /dev/urandom > /root/w.$((i % 64)); done";
     let writing = sandbox
-        .exec(vec!["sh".into(), "-c".into(), writes.into()], false, None, Vec::new(), None)
+        .exec(
+            vec!["sh".into(), "-c".into(), writes.into()],
+            false,
+            None,
+            Vec::new(),
+            None,
+        )
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1766,7 +1820,13 @@ async fn a_machine_paused_past_the_silence_bound_runs_on(home: Home) {
     .await
     .unwrap();
     let waiting = sandbox
-        .exec(vec!["sleep".into(), "120".into()], false, None, Vec::new(), None)
+        .exec(
+            vec!["sleep".into(), "120".into()],
+            false,
+            None,
+            Vec::new(),
+            None,
+        )
         .await
         .unwrap();
     let machine = sandbox.machine().await.unwrap();
@@ -1906,7 +1966,13 @@ async fn a_resized_sandbox_boots_so_with_its_disk_grown_and_is_kept_so(home: Hom
     said(&sandbox, write).await;
 
     // In use: its vCPUs and memory refused, and its disk grown at its next boot, left up.
-    let sleeping = sandbox.exec(vec!["sleep".into(), "600".into()], false, None, Vec::new(), None);
+    let sleeping = sandbox.exec(
+        vec!["sleep".into(), "600".into()],
+        false,
+        None,
+        Vec::new(),
+        None,
+    );
     let sleeping = sleeping.await.unwrap().get().id;
     let refused = sandbox.resize(&resize(Some(3), None, None)).await;
     assert!(
@@ -3091,7 +3157,10 @@ async fn a_signal_ends_a_job_with_every_process_it_started(home: Home) {
     let cmd = ["sh", "-c", "sleep 60 & echo started; sleep 60"]
         .map(String::from)
         .to_vec();
-    let job = sandbox.exec(cmd, false, None, Vec::new(), None).await.unwrap();
+    let job = sandbox
+        .exec(cmd, false, None, Vec::new(), None)
+        .await
+        .unwrap();
     // Once it has started its child.
     let mut events = std::pin::pin!(Arc::clone(job.log()).events(&HeaderMap::new()));
     let first = events.next().await.unwrap().unwrap();
@@ -3145,7 +3214,10 @@ async fn sandboxes_made_at_once_each_run_their_own(home: Home) {
 async fn a_sandbox_closed_twice_at_once_ends_once(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let cmd = ["sleep", "30"].map(String::from).to_vec();
-    let job = sandbox.exec(cmd, false, None, Vec::new(), None).await.unwrap();
+    let job = sandbox
+        .exec(cmd, false, None, Vec::new(), None)
+        .await
+        .unwrap();
     tokio::join!(close(Arc::clone(&sandbox)), close(Arc::clone(&sandbox)));
     assert!(!sandbox.answer().running);
     assert!(!job.get().running);

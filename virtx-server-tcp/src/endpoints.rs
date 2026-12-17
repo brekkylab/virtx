@@ -1262,6 +1262,7 @@ const BUILD_MACHINE: MachineSpec = MachineSpec {
     gpu_memory_mib: None,
     network: true,
     outward: None,
+    egress_policy: None,
 };
 
 async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whole) -> Answer {

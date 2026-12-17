@@ -25,9 +25,9 @@ usage: cargo xtask init     [--force]
        cargo xtask fixture  -- <command>...
        cargo xtask fixture  --serve
 
-  init      checks out the submodules that are not, applies 3rdparty/_patches to libkrun's,
-            rutabaga_gfx's and smoltcp's, and adds the guest's musl target -- ready to build
-            the servers
+  init      checks out the submodules that are not, from the URLs .gitmodules has, applies
+            3rdparty/_patches to libkrun's, rutabaga_gfx's and smoltcp's, and adds the guest's
+            musl target -- ready to build the servers
   build     builds the components from source
   install   installs what was built into <prefix>/bin
   check     what a change has to pass before it is pushed: the format, clippy and the tests,
@@ -361,6 +361,56 @@ fn submodules() -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
+/// The options to give git for a `submodule update` of `paths` in `root` to take each from the URL
+/// `.gitmodules` has. `.git/config` keeps the URL a submodule was first set up with, and is left as
+/// it is, since every worktree of the clone shares it. One already checked out fetches from its
+/// own `origin` whatever the options say, so that is set to the URL too.
+fn submodule_urls(root: &Path, paths: &[&str]) -> anyhow::Result<Vec<String>> {
+    let gitmodules = root.join(".gitmodules");
+    let gitmodules = gitmodules.to_str().context("the root is not UTF-8")?;
+    let listed = git(
+        root,
+        &["config", "--file", gitmodules, "--get-regexp", r"\.path$"],
+    )?;
+    let mut options = Vec::new();
+    for line in String::from_utf8_lossy(&listed).lines() {
+        let Some((key, path)) = line.split_once(' ') else {
+            continue;
+        };
+        if !paths.contains(&path) {
+            continue;
+        }
+        let key = format!("{}.url", key.trim_end_matches(".path"));
+        let url = git(root, &["config", "--file", gitmodules, "--get", &key])?;
+        let url = String::from_utf8_lossy(&url).trim().to_string();
+        // One with no URL in `.git/config` yet is set up there from `.gitmodules`, by git itself.
+        if configured(root, &key)?.is_some_and(|was| was != url) {
+            options.extend(["-c".to_string(), format!("{key}={url}")]);
+        }
+        let tree = root.join(path);
+        if tree.join(".git").exists()
+            && configured(&tree, "remote.origin.url")?.is_some_and(|was| was != url)
+        {
+            git(&tree, &["remote", "set-url", "origin", &url])?;
+        }
+    }
+    Ok(options)
+}
+
+/// What the git configuration of `dir` has for `key`, if it has it.
+fn configured(dir: &Path, key: &str) -> anyhow::Result<Option<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "--get", key])
+        .output()
+        .context("running git")?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
 /// Whether rustup has the guest's target for the toolchain this repository pins. `None` where
 /// there is no rustup to ask, and the build is left to say.
 fn has_guest_target() -> anyhow::Result<Option<bool>> {
@@ -396,6 +446,7 @@ fn init(force: bool) -> anyhow::Result<()> {
         let mut git = Command::new("git");
         git.arg("-C")
             .arg(&root)
+            .args(submodule_urls(&root, &names)?)
             .args(["submodule", "update", "--init"]);
         if force {
             git.arg("--force");
@@ -535,7 +586,10 @@ fn apply_patches(tree: &str, patches: &str, force: bool) -> anyhow::Result<()> {
     }
     git(&root.join(tree), &["reset", "--hard", "--quiet"])?;
     git(&root.join(tree), &["clean", "-fdq"])?;
-    git(&root, &["submodule", "update", "--init", "--", tree])?;
+    let urls = submodule_urls(&root, &[tree])?;
+    let mut update: Vec<&str> = urls.iter().map(String::as_str).collect();
+    update.extend(["submodule", "update", "--init", "--", tree]);
+    git(&root, &update)?;
     for file in &files {
         let file = file.to_str().context("a patch's path is not UTF-8")?;
         if let Err(failed) = git(&root.join(tree), &["apply", "--index", file]) {
@@ -2324,5 +2378,42 @@ mod tests {
             ]
         );
         assert_eq!(sign_in(&["-p", "virtx"]), None);
+    }
+
+    #[test]
+    fn a_submodule_is_taken_from_the_url_in_gitmodules_and_git_config_is_left_as_it_is() {
+        let root = env::temp_dir().join(format!("virtx-submodule-urls-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--quiet"]).unwrap();
+        let listed: String = ["moved", "cloned", "same", "new"]
+            .map(|name| {
+                format!("[submodule \"{name}\"]\n\tpath = sub/{name}\n\turl = https://new/{name}\n")
+            })
+            .concat();
+        fs::write(root.join(".gitmodules"), listed).unwrap();
+        for (name, url) in [
+            ("moved", "https://old/moved"),
+            ("cloned", "https://old/cloned"),
+            ("same", "https://new/same"),
+        ] {
+            git(&root, &["config", &format!("submodule.{name}.url"), url]).unwrap();
+        }
+        let cloned = root.join("sub/cloned");
+        fs::create_dir_all(&cloned).unwrap();
+        git(&cloned, &["init", "--quiet"]).unwrap();
+        git(&cloned, &["remote", "add", "origin", "https://old/cloned"]).unwrap();
+        let config = fs::read(root.join(".git/config")).unwrap();
+
+        let options = submodule_urls(&root, &["sub/moved", "sub/same", "sub/new"]).unwrap();
+        assert_eq!(options, ["-c", "submodule.moved.url=https://new/moved"]);
+        let origin = || configured(&cloned, "remote.origin.url").unwrap().unwrap();
+        assert_eq!(origin(), "https://old/cloned");
+
+        let options = submodule_urls(&root, &["sub/cloned"]).unwrap();
+        assert_eq!(options, ["-c", "submodule.cloned.url=https://new/cloned"]);
+        assert_eq!(origin(), "https://new/cloned");
+
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

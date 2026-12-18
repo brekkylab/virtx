@@ -27,7 +27,7 @@
 //!
 //! # Volumes
 //!
-//! A [`VolumeMount`] of a volume kept on this host is one share for the volume's own files, and
+//! A [`MachineVolume`] of a volume kept on this host is one share for the volume's own files, and
 //! one more for each remote store mounted in it, at its path under the volume's. They go on
 //! after both disks, since a share takes no name from the order, and the agent mounts each by
 //! its tag once the overlay is the root -- in the order given, so a store's lands over the
@@ -322,7 +322,7 @@ pub(super) fn boot(
             share
         };
         shares.push(share);
-        for mount in volume.mounts() {
+        for mount in volume.sources() {
             let served =
                 Served::new(Arc::new(Remote::new(&mount.source)?)).map_err(|e| Error::Io {
                     context: format!("serving the mount at {} in {}", mount.path, volume.name()),

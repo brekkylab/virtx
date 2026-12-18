@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use virtx_core::MountSource;
+use virtx_core::RemoteSource;
 
 use super::volume::{Error, Result};
 use super::{Dirent, Gdrive, GdriveConfig, Notion, NotionConfig, Onedrive, OnedriveConfig, Stat};
@@ -18,7 +18,7 @@ pub const GDRIVE_ORIGINS_ENV: &str = "VIRTX_UVM_GDRIVE_ORIGINS";
 /// Where Microsoft's services are reached, as JSON [`OnedriveOrigins`](super::OnedriveOrigins).
 pub const ONEDRIVE_ORIGINS_ENV: &str = "VIRTX_UVM_ONEDRIVE_ORIGINS";
 
-/// A remote store, as a [`MountSource`] names one.
+/// A remote store, as a [`RemoteSource`] names one.
 pub enum Remote {
     Notion(Notion),
     Gdrive(Gdrive),
@@ -27,16 +27,16 @@ pub enum Remote {
 
 impl Remote {
     /// The store `source` names, refused when it cannot be made.
-    pub fn new(source: &MountSource) -> Result<Remote> {
+    pub fn new(source: &RemoteSource) -> Result<Remote> {
         let refused = |e: anyhow::Error| Error::Source(format!("{e:#}"));
         Ok(match source {
-            MountSource::Notion { api_key } => Remote::Notion(
+            RemoteSource::Notion { api_key } => Remote::Notion(
                 Notion::new(&NotionConfig {
                     api_key: api_key.clone(),
                 })
                 .map_err(|e| refused(e.into()))?,
             ),
-            MountSource::Gdrive {
+            RemoteSource::Gdrive {
                 client_id,
                 client_secret,
                 refresh_token,
@@ -49,7 +49,7 @@ impl Remote {
                 })
                 .map_err(refused)?,
             ),
-            MountSource::Onedrive {
+            RemoteSource::Onedrive {
                 client_id,
                 client_secret,
                 refresh_token,
@@ -67,7 +67,7 @@ impl Remote {
 
     /// The store `source` names, made the first time `key` asks for it and kept for the life
     /// of the process, so its access token and listings are reused across calls.
-    pub fn shared(key: String, source: &MountSource) -> Result<Arc<Remote>> {
+    pub fn shared(key: String, source: &RemoteSource) -> Result<Arc<Remote>> {
         static STORES: OnceLock<Mutex<HashMap<String, Arc<Remote>>>> = OnceLock::new();
         let mut stores = STORES.get_or_init(Default::default).lock().unwrap();
         if let Some(store) = stores.get(&key) {

@@ -26,7 +26,7 @@ use futures_util::{
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use virtx_core::{
     ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJobEnd, SandboxJobEndReason,
-    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources, SandboxVolume, Step,
+    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources, Step, VolumeMount,
 };
 use virtx_uvm::backend::{Backing, Held, Refusal, Stored, Wanted};
 use virtx_uvm::disks::{Disks, DynStorage, Held as DiskHeld, MachineDisk, set_disks};
@@ -34,8 +34,8 @@ use virtx_uvm::outward::{self, Outward};
 use virtx_uvm::runs::{self, Ran};
 use virtx_uvm::{
     Admission, BuildError, DEFAULT_DISK_GIB, Files, ImageStore, Machine, MachineConfig,
-    MachineError, MachineSpec, NoRoom, Reference, RegistryClient, Room, Sandbox, SandboxError,
-    SandboxJob, StorageBackend, VolumeError, VolumeMount, VolumeStore, build_step,
+    MachineError, MachineSpec, MachineVolume, NoRoom, Reference, RegistryClient, Room, Sandbox,
+    SandboxError, SandboxJob, StorageBackend, VolumeError, VolumeStore, build_step,
 };
 
 /// What this binary is spawned with to be a machine.
@@ -609,12 +609,12 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
     assert!(backing.set(Arc::clone(&told) as Arc<dyn StorageBackend>));
     let mut args = small();
     args.volumes = vec![
-        SandboxVolume {
+        VolumeMount {
             volume: Some("rw".into()),
             path: "/rw".into(),
             readonly: false,
         },
-        SandboxVolume {
+        VolumeMount {
             volume: Some("ro".into()),
             path: "/ro".into(),
             readonly: true,
@@ -1256,7 +1256,7 @@ fn machine() -> (String, String) {
 async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with(home: Home) {
     home.volumes.create("data").unwrap();
     let args = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: false,
@@ -1718,7 +1718,7 @@ async fn a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_w
     // Each copy, as another machine reads it: its journal replayed as a mount does, and then
     // clean, with what was written before it.
     let checking = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("copies".into()),
             path: "/copies".into(),
             readonly: false,
@@ -1988,7 +1988,7 @@ async fn a_sandbox_s_args_are_what_it_was_made_with_as_last_resized(home: Home) 
     home.volumes.create("data").unwrap();
     let asked = SandboxCreateArgs {
         name: Some("named".to_owned()),
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: true,
@@ -2471,7 +2471,7 @@ async fn an_image_s_working_directory_under_a_volume_is_made_in_the_volume(home:
     let volume = home.volumes.create("data").unwrap();
     let image = small_working_in(&home, "/data/app");
     let mounting = |readonly| SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".into()),
             path: "/data".into(),
             readonly,
@@ -3175,7 +3175,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
             network: false,
             outward: None,
         },
-        volumes: vec![VolumeMount {
+        volumes: vec![MachineVolume {
             path: Some(volume.path().to_path_buf()),
             at: "/data".into(),
             read_only: false,
@@ -3206,7 +3206,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
 async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Home) {
     home.volumes.create("data").unwrap();
     let mounting = |readonly| SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".into()),
             path: "/data".into(),
             readonly,
@@ -3238,7 +3238,7 @@ async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Hom
 async fn a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode(home: Home) {
     home.volumes.create("data").unwrap();
     let args = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: false,
@@ -3274,7 +3274,7 @@ async fn a_sandbox_mounting_many_volumes_reaches_each(home: Home) {
     let args = SandboxCreateArgs {
         volumes: names
             .iter()
-            .map(|name| SandboxVolume {
+            .map(|name| VolumeMount {
                 volume: Some(name.to_string()),
                 path: format!("/{name}"),
                 readonly: false,
@@ -3531,7 +3531,7 @@ async fn gpu_sandboxes_made_at_once_each_compute_their_own(home: Home) {
 async fn a_parked_sandbox_holds_its_volume_against_removal(home: Home) {
     home.volumes.create("data").unwrap();
     let mounting = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".into()),
             path: "/data".into(),
             readonly: false,
@@ -3559,7 +3559,7 @@ async fn a_parked_sandbox_holds_its_volume_against_removal(home: Home) {
 async fn a_volume_mounted_over_etc_is_left_without_a_resolver_file(home: Home) {
     home.volumes.create("etc").unwrap();
     let mounting = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("etc".into()),
             path: "/etc".into(),
             readonly: false,
@@ -3580,9 +3580,7 @@ async fn a_volume_mounted_over_etc_is_left_without_a_resolver_file(home: Home) {
 /// write under it as under the rest of the root.
 async fn an_anonymous_volume_takes_an_overlay_which_the_root_refuses(home: Home) {
     use http_body_util::BodyExt as _;
-    let sandbox = home
-        .sandbox(&small().anonymous_volume("/media"), None)
-        .await;
+    let sandbox = home.sandbox(&small().volume("/media"), None).await;
     let said = async |cmd: &str, dir: &str| run(&sandbox, &["sh", "-c", cmd, dir], None).await;
     // Alpine's image has directories in `/media`.
     let is = "ls -A $0; awk -v at=$0 '$2 == at {print $3}' /proc/mounts";
@@ -3636,9 +3634,7 @@ async fn an_anonymous_volume_takes_an_overlay_which_the_root_refuses(home: Home)
 /// to it, and the mode and owner a job gave it, are kept across its machine's stops, its disk's
 /// growing and its server's ending, and go with the sandbox.
 async fn an_anonymous_volume_keeps_what_it_holds_as_the_rest_of_its_disk_does(home: Home) {
-    let mut args = small()
-        .anonymous_volume("/tmp")
-        .anonymous_volume("/made/here");
+    let mut args = small().volume("/tmp").volume("/made/here");
     args.disk_gib = Some(1);
     let sandbox = home.making(&args, None, true).await.unwrap();
     let said = async |sandbox: &Arc<Sandbox>, cmd: &str| -> Vec<String> {
@@ -3693,9 +3689,9 @@ async fn an_anonymous_volume_is_mounted_in_order_with_the_named_ones(home: Home)
     let outer = home.volumes.create("outer").unwrap();
     let inner = home.volumes.create("inner").unwrap();
     let args = small()
-        .volume("outer", "/outer")
-        .anonymous_volume("/outer/scratch")
-        .volume("inner", "/outer/scratch/inner");
+        .volume(VolumeMount::new("/outer").volume("outer"))
+        .volume("/outer/scratch")
+        .volume(VolumeMount::new("/outer/scratch/inner").volume("inner"));
     let sandbox = home.sandbox(&args, None).await;
     let write = "for at in /outer /outer/scratch /outer/scratch/inner; do \
         echo $at > $at/file || exit 1; done; \
@@ -3745,13 +3741,13 @@ async fn a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused(home: Hom
     home.volumes.create("data").unwrap();
     for (args, why) in [
         (
-            small().anonymous_volume("/etc/hostname"),
+            small().volume("/etc/hostname"),
             "an anonymous volume at /etc/hostname: File exists (os error 17)",
         ),
         (
             small()
-                .readonly_volume("data", "/data")
-                .anonymous_volume("/data/scratch"),
+                .volume(VolumeMount::new("/data").volume("data").readonly())
+                .volume("/data/scratch"),
             "an anonymous volume at /data/scratch: Read-only file system (os error 30)",
         ),
     ] {
@@ -3775,8 +3771,8 @@ async fn an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume(h
     let data = home.volumes.create("data").unwrap();
     std::fs::create_dir(data.files().join("scratch")).unwrap();
     let args = small()
-        .readonly_volume("data", "/data")
-        .anonymous_volume("/data/scratch");
+        .volume(VolumeMount::new("/data").volume("data").readonly())
+        .volume("/data/scratch");
     let sandbox = home.sandbox(&args, None).await;
     let write = "echo here > /data/scratch/file && cat /data/scratch/file; touch /data/file 2>&1";
     let (said, code) = run(&sandbox, &["sh", "-c", write], None).await.unwrap();
@@ -3796,7 +3792,7 @@ async fn an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume(h
 /// job has cleared the way.
 async fn a_sandbox_boots_without_an_anonymous_volume_whose_way_a_job_blocked(home: Home) {
     let park = Some(Duration::from_millis(500));
-    let sandbox = home.sandbox(&small().anonymous_volume("/a/b"), park).await;
+    let sandbox = home.sandbox(&small().volume("/a/b"), park).await;
     let said = async |cmd: &str| run(&sandbox, &["sh", "-c", cmd], None).await.unwrap();
     let block = "echo kept > /a/b/kept && mv /a /moved && touch /a";
     assert_eq!(said(block).await, (vec![], 0));
@@ -3963,7 +3959,7 @@ async fn of_two_conditional_writes_to_a_mounted_volume_s_file_one_lands(home: Ho
 
     home.volumes.create("data").unwrap();
     let mounting = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".into()),
             path: "/data".into(),
             readonly: false,

@@ -1,13 +1,11 @@
 //! A volume, and the client its requests go through.
 
-use virtx_core::{
-    FileRoot, MountSource, VolumeListOutputItem as VolumeInfo, VolumeMountListOutputItem,
-};
+use virtx_core::{FileRoot, RemoteSource, VolumeListOutputItem as VolumeInfo, VolumeSource};
 
 use crate::{Call, Client, files};
 
 /// A volume the server holds, as making it or asking for it answered, and the client that
-/// reaches it: its files, through [`Files`](crate::Files), and the mounts in it.
+/// reaches it: its files, through [`Files`](crate::Files), and the sources in it.
 ///
 /// Cloning holds the same client once more. Dropping it leaves the volume as it is; it goes
 /// with [`remove`](Self::remove).
@@ -36,24 +34,20 @@ impl Volume {
         &self.info
     }
 
-    /// The mounts in it, without their credentials.
-    pub fn mounts(&self) -> Call<Vec<VolumeMountListOutputItem>> {
-        self.client.list_volume_mount(&self.info.name)
+    /// The sources in it, without their credentials.
+    pub fn sources(&self) -> Call<Vec<VolumeSource>> {
+        self.client.list_volume_source(&self.info.name)
     }
 
-    /// Mount `source` at `path` in it, a directory the mount creates.
-    pub fn mount(
-        &self,
-        path: impl AsRef<str>,
-        source: MountSource,
-    ) -> Call<VolumeMountListOutputItem> {
+    /// Add `source` at `path` in it, a directory the source creates.
+    pub fn add_source(&self, path: impl AsRef<str>, source: RemoteSource) -> Call<VolumeSource> {
         self.client
-            .create_volume_mount(&self.info.name, path, source)
+            .create_volume_source(&self.info.name, path, source)
     }
 
-    /// Take away the mount at `path`, leaving its source as it is.
-    pub fn unmount(&self, path: impl AsRef<str>) -> Call<()> {
-        self.client.remove_volume_mount(&self.info.name, path)
+    /// Take away the source at `path`, leaving what it reaches as it is.
+    pub fn remove_source(&self, path: impl AsRef<str>) -> Call<()> {
+        self.client.remove_volume_source(&self.info.name, path)
     }
 
     /// Delete it and everything in it.

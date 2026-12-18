@@ -117,9 +117,9 @@ const SIGNATURES = {
   virtx_client_create_volume: WITH_ARGS,
   virtx_client_get_volume: WITH_ARGS,
   virtx_client_remove_volume: WITH_ARGS,
-  virtx_client_list_volume_mount: WITH_ARGS,
-  virtx_client_create_volume_mount: WITH_ARGS,
-  virtx_client_remove_volume_mount: WITH_ARGS,
+  virtx_client_list_volume_source: WITH_ARGS,
+  virtx_client_create_volume_source: WITH_ARGS,
+  virtx_client_remove_volume_source: WITH_ARGS,
   virtx_client_stat_file: WITH_ARGS,
   virtx_client_read_dir: WITH_ARGS,
   virtx_client_file_exists: WITH_ARGS,
@@ -1006,7 +1006,7 @@ class ImageJob {
 }
 
 // A volume the server holds (`name`, `size`), and the client that reaches it: its files and the
-// mounts in it. Dropping it leaves the volume; `remove` removes it.
+// sources in it. Dropping it leaves the volume; `remove` removes it.
 class Volume extends Files {
   constructor(client, info) {
     super()
@@ -1017,23 +1017,23 @@ class Volume extends Files {
     return { volume: this.name }
   }
 
-  // The mounts in it, without their credentials.
-  mounts() {
-    return this.client._call('virtx_client_list_volume_mount', { volume: this.name })
+  // The sources in it, without their credentials.
+  sources() {
+    return this.client._call('virtx_client_list_volume_source', { volume: this.name })
   }
 
-  // Mounts `source` at `at` in it, a directory the mount creates.
-  mount(at, source) {
-    return this.client._call('virtx_client_create_volume_mount', {
+  // Adds `source` at `at` in it, a directory the source creates.
+  addSource(at, source) {
+    return this.client._call('virtx_client_create_volume_source', {
       volume: this.name,
       path: at,
       source,
     })
   }
 
-  // Takes away the mount at `at`, leaving its source as it is.
-  async unmount(at) {
-    await this.client._call('virtx_client_remove_volume_mount', { volume: this.name, path: at })
+  // Takes away the source at `at`, leaving what it reaches as it is.
+  async removeSource(at) {
+    await this.client._call('virtx_client_remove_volume_source', { volume: this.name, path: at })
   }
 
   // Deletes it and everything in it.

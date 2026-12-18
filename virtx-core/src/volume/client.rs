@@ -1,8 +1,6 @@
-//! The client's end of `/volumes/` and the mounts in each volume.
+//! The client's end of `/volumes/` and the sources in each volume.
 
-use super::{
-    VolumeCreateArgs, VolumeListOutputItem, VolumeMountCreateArgs, VolumeMountListOutputItem,
-};
+use super::{VolumeCreateArgs, VolumeListOutputItem, VolumeSource, VolumeSourceCreateArgs};
 use crate::{Client, Error};
 use http_over_x::{resolved, segment, segments};
 
@@ -40,42 +38,39 @@ pub(crate) async fn remove(client: &Client, name: &str) -> Result<(), Error> {
         .await?)
 }
 
-/// The mounts in the volume `name`, without their credentials.
-pub(crate) async fn list_mount(
-    client: &Client,
-    name: &str,
-) -> Result<Vec<VolumeMountListOutputItem>, Error> {
+/// The sources in the volume `name`, without their credentials.
+pub(crate) async fn list_source(client: &Client, name: &str) -> Result<Vec<VolumeSource>, Error> {
     Ok(client
         .wire()
-        .get(&format!("{}/mounts/", volume(name)), client.headers())
+        .get(&format!("{}/sources/", volume(name)), client.headers())
         .await?)
 }
 
-/// Mount `args`'s source at `path` in the volume `name`, a directory the mount creates.
-pub(crate) async fn create_mount(
+/// Add `args`'s source at `path` in the volume `name`, a directory the source creates.
+pub(crate) async fn create_source(
     client: &Client,
     name: &str,
     path: &str,
-    args: &VolumeMountCreateArgs,
-) -> Result<VolumeMountListOutputItem, Error> {
-    let path = format!("{}/mounts/{}", volume(name), mount(path)?);
+    args: &VolumeSourceCreateArgs,
+) -> Result<VolumeSource, Error> {
+    let path = format!("{}/sources/{}", volume(name), source_path(path)?);
     Ok(client.wire().put(&path, client.headers(), args).await?)
 }
 
-/// `path`, a mount's in a volume, [as it is sent](segments): refused unsent where it resolves to
-/// the volume's root, which is no mount's, and would go to the list of them.
-fn mount(path: &str) -> Result<String, Error> {
+/// `path`, a source's in a volume, [as it is sent](segments): refused unsent where it resolves to
+/// the volume's root, which is no source's, and would go to the list of them.
+fn source_path(path: &str) -> Result<String, Error> {
     match resolved(path).is_empty() {
         true => Err(Error::Client(format!(
-            "{path:?} is the volume's root, which no mount is at"
+            "{path:?} is the volume's root, which no source is at"
         ))),
         false => Ok(segments(path)),
     }
 }
 
-/// Take away the mount at `path` in the volume `name`, leaving its source as it is.
-pub(crate) async fn remove_mount(client: &Client, name: &str, path: &str) -> Result<(), Error> {
-    let path = format!("{}/mounts/{}", volume(name), mount(path)?);
+/// Take away the source at `path` in the volume `name`, leaving what it reaches as it is.
+pub(crate) async fn remove_source(client: &Client, name: &str, path: &str) -> Result<(), Error> {
+    let path = format!("{}/sources/{}", volume(name), source_path(path)?);
     Ok(client.wire().delete(&path, client.headers()).await?)
 }
 
@@ -86,7 +81,7 @@ mod tests {
     #[test]
     fn a_root_path_is_refused_before_sending() {
         for path in ["", "/", ".", "//", "a/.."] {
-            let err = mount(path).expect_err(&format!("{path:?} should be refused"));
+            let err = source_path(path).expect_err(&format!("{path:?} should be refused"));
             match err {
                 Error::Client(msg) => assert!(
                     msg.contains(&format!("{path:?}")) && msg.contains("volume's root"),
@@ -98,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_paths_are_resolved_and_percent_encoded() {
+    fn source_paths_are_resolved_and_percent_encoded() {
         let cases = [
             ("data", "data"),
             ("/data", "data"),
@@ -110,7 +105,7 @@ mod tests {
             ("a?b#c", "a%3Fb%23c"),
         ];
         for (path, expected) in cases {
-            assert_eq!(mount(path).unwrap(), expected, "for {path:?}");
+            assert_eq!(source_path(path).unwrap(), expected, "for {path:?}");
         }
     }
 

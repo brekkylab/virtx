@@ -80,13 +80,13 @@ class PortSpec:
 
 
 @dataclass(frozen=True)
-class SandboxVolume:
-    """A volume, a ``Volume`` or its name, mounted at ``path`` in a sandbox. With ``None`` it is
-    an anonymous volume: a directory of the sandbox's own disk, outside the overlay that is its
-    root, which starts empty and goes with the sandbox."""
+class VolumeMount:
+    """Where a volume is mounted in a sandbox, ``path``, and which: a ``Volume`` or its name.
+    Without one it is an anonymous volume: a directory of the sandbox's own disk, outside the
+    overlay that is its root, which starts empty and goes with the sandbox."""
 
-    volume: str | Volume | None
     path: str
+    volume: str | Volume | None = None
     readonly: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -123,7 +123,7 @@ def create_args(
     disk_gib: int | None = None,
     gpu: bool | None = None,
     gpu_memory_mib: int | None = None,
-    volumes: Iterable[SandboxVolume | Mapping[str, Any]] = (),
+    volumes: Iterable[VolumeMount | Mapping[str, Any]] = (),
     abins: Iterable[str] = (),
 ) -> dict[str, Any]:
     """What making a sandbox takes, as the wire has it, without the members left out."""
@@ -137,7 +137,7 @@ def create_args(
         "disk_gib": disk_gib,
         "gpu": gpu,
         "gpu_memory_mib": gpu_memory_mib,
-        "volumes": [v.to_dict() if isinstance(v, SandboxVolume) else dict(v) for v in volumes],
+        "volumes": [v.to_dict() if isinstance(v, VolumeMount) else dict(v) for v in volumes],
         "abins": list(abins),
     }
     return {key: value for key, value in request.items() if value is not None}

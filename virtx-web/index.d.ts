@@ -404,6 +404,20 @@ export interface SandboxPort {
 export type PortSpec = number | { port: number; on?: PortSide; label?: string }
 
 /** Whatever is left out the server picks. */
+/** What an egress rule matches: one host by name, a domain and every name under it, an IP address, or every address in a CIDR block, such as `10.0.0.0/8`. */
+export type EgressTarget = { host: string } | { domain: string } | { ip: string } | { cidr: string }
+
+/** One rule of an `EgressPolicy`: whether flows to its target are allowed or denied. */
+export interface EgressRule {
+  effect: 'allow' | 'deny'
+  target: EgressTarget
+}
+
+/** Which flows to the internet a sandbox's processes may open, held at its VM's gateway. With one, its network is default-deny: a flow goes only where an allow rule matches and no deny rule does, and an empty policy denies everything. A name resolves only where an allowed `host` or `domain` covers it, and an address it resolved to is reached; a bare address only where an allowed `ip` or `cidr` covers it. */
+export interface EgressPolicy {
+  rules: EgressRule[]
+}
+
 export interface SandboxCreateOptions {
   /** A name to find it again by, with `findSandbox`, rather than keeping its id: letters, digits, `.`, `_` and `-`, not starting with `.` or `-`, at most 128, or it is refused with `400`; one another sandbox has is refused with `409`. */
   name?: string
@@ -420,6 +434,8 @@ export interface SandboxCreateOptions {
   volumes?: { volume: string | Volume; path: string; readonly?: boolean }[]
   /** virtx's own programs it gets at `/abin`, by name, each with its `SKILL.md` at `/abin/skills/{name}/`. */
   abins?: string[]
+  /** Its flows to the internet held to a policy at its VM's gateway: `{ rules: [{ effect: 'allow', target: { domain: 'pypi.org' } }] }`. Refused with `400` beside `network: false`. */
+  egressPolicy?: EgressPolicy
 }
 
 /** A way in to make a sandbox of a package, and reach it after, for one who is no member of its project: whoever sends a JSON Web Token `issuer` signed for `audience` carrying each of `claims`, their subject its `sub` of that issuer, its keys at `jwks` where given and otherwise where the issuer's discovery document says. Each request they send carries such a token. */

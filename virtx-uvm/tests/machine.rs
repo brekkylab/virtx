@@ -25,8 +25,9 @@ use futures_util::{
 };
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use virtx_core::{
-    ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJobEnd, SandboxJobEndReason,
-    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources, SandboxVolume, Step,
+    EgressPolicy, EgressTarget, ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJobEnd,
+    SandboxJobEndReason, SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources,
+    SandboxVolume, Step,
 };
 use virtx_uvm::backend::{Backing, Held, Refusal, Stored, Wanted};
 use virtx_uvm::disks::{Disks, DynStorage, Held as DiskHeld, MachineDisk, set_disks};
@@ -2219,6 +2220,37 @@ async fn the_embedder_decides_and_hears_of_each_flow_to_the_internet(home: Home)
     );
 }
 
+/// A sandbox's egress policy is held at its machine's gateway: a name it allows resolves and what
+/// it resolved to is reached, a name it does not is no name, and an address goes only where a
+/// rule or a lookup lets it.
+async fn a_sandbox_s_egress_policy_is_held_at_its_gateway(home: Home) {
+    let policy = EgressPolicy::new()
+        .allow(EgressTarget::Host("dns.google".into()))
+        .allow(EgressTarget::Cidr("1.1.1.0/24".into()));
+    let args = small().egress_policy(policy);
+    let sandbox = home.sandbox(&args, None).await;
+    // Public addresses by number first, before any lookup pins one: Quad9's is no rule's.
+    let script = "nc -z -w 5 9.9.9.9 443; echo $?; nc -z -w 5 1.1.1.1 443; echo $?; \
+        nc -z -w 5 dns.google 443; echo $?; nc -z -w 5 example.com 443; echo $?";
+    let (lines, _) = run(&sandbox, &["sh", "-c", script], None).await.unwrap();
+    let codes: Vec<_> = lines
+        .iter()
+        .filter(|line| line.parse::<i32>().is_ok())
+        .collect();
+    assert_eq!(codes.len(), 4, "{lines:?}");
+    assert_ne!(
+        codes[0], "0",
+        "an address no rule allows is reached: {lines:?}"
+    );
+    assert_eq!(
+        codes[1], "0",
+        "an address a CIDR allows is not reached: {lines:?}"
+    );
+    assert_eq!(codes[2], "0", "an allowed name is not reached: {lines:?}");
+    assert_ne!(codes[3], "0", "a name no rule allows is reached: {lines:?}");
+    close(sandbox).await;
+}
+
 /// Each way through a port, the guest's listener on its loopback alone for the way in.
 async fn a_sandbox_s_published_ports_carry_megabytes_each_way(home: Home) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -4079,6 +4111,7 @@ fn main() -> ExitCode {
         a_sandbox_s_disk_is_made_whole_by_the_embedder_before_it_is_grown,
         a_sandbox_s_args_are_what_it_was_made_with_as_last_resized,
         a_sandbox_without_a_network_reaches_nothing_off_its_machine,
+        a_sandbox_s_egress_policy_is_held_at_its_gateway,
         a_sandbox_s_published_ports_carry_megabytes_each_way,
         a_sandbox_s_port_on_local_is_reached_while_it_is_taken,
         a_sandbox_s_iptables_adds_the_rules_a_container_engine_does,

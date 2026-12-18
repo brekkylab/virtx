@@ -70,6 +70,9 @@ from .package import (
 from .port_forward import PortForwarder
 from .project import Project, ProjectMemberListOutputItem, Role
 from .sandbox import (
+    EgressPolicy,
+    EgressRule,
+    EgressTarget,
     PortSide,
     PortSpec,
     Sandbox,
@@ -103,6 +106,9 @@ __all__ = [
     "Client",
     "CommandAuth",
     "DirEntry",
+    "EgressPolicy",
+    "EgressRule",
+    "EgressTarget",
     "Event",
     "Files",
     "GdriveSource",

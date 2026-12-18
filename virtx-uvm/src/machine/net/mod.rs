@@ -43,7 +43,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 
 use krun::{NetDevice, NetFlags};
 
-pub(crate) use gateway::routed;
+pub(crate) use gateway::{check_egress, routed};
 #[cfg(windows)]
 pub(crate) use link::path as link_path;
 

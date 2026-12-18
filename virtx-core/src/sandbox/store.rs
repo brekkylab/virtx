@@ -233,6 +233,13 @@ impl SandboxCreateArgs {
 /// goes; every other name fails to resolve, and a connection to a bare address goes only where an
 /// [`Ip`](EgressTarget::Ip) or [`Cidr`](EgressTarget::Cidr) rule allows it. An empty policy denies
 /// everything; no policy at all (`None`) leaves the network unfiltered.
+///
+/// Names are looked up over UDP alone: the nameserver takes no TCP under a policy, so a name
+/// whose answer does not fit a datagram does not resolve. An address an allowed name resolved to
+/// is reached on any port, by whatever name shares it, for an hour or its record's TTL, whichever
+/// is longer; a [`Deny`](EgressEffect::Deny) [`Host`](EgressTarget::Host) or
+/// [`Domain`](EgressTarget::Domain) stops the name resolving, not a flow to an address another
+/// rule lets through. A host or domain that is empty, or a CIDR that does not read, is refused.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressPolicy {
     /// The rules, each allowing or denying flows to a target.

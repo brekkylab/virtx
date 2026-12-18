@@ -22,6 +22,7 @@ mod gateway;
 mod resolver;
 
 pub(crate) use egress::routed;
+pub(crate) use filter::check as check_egress;
 pub(super) use gateway::Gateway;
 
 use super::{LAN, link};

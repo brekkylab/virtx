@@ -6,6 +6,10 @@
 //! pinned, so a flow to one of them goes even though no address rule names it. A flow to a bare
 //! address goes only where an allowed [`Ip`](EgressTarget::Ip) or [`Cidr`](EgressTarget::Cidr)
 //! covers it, or it was pinned. A denied rule wins over an allow it also matches, and over a pin.
+//!
+//! Names are read from the queries the guest sends the nameserver over UDP alone: under a policy,
+//! its TCP is refused ([`Egress::route`](super::egress::Egress::route)), so no lookup goes past
+//! it.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -13,10 +17,13 @@ use std::time::{Duration, Instant};
 
 use virtx_core::{EgressEffect, EgressPolicy, EgressTarget};
 
-/// How long an address an allowed name resolved to stays reachable, past the answer that gave
-/// it: long enough for the connection the lookup was for, whatever the record's own TTL, since a
-/// sandbox is short-lived and its lookups few.
+/// How long an address an allowed name resolved to stays reachable at least, past the answer
+/// that gave it, or for its record's TTL where that is longer: a guest that keeps the answer as
+/// long as it says still reaches it.
 const PIN: Duration = Duration::from_secs(3600);
+
+/// How many pins are kept before those lapsed are let go of.
+const PINS_HELD: usize = 1024;
 
 /// A sandbox's egress policy as the gateway enforces it: its rules, and the addresses allowed
 /// names have resolved to.
@@ -38,27 +45,44 @@ enum Target {
     Cidr(IpAddr, u8),
 }
 
+/// Refuse a policy whose rules do not all read: a name that is empty, or a CIDR that is not one.
+pub(crate) fn check(policy: &EgressPolicy) -> Result<(), String> {
+    rules(policy).map(drop)
+}
+
+/// The policy's rules as the gateway matches them, each name lowercased without a trailing dot.
+fn rules(policy: &EgressPolicy) -> Result<Vec<Rule>, String> {
+    let named = |name: &str| match canon(name) {
+        name if name.is_empty() => Err("a host or domain names one, and an empty one does not"),
+        name => Ok(name),
+    };
+    (policy.rules.iter())
+        .map(|rule| {
+            let target = match &rule.target {
+                EgressTarget::Host(h) => Target::Host(named(h)?),
+                EgressTarget::Domain(d) => Target::Domain(named(d)?),
+                EgressTarget::Ip(ip) => Target::Ip(ip.to_canonical()),
+                EgressTarget::Cidr(c) => {
+                    let (addr, len) = parse_cidr(c).ok_or_else(|| {
+                        format!("{c:?} is not a CIDR block: an address, `/`, and a prefix length")
+                    })?;
+                    Target::Cidr(addr, len)
+                }
+            };
+            let allow = matches!(rule.effect, EgressEffect::Allow);
+            Ok(Rule { allow, target })
+        })
+        .collect::<Result<_, String>>()
+}
+
 impl Filter {
-    /// The policy as its rules, each name lowercased without a trailing dot, each CIDR that does
-    /// not parse dropped.
+    /// The policy as the gateway enforces it. One whose rules do not all read, which a sandbox's
+    /// [`check`] refuses before it is made, denies everything rather than leave out a deny.
     pub(super) fn new(policy: &EgressPolicy) -> Filter {
-        let rules = policy
-            .rules
-            .iter()
-            .filter_map(|rule| {
-                let allow = matches!(rule.effect, EgressEffect::Allow);
-                let target = match &rule.target {
-                    EgressTarget::Host(h) => Target::Host(canon(h)),
-                    EgressTarget::Domain(d) => Target::Domain(canon(d)),
-                    EgressTarget::Ip(ip) => Target::Ip(*ip),
-                    EgressTarget::Cidr(c) => {
-                        let (addr, len) = parse_cidr(c)?;
-                        Target::Cidr(addr, len)
-                    }
-                };
-                Some(Rule { allow, target })
-            })
-            .collect();
+        let rules = rules(policy).unwrap_or_else(|e| {
+            log::error!("an egress policy that does not read denies everything: {e}");
+            Vec::new()
+        });
         Filter {
             rules,
             pins: HashMap::new(),
@@ -81,14 +105,23 @@ impl Filter {
         !covered(false) && covered(true)
     }
 
-    /// Note that `ip` is one an allowed name resolved to, reachable from now.
-    pub(super) fn pin(&mut self, ip: IpAddr) {
-        self.pins.insert(ip, Instant::now() + PIN);
+    /// Note that `ip` is one an allowed name resolved to, in a record of `ttl` seconds, reachable
+    /// from now.
+    pub(super) fn pin(&mut self, ip: IpAddr, ttl: u32) {
+        let now = Instant::now();
+        if self.pins.len() >= PINS_HELD {
+            self.pins.retain(|_, lapse| *lapse > now);
+        }
+        let lasts = PIN.max(Duration::from_secs(ttl.into()));
+        let lapse = self.pins.entry(ip.to_canonical()).or_insert(now);
+        *lapse = (*lapse).max(now + lasts);
     }
 
     /// Whether a flow to `ip` goes: an allowed address rule covers it, or an allowed name
-    /// resolved to it; and no denied address rule covers it.
+    /// resolved to it; and no denied address rule covers it. A v4 address mapped into v6 is
+    /// matched as the v4 one it is.
     pub(super) fn reaches(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
         let covers = |target: &Target| match target {
             Target::Ip(a) => *a == ip,
             Target::Cidr(a, len) => in_cidr(ip, *a, *len),
@@ -185,11 +218,12 @@ pub(super) fn query_name(packet: &[u8]) -> Option<String> {
     (!labels.is_empty()).then(|| labels.join(".").to_ascii_lowercase())
 }
 
-/// The v4 and v6 addresses a DNS answer carries, for pinning what an allowed name resolved to.
-/// Empty for a packet that is not an answer whose records parse.
-pub(super) fn answer_addrs(packet: &[u8]) -> Vec<IpAddr> {
+/// The v4 and v6 addresses a DNS answer carries, each with its record's TTL in seconds, for
+/// pinning what an allowed name resolved to. Empty for a packet that is not an answer whose
+/// records parse.
+pub(super) fn answer_addrs(packet: &[u8]) -> Vec<(IpAddr, u32)> {
     let mut addrs = Vec::new();
-    let read = |addrs: &mut Vec<IpAddr>| -> Option<()> {
+    let read = |addrs: &mut Vec<(IpAddr, u32)>| -> Option<()> {
         let questions = u16::from_be_bytes([*packet.get(4)?, *packet.get(5)?]);
         let answers = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]);
         let mut i = 12;
@@ -200,11 +234,12 @@ pub(super) fn answer_addrs(packet: &[u8]) -> Vec<IpAddr> {
         for _ in 0..answers {
             i = skip_name(packet, i)?;
             let kind = u16::from_be_bytes([*packet.get(i)?, *packet.get(i + 1)?]);
+            let ttl = u32::from_be_bytes(packet.get(i + 4..i + 8)?.try_into().unwrap());
             let len = u16::from_be_bytes([*packet.get(i + 8)?, *packet.get(i + 9)?]) as usize;
             let data = packet.get(i + 10..i + 10 + len)?;
             match (kind, len) {
-                (A, 4) => addrs.push(IpAddr::from(<[u8; 4]>::try_from(data).unwrap())),
-                (AAAA, 16) => addrs.push(IpAddr::from(<[u8; 16]>::try_from(data).unwrap())),
+                (A, 4) => addrs.push((<[u8; 4]>::try_from(data).unwrap().into(), ttl)),
+                (AAAA, 16) => addrs.push((<[u8; 16]>::try_from(data).unwrap().into(), ttl)),
                 _ => {}
             }
             i += 10 + len;
@@ -324,11 +359,42 @@ mod tests {
         let ok: IpAddr = "93.184.215.14".parse().unwrap();
         let denied: IpAddr = "192.168.1.1".parse().unwrap();
         assert!(!f.reaches(ok));
-        f.pin(ok);
-        f.pin(denied);
+        f.pin(ok, 0);
+        f.pin(denied, 0);
         assert!(f.reaches(ok));
         // The deny rule wins over the pin.
         assert!(!f.reaches(denied));
+    }
+
+    #[test]
+    fn a_v4_address_mapped_into_v6_is_held_to_the_v4_rules() {
+        let mut f = policy(vec![
+            (true, EgressTarget::Cidr("10.0.0.0/8".into())),
+            (false, EgressTarget::Cidr("10.1.0.0/16".into())),
+        ]);
+        assert!(f.reaches("::ffff:10.2.3.4".parse().unwrap()));
+        assert!(!f.reaches("::ffff:10.1.2.3".parse().unwrap()));
+        f.pin("93.184.215.14".parse().unwrap(), 0);
+        assert!(f.reaches("::ffff:93.184.215.14".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_policy_whose_rules_do_not_read_is_refused_and_denies_everything() {
+        for target in [
+            EgressTarget::Cidr("10.0.0.0/33".into()),
+            EgressTarget::Cidr("10.0.0.0".into()),
+            EgressTarget::Domain(".".into()),
+            EgressTarget::Host("".into()),
+        ] {
+            let policy = EgressPolicy::new()
+                .allow(EgressTarget::Cidr("0.0.0.0/0".into()))
+                .deny(target.clone());
+            assert!(check(&policy).is_err(), "{target:?}");
+            let f = Filter::new(&policy);
+            assert!(!f.reaches("93.184.215.14".parse().unwrap()), "{target:?}");
+        }
+        let fine = EgressPolicy::new().allow(EgressTarget::Cidr("10.0.0.0/8".into()));
+        assert_eq!(check(&fine), Ok(()));
     }
 
     #[test]
@@ -356,7 +422,7 @@ mod tests {
         assert_eq!(query_name(&answer).as_deref(), Some("example.com"));
         assert_eq!(
             answer_addrs(&answer),
-            ["93.184.215.14".parse::<IpAddr>().unwrap()]
+            [("93.184.215.14".parse::<IpAddr>().unwrap(), 3600)]
         );
     }
 

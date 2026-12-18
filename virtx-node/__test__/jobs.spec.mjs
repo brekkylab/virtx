@@ -230,6 +230,16 @@ describe('against virtx-stdio', () => {
     await sandbox.remove()
   })
 
+  test('an egress policy is sent with its rules, and refused without a network', async () => {
+    await alpine(client)
+    const egressPolicy = { rules: [{ effect: 'allow', target: { domain: 'example.com' } }] }
+    const sandbox = await client.createSandbox(ALPINE, { egressPolicy })
+    await sandbox.remove()
+    await assert.rejects(client.createSandbox(ALPINE, { network: false, egressPolicy }), {
+      status: 400,
+    })
+  })
+
   test('a process whose sandbox is removed ends with the reason', async () => {
     await alpine(client)
     const sandbox = await client.createSandbox(ALPINE)

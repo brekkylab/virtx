@@ -111,6 +111,11 @@ impl Egress {
             return None;
         }
         if to.ip() == LAN.nameserver || to.ip() == LAN.nameserver_v6 {
+            // Under a policy, the names it allows are read from UDP queries alone: one over TCP
+            // would reach the resolver past it.
+            if protocol == Protocol::Tcp && self.filter.is_some() {
+                return None;
+            }
             return self.resolver.filter(|_| to.port() == DNS_PORT);
         }
         let outward = || {
@@ -174,6 +179,8 @@ mod tests {
     use super::*;
 
     use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    use virtx_core::{EgressPolicy, EgressTarget};
 
     impl Egress {
         /// Where a TCP connection to `to` goes, as [`route`](Egress::route) says.
@@ -261,6 +268,19 @@ mod tests {
             assert_eq!(egress.tcp(SocketAddr::new(ip, 80)), None, "{ip}");
             assert_eq!(unnamed.tcp(dns), None, "{ip}");
         }
+    }
+
+    /// Under a policy, the nameserver takes no TCP, so no lookup goes past the policy, and an
+    /// address reaches only as the policy lets it.
+    #[test]
+    fn under_a_policy_the_nameserver_takes_no_tcp_and_an_address_goes_as_it_allows() {
+        let policy = EgressPolicy::new().allow(EgressTarget::Ip(PUBLIC.ip()));
+        let held = on().with_filter(Arc::new(Mutex::new(Filter::new(&policy))));
+        for ip in [IpAddr::from(LAN.nameserver), LAN.nameserver_v6.into()] {
+            assert_eq!(held.tcp(SocketAddr::new(ip, 53)), None, "{ip}");
+        }
+        assert_eq!(held.tcp(PUBLIC), Some(PUBLIC));
+        assert_eq!(held.tcp(PUBLIC_V6), None);
     }
 
     /// Without a network, nothing is reached, the nameserver included.

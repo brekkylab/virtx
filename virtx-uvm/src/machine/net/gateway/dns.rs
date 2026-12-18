@@ -171,8 +171,8 @@ impl Dns {
             });
             if let Some(filter) = &self.filter {
                 let mut filter = filter.lock().unwrap();
-                for ip in pins {
-                    filter.pin(ip);
+                for (ip, ttl) in pins {
+                    filter.pin(ip, ttl);
                 }
             }
         }

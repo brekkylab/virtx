@@ -2,7 +2,7 @@
 
 use virtx_core::{
     FileRoot, LogEntry, Sandbox as SandboxInfo, SandboxExecArgs, SandboxExecItem,
-    SandboxJob as SandboxJobInfo, SandboxJobEntry, SandboxResizeArgs, SandboxResources,
+    SandboxJob as SandboxJobInfo, SandboxJobEntry, SandboxResizeArgs,
 };
 
 use crate::{Call, Client, Error, Events, JobEnd, StartedJob, files, job::sealed::Ends};
@@ -38,7 +38,9 @@ impl Sandbox {
         self.info.name.as_deref()
     }
 
-    /// What the server answered about it: its image, whether it runs, and its ports.
+    /// What the server answered about it: its image and the tag it was made by, where its VM
+    /// is ([`SandboxState`](crate::SandboxState)), its size, when it was made, and its ports.
+    /// As it was answered: [`Client::get_sandbox`] asks again.
     pub fn info(&self) -> &SandboxInfo {
         &self.info
     }
@@ -74,9 +76,9 @@ impl Sandbox {
     /// Resize it as `args` says: its vCPUs and memory from its VM's next boot on, and its disk
     /// grown, never shrunk, to as large as its VM next boots with. A VM up and unused is
     /// stopped for its vCPUs or memory to change, and one in use is refused `409`; its disk alone
-    /// stops nothing. Answers its size as it is to be, and whether its VM is up now, the size it
-    /// booted with until then.
-    pub fn resize(&self, args: &SandboxResizeArgs) -> Call<SandboxResources> {
+    /// stops nothing. Answers it as it is to be, with its `state` now: one `Up` is the size it
+    /// booted with until it boots again.
+    pub fn resize(&self, args: &SandboxResizeArgs) -> Call<Sandbox> {
         self.client.resize_sandbox(&self.info.id, args)
     }
 

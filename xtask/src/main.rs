@@ -363,8 +363,9 @@ fn submodules() -> anyhow::Result<Vec<String>> {
 
 /// The options to give git for a `submodule update` of `paths` in `root` to take each from the URL
 /// `.gitmodules` has. `.git/config` keeps the URL a submodule was first set up with, and is left as
-/// it is, since every worktree of the clone shares it. One already checked out fetches from its
-/// own `origin` whatever the options say, so that is set to the URL too.
+/// it is, since every worktree of the clone shares it. Where a submodule has a git directory, the
+/// one its tree names or one left in the root's after the tree is gone, git fetches from that
+/// directory's `origin` whatever the options say, so that is set to the URL too.
 fn submodule_urls(root: &Path, paths: &[&str]) -> anyhow::Result<Vec<String>> {
     let gitmodules = root.join(".gitmodules");
     let gitmodules = gitmodules.to_str().context("the root is not UTF-8")?;
@@ -380,29 +381,49 @@ fn submodule_urls(root: &Path, paths: &[&str]) -> anyhow::Result<Vec<String>> {
         if !paths.contains(&path) {
             continue;
         }
-        let key = format!("{}.url", key.trim_end_matches(".path"));
+        let section = key.strip_suffix(".path").unwrap_or(key);
+        let name = section.strip_prefix("submodule.").unwrap_or(section);
+        let key = format!("{section}.url");
         let url = git(root, &["config", "--file", gitmodules, "--get", &key])?;
         let url = String::from_utf8_lossy(&url).trim().to_string();
         // One with no URL in `.git/config` yet is set up there from `.gitmodules`, by git itself.
-        if configured(root, &key)?.is_some_and(|was| was != url) {
+        if configured(root, &[], &key)?.is_some_and(|was| was != url) {
             options.extend(["-c".to_string(), format!("{key}={url}")]);
         }
         let tree = root.join(path);
-        if tree.join(".git").exists()
-            && configured(&tree, "remote.origin.url")?.is_some_and(|was| was != url)
+        let dir = if tree.join(".git").exists() {
+            git(&tree, &["rev-parse", "--absolute-git-dir"])?
+        } else {
+            git(
+                root,
+                &["rev-parse", "--git-path", &format!("modules/{name}")],
+            )?
+        };
+        // The git directory's config file, read and written as a file: given the directory with
+        // `--git-dir`, git goes to the tree its `core.worktree` names, and stops where that is gone.
+        let config = root
+            .join(String::from_utf8_lossy(&dir).trim())
+            .join("config");
+        let config = config.to_str().context("a git directory is not UTF-8")?;
+        if configured(root, &["--file", config], "remote.origin.url")?.is_some_and(|was| was != url)
         {
-            git(&tree, &["remote", "set-url", "origin", &url])?;
+            git(
+                root,
+                &["config", "--file", config, "remote.origin.url", &url],
+            )?;
         }
     }
     Ok(options)
 }
 
-/// What the git configuration of `dir` has for `key`, if it has it.
-fn configured(dir: &Path, key: &str) -> anyhow::Result<Option<String>> {
+/// What `git config` in `dir`, given `options` such as `--file`, has for `key`, if it has it.
+fn configured(dir: &Path, options: &[&str], key: &str) -> anyhow::Result<Option<String>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["config", "--get", key])
+        .arg("config")
+        .args(options)
+        .args(["--get", key])
         .output()
         .context("running git")?;
     Ok(out
@@ -2385,7 +2406,7 @@ mod tests {
         let root = env::temp_dir().join(format!("virtx-submodule-urls-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         git(&root, &["init", "--quiet"]).unwrap();
-        let listed: String = ["moved", "cloned", "same", "new"]
+        let listed: String = ["moved", "cloned", "left", "same", "new"]
             .map(|name| {
                 format!("[submodule \"{name}\"]\n\tpath = sub/{name}\n\turl = https://new/{name}\n")
             })
@@ -2394,6 +2415,7 @@ mod tests {
         for (name, url) in [
             ("moved", "https://old/moved"),
             ("cloned", "https://old/cloned"),
+            ("left", "https://old/left"),
             ("same", "https://new/same"),
         ] {
             git(&root, &["config", &format!("submodule.{name}.url"), url]).unwrap();
@@ -2402,16 +2424,41 @@ mod tests {
         fs::create_dir_all(&cloned).unwrap();
         git(&cloned, &["init", "--quiet"]).unwrap();
         git(&cloned, &["remote", "add", "origin", "https://old/cloned"]).unwrap();
+        // `left` has a git directory, whose `core.worktree` names a tree that is gone, as git leaves
+        // one once the tree is removed.
+        let left = root.join(".git/modules/left");
+        git(
+            &root,
+            &["init", "--quiet", "--bare", left.to_str().unwrap()],
+        )
+        .unwrap();
+        let left = left.join("config");
+        let left = left.to_str().unwrap();
+        for (key, value) in [
+            ("core.bare", "false"),
+            ("core.worktree", "../../../sub/left"),
+            ("remote.origin.url", "https://old/left"),
+        ] {
+            git(&root, &["config", "--file", left, key, value]).unwrap();
+        }
         let config = fs::read(root.join(".git/config")).unwrap();
 
         let options = submodule_urls(&root, &["sub/moved", "sub/same", "sub/new"]).unwrap();
         assert_eq!(options, ["-c", "submodule.moved.url=https://new/moved"]);
-        let origin = || configured(&cloned, "remote.origin.url").unwrap().unwrap();
-        assert_eq!(origin(), "https://old/cloned");
+        let origin = |dir: &Path, options: &[&str]| {
+            configured(dir, options, "remote.origin.url")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(origin(&cloned, &[]), "https://old/cloned");
 
         let options = submodule_urls(&root, &["sub/cloned"]).unwrap();
         assert_eq!(options, ["-c", "submodule.cloned.url=https://new/cloned"]);
-        assert_eq!(origin(), "https://new/cloned");
+        assert_eq!(origin(&cloned, &[]), "https://new/cloned");
+
+        let options = submodule_urls(&root, &["sub/left"]).unwrap();
+        assert_eq!(options, ["-c", "submodule.left.url=https://new/left"]);
+        assert_eq!(origin(&root, &["--file", left]), "https://new/left");
 
         assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
         fs::remove_dir_all(&root).unwrap();

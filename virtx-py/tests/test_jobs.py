@@ -1,4 +1,4 @@
-"""Images, volumes and their mounts, sandboxes, and the jobs of images and sandboxes,
+"""Images, volumes and their sources, sandboxes, and the jobs of images and sandboxes,
 against the fixture's ``virtx-stdio``, and its ``virtx-server-tcp`` where a port is forwarded."""
 
 import asyncio
@@ -26,11 +26,11 @@ from virtx import (
     SandboxJobKind,
     SandboxPort,
     SandboxResources,
-    SandboxVolume,
     Stderr,
     Stdout,
     VirtxError,
     Volume,
+    VolumeMount,
 )
 from virtx.image import image_job_entry
 from virtx.sandbox import sandbox_job_entry
@@ -53,19 +53,19 @@ async def test_a_sandbox_runs_a_command_whose_log_ends_with_its_code(client: Cli
     sandbox = await client.create_sandbox(
         ALPINE,
         disk_gib=4,
-        volumes=[SandboxVolume(volume, "/data", readonly=True), SandboxVolume(None, "/scratch")],
+        volumes=[VolumeMount("/data", volume, readonly=True), VolumeMount("/scratch")],
         ports=[8000, PortSpec(5173, label="dev server")],
         abins=["index"],
     )
     assert sandbox.running
     assert sandbox.abins == ["index"]
     assert [(p.port, p.label) for p in sandbox.ports] == [(8000, None), (5173, "dev server")]
-    assert SandboxVolume(volume, "/data").to_dict() == {
+    assert VolumeMount("/data", volume).to_dict() == {
         "volume": volume.name,
         "path": "/data",
         "readonly": False,
     }
-    assert SandboxVolume(None, "/scratch").to_dict() == {"path": "/scratch", "readonly": False}
+    assert VolumeMount("/scratch").to_dict() == {"path": "/scratch", "readonly": False}
     got = await client.get_sandbox(sandbox.id)
     assert got.id == sandbox.id and got.abins == ["index"]
     # Over stdio each port's loopback address, made or asked for again.

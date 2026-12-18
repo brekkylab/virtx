@@ -8,7 +8,7 @@ from virtx import (
     Files,
     GdriveSource,
     Metadata,
-    MountType,
+    SourceType,
     VirtxError,
 )
 
@@ -74,7 +74,7 @@ async def test_a_sandbox_s_files_answer_every_call(client: Client) -> None:
     await sandbox.remove()
 
 
-async def test_a_volume_carries_its_client_to_its_files_and_mounts(client: Client) -> None:
+async def test_a_volume_carries_its_client_to_its_files_and_sources(client: Client) -> None:
     name = unique("carried")
     volume = await client.create_volume(name)
     assert (volume.name, volume.size) == (name, 0)
@@ -91,11 +91,11 @@ async def test_a_volume_carries_its_client_to_its_files_and_mounts(client: Clien
     assert await got.read_text("in/b.txt") == "hello"
     assert name in [item.name for item in await client.list_volume()]
 
-    mount = await volume.mount("drive", GdriveSource("id", "secret", "token"))
-    assert (mount.path, mount.mount_type) == ("drive", MountType.GDRIVE)
-    assert await got.mounts() == [mount]
-    await volume.unmount("drive")
-    assert await got.mounts() == []
+    source = await volume.add_source("drive", GdriveSource("id", "secret", "token"))
+    assert (source.path, source.source_type) == ("drive", SourceType.GDRIVE)
+    assert await got.sources() == [source]
+    await volume.remove_source("drive")
+    assert await got.sources() == []
 
     await volume.remove()
     with pytest.raises(VirtxError) as refused:

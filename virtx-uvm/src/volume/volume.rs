@@ -1,12 +1,11 @@
-//! A volume: storage kept by name apart from any machine, with remote stores mounted at paths
-//! in it.
+//! A volume: storage kept by name apart from any machine, with remote sources at paths in it.
 //!
 //! # Layout
 //!
 //! ```text
 //! <root>/
 //!   volume/<name>/files/        what the volume holds, and what a machine shares
-//!   volume/<name>/mounts.json   its mounts, credentials and all: readable by this user alone
+//!   volume/<name>/mounts.json   its sources, credentials and all: readable by this user alone
 //!   volume/<name>/lock          what a machine that mounts it, or a removal of it, holds
 //!   volume/<name>/writing       what a conditional write over the files API holds as it lands
 //! ```
@@ -17,7 +16,7 @@
 //! On top of that a symbolic link is left out of a listing, and a path to or through one is
 //! refused as if nothing were there.
 //!
-//! A path under one of the volume's mounts is the mount's [`Remote`]'s instead. The
+//! A path under one of the volume's sources is the source's [`Remote`]'s instead. The
 //! stores take no changes, so only reads reach one, and a copy out of one into the volume.
 
 use std::fs::{self, File};
@@ -27,7 +26,7 @@ use std::sync::Arc;
 
 use cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
-use virtx_core::MountSource;
+use virtx_core::RemoteSource;
 
 use super::{Dirent, DirentKind, Remote, Stat};
 use crate::lock::Locked;
@@ -43,8 +42,8 @@ pub enum Error {
     #[error("a volume named {0} is already here")]
     AlreadyExists(String),
 
-    #[error("a mount is at {0} already")]
-    MountExists(String),
+    #[error("a source is at {0} already")]
+    SourceExists(String),
 
     #[error("volume {0} is mounted by a machine or being removed")]
     InUse(String),
@@ -56,22 +55,22 @@ pub enum Error {
     InvalidPath(String),
 
     /// A request a volume cannot take as asked: one on its root, one that would copy a tree
-    /// into itself, or a change to or over a mount.
+    /// into itself, or a change to or over a source.
     #[error("{0}")]
     Refused(String),
 
-    #[error("no mount in {volume} is at {path}")]
-    NoMount { volume: String, path: String },
+    #[error("no source in {volume} is at {path}")]
+    NoSource { volume: String, path: String },
 
-    /// A mount's source that its store could not be made from.
-    #[error("making the mount's store: {0}")]
+    /// A source that its store could not be made from.
+    #[error("making the source's store: {0}")]
     Source(String),
 
     #[error("reading {0}: {1}")]
     Origins(&'static str, #[source] serde_json::Error),
 
     /// A filesystem operation, on the volume's own files or a store's. `source.kind()` says
-    /// whether it was nothing there, something already there, a mount taking no changes...
+    /// whether it was nothing there, something already there, a source taking no changes...
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -185,21 +184,21 @@ impl Store {
     }
 }
 
-/// A volume, opened: its files' root, and the mounts in it.
+/// A volume, opened: its files' root, and the sources in it.
 pub struct Volume {
     name: String,
     /// Its own directory: `files/`, `mounts.json`, the lock and `writing`.
     dir: PathBuf,
     root: Dir,
-    mounts: Vec<Mount>,
+    sources: Vec<Source>,
 }
 
-/// One remote store shown at a path in a volume, as `mounts.json` keeps it.
+/// One remote source shown at a path in a volume, as `mounts.json` keeps it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Mount {
+pub struct Source {
     /// Where it is in the volume: relative and `/`-separated.
     pub path: String,
-    pub source: MountSource,
+    pub source: RemoteSource,
 }
 
 /// A volume held by a sandbox or a machine that mounts it, beside any other, and against its
@@ -207,7 +206,7 @@ pub struct Mount {
 #[derive(Debug)]
 pub struct Hold(#[allow(dead_code)] Locked);
 
-/// A path in a volume, as it falls with respect to the volume's mounts.
+/// A path in a volume, as it falls with respect to the volume's sources.
 enum Place {
     /// In the volume's own files.
     Local,
@@ -229,7 +228,7 @@ impl Volume {
             _ => Error::io(format!("opening {}", at.display()), e),
         })?;
         let table = dir.join("mounts.json");
-        let mounts = match fs::read(&table) {
+        let sources = match fs::read(&table) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
                 Error::io(format!("reading {}", table.display()), io::Error::other(e))
             })?,
@@ -240,7 +239,7 @@ impl Volume {
             name,
             dir,
             root,
-            mounts,
+            sources,
         })
     }
 
@@ -263,8 +262,8 @@ impl Volume {
         size_of(&self.files())
     }
 
-    pub fn mounts(&self) -> &[Mount] {
-        &self.mounts
+    pub fn sources(&self) -> &[Source] {
+        &self.sources
     }
 
     /// Hold it for a sandbox or a machine that mounts it. Refused while it is being removed.
@@ -295,26 +294,26 @@ impl Volume {
     }
 
     /// Show `source` at `path`, a directory made for it that must not be there yet.
-    pub fn mount(&mut self, path: String, source: MountSource) -> Result<()> {
+    pub fn add_source(&mut self, path: String, source: RemoteSource) -> Result<()> {
         let at = relative(&path)?;
         if at.as_os_str().is_empty() {
             return Err(Error::Refused(
-                "a mount cannot be at the volume's root".into(),
+                "a source cannot be at the volume's root".into(),
             ));
         }
-        let clash = self.mounts.iter().find(|mount| {
+        let clash = self.sources.iter().find(|mount| {
             relative(&mount.path)
                 .is_ok_and(|other| at.starts_with(&other) || other.starts_with(&at))
         });
-        // At the very path, it is the mount there; inside or over it, a path no mount can be at.
+        // At the very path, it is the source there; inside or over it, a path no source can be at.
         if let Some(clash) =
             clash.filter(|clash| relative(&clash.path).is_ok_and(|other| other == at))
         {
-            return Err(Error::MountExists(clash.path.clone()));
+            return Err(Error::SourceExists(clash.path.clone()));
         }
         if let Some(clash) = clash {
             return Err(Error::Refused(format!(
-                "{path} would be inside or over the mount at {}",
+                "{path} would be inside or over the source at {}",
                 clash.path
             )));
         }
@@ -327,18 +326,18 @@ impl Volume {
                 .create_dir(&at)
                 .map_err(|e| self.failed(e, &path))?,
         }
-        self.mounts.push(Mount { path, source });
+        self.sources.push(Source { path, source });
         self.keep()
     }
 
-    /// Take away the mount at `path`, and the directory it was shown in if that is empty.
-    pub fn unmount(&mut self, path: &str) -> Result<()> {
+    /// Take away the source at `path`, and the directory it was shown in if that is empty.
+    pub fn remove_source(&mut self, path: &str) -> Result<()> {
         let at = relative(path)?;
-        let before = self.mounts.len();
-        self.mounts
+        let before = self.sources.len();
+        self.sources
             .retain(|mount| relative(&mount.path).map_or(true, |other| other != at));
-        if self.mounts.len() == before {
-            return Err(Error::NoMount {
+        if self.sources.len() == before {
+            return Err(Error::NoSource {
                 volume: self.name.clone(),
                 path: path.to_owned(),
             });
@@ -518,9 +517,9 @@ impl Volume {
         Ok(())
     }
 
-    /// Where `at` falls among the mounts.
+    /// Where `at` falls among the sources.
     fn place(&self, at: &Path) -> Result<Place> {
-        for mount in &self.mounts {
+        for mount in &self.sources {
             let mounted = relative(&mount.path)?;
             if let Ok(rest) = at.strip_prefix(&mounted) {
                 // The source is in the key, so a mount made again at the same path, here or
@@ -563,37 +562,37 @@ impl Volume {
         true
     }
 
-    /// Refused unless `at` is in the volume's own files: a mount takes no changes.
+    /// Refused unless `at` is in the volume's own files: a source takes no changes.
     fn local(&self, at: &Path) -> io::Result<()> {
         let mounted = self
-            .mounts
+            .sources
             .iter()
             .any(|mount| relative(&mount.path).is_ok_and(|m| at.starts_with(m)));
         match mounted {
             true => Err(io::Error::new(
                 io::ErrorKind::ReadOnlyFilesystem,
-                "a mount takes no changes",
+                "a source takes no changes",
             )),
             false => Ok(()),
         }
     }
 
-    /// Refused when `at` is or holds a mount, which a change to it would leave behind.
+    /// Refused when `at` is or holds a source, which a change to it would leave behind.
     fn unmounted(&self, at: &Path, path: &str) -> Result<()> {
         let below = self
-            .mounts
+            .sources
             .iter()
             .find(|mount| relative(&mount.path).is_ok_and(|m| m.starts_with(at)));
         match below {
             Some(mount) => Err(Error::Refused(format!(
-                "{path} is or holds the mount at {}; unmount it first",
+                "{path} is or holds the source at {}; remove it first",
                 mount.path
             ))),
             None => Ok(()),
         }
     }
 
-    /// Write the mounts readable by this user alone, beside their name, and move them under it
+    /// Write the sources readable by this user alone, beside their name, and move them under it
     /// once whole.
     fn keep(&self) -> Result<()> {
         let at = self.dir.join("mounts.json");
@@ -605,7 +604,7 @@ impl Volume {
                     use std::os::unix::fs::PermissionsExt as _;
                     file.set_permissions(fs::Permissions::from_mode(0o600))?;
                 }
-                serde_json::to_writer(file, &self.mounts).map_err(io::Error::other)
+                serde_json::to_writer(file, &self.sources).map_err(io::Error::other)
             })
             .and_then(|()| fs::rename(&part, &at));
         if written.is_err() {
@@ -973,10 +972,10 @@ mod tests {
         volume.create_dir("real", false).unwrap();
         volume.write("real/f", b"f", None).unwrap();
         std::os::unix::fs::symlink("real", volume.files().join("link")).unwrap();
-        let notion = MountSource::Notion {
+        let notion = RemoteSource::Notion {
             api_key: "k".into(),
         };
-        volume.mount("notes".into(), notion).unwrap();
+        volume.add_source("notes".into(), notion).unwrap();
 
         for path in ["", "real", "real/f", "real/none", "none/f"] {
             assert!(volume.answers(path), "{path}");
@@ -995,16 +994,16 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_at_a_path_a_mount_is_at_is_one_there_and_inside_one_is_refused() {
+    fn a_source_at_a_path_a_source_is_at_is_one_there_and_inside_one_is_refused() {
         let scratch = Scratch::new("mounts");
         let mut volume = scratch.0.create("v").unwrap();
-        let notion = || MountSource::Notion {
+        let notion = || RemoteSource::Notion {
             api_key: "k".into(),
         };
-        volume.mount("notes".into(), notion()).unwrap();
-        let again = volume.mount("notes".into(), notion());
-        assert!(matches!(again, Err(Error::MountExists(_))), "{again:?}");
-        let inside = volume.mount("notes/deeper".into(), notion());
+        volume.add_source("notes".into(), notion()).unwrap();
+        let again = volume.add_source("notes".into(), notion());
+        assert!(matches!(again, Err(Error::SourceExists(_))), "{again:?}");
+        let inside = volume.add_source("notes/deeper".into(), notion());
         assert!(matches!(inside, Err(Error::Refused(_))), "{inside:?}");
     }
 }

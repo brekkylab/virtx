@@ -17,12 +17,12 @@ use virtx_core::{
     FileWriteArgs, ImageBuildArgs, ImageDownloadArgs, ImageDownloadOutput,
     ImageJob as ImageJobInfo, ImageJobEntry, ImageListOutputItem, ImagePruneOutput, ImagePullArgs,
     ImagePushArgs, ImageRemoveArgs, ImageTagArgs, ImageUntagArgs, ImageUploadArgs,
-    ImageUploadOutput, LogEntry, Metadata, MountSource, Package as PackageInfo, PackagePutArgs,
+    ImageUploadOutput, LogEntry, Metadata, Package as PackageInfo, PackagePutArgs,
     PackageSandboxCreateArgs, ProjectCreateArgs, ProjectListOutputItem as ProjectInfo,
-    ProjectMemberListOutputItem as ProjectMemberInfo, Recipe, RegistryAuth, Role,
+    ProjectMemberListOutputItem as ProjectMemberInfo, Recipe, RegistryAuth, RemoteSource, Role,
     Sandbox as SandboxInfo, SandboxCreateArgs, SandboxExecArgs, SandboxExecItem,
     SandboxJob as SandboxJobInfo, SandboxJobEntry, SandboxResizeArgs, SandboxResources,
-    VolumeCreateArgs, VolumeListOutputItem as VolumeInfo, VolumeMountListOutputItem,
+    VolumeCreateArgs, VolumeListOutputItem as VolumeInfo, VolumeSource,
 };
 
 use crate::{
@@ -511,34 +511,31 @@ impl Client {
         self.call(self.api.virtx_client_remove_volume, args)
     }
 
-    /// The mounts in `volume`, without their credentials.
-    pub(crate) fn list_volume_mount(
-        &self,
-        volume: impl AsRef<str>,
-    ) -> Call<Vec<VolumeMountListOutputItem>> {
+    /// The sources in `volume`, without their credentials.
+    pub(crate) fn list_volume_source(&self, volume: impl AsRef<str>) -> Call<Vec<VolumeSource>> {
         let args = json!({ "volume": volume.as_ref() });
-        self.call(self.api.virtx_client_list_volume_mount, args)
+        self.call(self.api.virtx_client_list_volume_source, args)
     }
 
-    /// Mount `source` at `path` in `volume`, a directory the mount creates.
-    pub(crate) fn create_volume_mount(
+    /// Add `source` at `path` in `volume`, a directory the source creates.
+    pub(crate) fn create_volume_source(
         &self,
         volume: impl AsRef<str>,
         path: impl AsRef<str>,
-        source: MountSource,
-    ) -> Call<VolumeMountListOutputItem> {
+        source: RemoteSource,
+    ) -> Call<VolumeSource> {
         let args = json!({ "volume": volume.as_ref(), "path": path.as_ref(), "source": source });
-        self.call(self.api.virtx_client_create_volume_mount, args)
+        self.call(self.api.virtx_client_create_volume_source, args)
     }
 
-    /// Take away the mount at `path` in `volume`, leaving its source as it is.
-    pub(crate) fn remove_volume_mount(
+    /// Take away the source at `path` in `volume`, leaving what it reaches as it is.
+    pub(crate) fn remove_volume_source(
         &self,
         volume: impl AsRef<str>,
         path: impl AsRef<str>,
     ) -> Call<()> {
         let args = json!({ "volume": volume.as_ref(), "path": path.as_ref() });
-        self.call(self.api.virtx_client_remove_volume_mount, args)
+        self.call(self.api.virtx_client_remove_volume_source, args)
     }
 
     /// What is at `path` in `root`, a path relative to its root as `dir/file.txt`.

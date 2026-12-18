@@ -630,52 +630,52 @@ pub unsafe extern "C" fn virtx_client_remove_volume(
     unsafe { call(client, "remove_volume", args, args_len, &[]) }
 }
 
-/// Given `{"volume": "..."}`, answers with the volume's mounts, as
-/// `[{"path": "...", "mount_type": "notion" or "gdrive" or "onedrive"}, ...]`.
+/// Given `{"volume": "..."}`, answers with the volume's sources, as
+/// `[{"path": "...", "source_type": "notion" or "gdrive" or "onedrive"}, ...]`.
 ///
 /// # Safety
 ///
 /// As `virtx_client_build_image`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_list_volume_mount(
+pub unsafe extern "C" fn virtx_client_list_volume_source(
     client: *mut VirtxClient,
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    unsafe { call(client, "list_volume_mount", args, args_len, &[]) }
+    unsafe { call(client, "list_volume_source", args, args_len, &[]) }
 }
 
 /// Given `{"volume": "...", "path": "...", "source": {...}}`, the source as
 /// `{"type": "notion", "api_key": "..."}`,
 /// `{"type": "gdrive", "client_id": "...", "client_secret": "...", "refresh_token": "..."}`
 /// or `{"type": "onedrive", "client_id": "...", "refresh_token": "..."}` (and
-/// `"client_secret"` if it has one), mounts it. Answers with the mount, as
-/// `virtx_client_list_volume_mount` answers each.
+/// `"client_secret"` if it has one), adds it. Answers with the source, as
+/// `virtx_client_list_volume_source` answers each.
 ///
 /// # Safety
 ///
 /// As `virtx_client_build_image`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_create_volume_mount(
+pub unsafe extern "C" fn virtx_client_create_volume_source(
     client: *mut VirtxClient,
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    unsafe { call(client, "create_volume_mount", args, args_len, &[]) }
+    unsafe { call(client, "create_volume_source", args, args_len, &[]) }
 }
 
-/// Given `{"volume": "...", "path": "..."}`, takes the mount away. Answers with `null`.
+/// Given `{"volume": "...", "path": "..."}`, takes the source away. Answers with `null`.
 ///
 /// # Safety
 ///
 /// As `virtx_client_build_image`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_remove_volume_mount(
+pub unsafe extern "C" fn virtx_client_remove_volume_source(
     client: *mut VirtxClient,
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    unsafe { call(client, "remove_volume_mount", args, args_len, &[]) }
+    unsafe { call(client, "remove_volume_source", args, args_len, &[]) }
 }
 
 /// The files of a volume or a sandbox: what is at `path`, given

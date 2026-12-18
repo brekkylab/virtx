@@ -4,7 +4,7 @@ use std::{env, future, pin::Pin};
 
 use futures_core::Stream;
 use virtx::{
-    ImageJobEnd, ImageJobEntry, ImageJobKind, ImageName, MountSource, Recipe, RegistryAuth,
+    ImageJobEnd, ImageJobEntry, ImageJobKind, ImageName, Recipe, RegistryAuth, RemoteSource,
     SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJobEnd, SandboxJobEndReason,
     SandboxJobEntry, SandboxResizeArgs, SandboxResources, Source, Step,
 };
@@ -408,19 +408,19 @@ fn a_push_that_fails_ends_its_log_and_complete_with_its_error_and_shows_no_crede
 }
 
 #[test]
-fn a_mount_at_a_path_taken_is_refused() {
+fn a_source_at_a_path_taken_is_refused() {
     let client = common::client();
     let volume = client
-        .create_volume(Some(&common::unique("mounted")))
+        .create_volume(Some(&common::unique("sourced")))
         .wait()
         .unwrap();
-    let source = || MountSource::Notion {
+    let source = || RemoteSource::Notion {
         api_key: "secret".into(),
     };
-    volume.mount("notion", source()).wait().unwrap();
-    let again = volume.mount("notion", source()).wait().unwrap_err();
-    volume.unmount("notion").wait().unwrap();
-    assert!(volume.mounts().wait().unwrap().is_empty());
+    volume.add_source("notion", source()).wait().unwrap();
+    let again = volume.add_source("notion", source()).wait().unwrap_err();
+    volume.remove_source("notion").wait().unwrap();
+    assert!(volume.sources().wait().unwrap().is_empty());
     volume.remove().wait().unwrap();
     assert_eq!(again.status(), Some(409), "{again}");
 }

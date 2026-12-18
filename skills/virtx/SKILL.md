@@ -37,14 +37,14 @@ digest = await client.build_image(Recipe("alpine:latest").run("apk add --no-cach
 ## 3. Make the sandbox, with what it may keep
 
 ```python
-sandbox = await client.create_sandbox("jq:latest", volumes=[SandboxVolume(volume="data", path="/data")])
+sandbox = await client.create_sandbox("jq:latest", volumes=[VolumeMount("/data", volume="data")])
 ```
 
 | The task needs | At `create_sandbox` |
 |---|---|
-| files it shares with the host or later sandboxes | a volume, made with `create_volume`, in `volumes` as `SandboxVolume(volume, path, readonly)`, the `Volume` or its name |
+| files it shares with the host or later sandboxes | a volume, made with `create_volume`, in `volumes` as `VolumeMount(path, volume, readonly)`, the `Volume` or its name |
 | files it must not change | the same, with `readonly=True` |
-| Docker's storage, or an overlay mount of its own | an anonymous volume at its path, `SandboxVolume(None, "/var/lib/docker")` in `volumes`: empty at first, removed with the sandbox |
+| Docker's storage, or an overlay mount of its own | an anonymous volume at its path, `VolumeMount("/var/lib/docker")` in `volumes`: empty at first, removed with the sandbox |
 | room to install more than 2 GiB over its image | `disk_gib=8`, or as much as it needs |
 | what it installs kept for the next sandbox | an image with it installed, built with `build_image`, as the image each sandbox is made of |
 | a server in it reached from here | `ports=[8000]`, then `await PortForwarder.open(sandbox, 8000)`, reached at its `local`; a connection closed at once usually means nothing listens there yet; `forwarder.last_error` and a warning of the `virtx` logger say what the server answered, and `last_error` is `None` again once a connection gets a byte back |

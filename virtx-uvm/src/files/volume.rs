@@ -93,8 +93,8 @@ pub(super) fn meta(stat: &Stat) -> Meta {
 /// will not take is `PermissionDenied`, `403`.
 pub(super) fn failed(e: Error) -> io::Error {
     let kind = match &e {
-        Error::Unknown(_) | Error::NoMount { .. } => io::ErrorKind::NotFound,
-        Error::AlreadyExists(_) | Error::MountExists(_) => io::ErrorKind::AlreadyExists,
+        Error::Unknown(_) | Error::NoSource { .. } => io::ErrorKind::NotFound,
+        Error::AlreadyExists(_) | Error::SourceExists(_) => io::ErrorKind::AlreadyExists,
         Error::InvalidName(_) | Error::InvalidPath(_) | Error::Refused(_) | Error::InUse(_) => {
             io::ErrorKind::PermissionDenied
         }

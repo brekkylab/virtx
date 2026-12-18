@@ -59,7 +59,7 @@ pub struct MachineConfig {
 
     /// The volumes the guest sees, in the order they are mounted.
     #[serde(default)]
-    pub volumes: Vec<VolumeMount>,
+    pub volumes: Vec<MachineVolume>,
 
     /// The directory the guest sees at `/abin`, read-only: programs, and their `SKILL.md` under
     /// `skills/`. `None` is no `/abin`.
@@ -250,7 +250,7 @@ pub struct MachineSpec {
 /// mounts' credentials stay in its `mounts.json` and out of the config; or an anonymous one,
 /// kept on the machine's upper disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VolumeMount {
+pub struct MachineVolume {
     /// Its own directory, as [`Volume::path`](crate::Volume::path) answers it. `None` is an
     /// anonymous volume: a directory of the upper disk outside the overlay, named there by
     /// [`at`](Self::at), so each boot over the disk finds what the last left in it.
@@ -1046,12 +1046,12 @@ mod tests {
                 outward: None,
             },
             volumes: vec![
-                VolumeMount {
+                MachineVolume {
                     path: Some(PathBuf::from("/store/volume/data")),
                     at: "/data".to_string(),
                     read_only: true,
                 },
-                VolumeMount {
+                MachineVolume {
                     path: None,
                     at: "/var/lib/docker".to_string(),
                     read_only: false,

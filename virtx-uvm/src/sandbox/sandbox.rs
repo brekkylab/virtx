@@ -25,8 +25,8 @@ use super::{Error, Job};
 use crate::backend::{Backing, Held, Stored, Wanted};
 use crate::machine::wire::{CtrlResp, Taken};
 use crate::{
-    Digest, ImageHold, ImageStore, ImageStoreError, Machine, MachineConfig, MachineSpec, Ports,
-    Reference, Room, SandboxDisk, VolumeHold, VolumeMount, VolumeStore,
+    Digest, ImageHold, ImageStore, ImageStoreError, Machine, MachineConfig, MachineSpec,
+    MachineVolume, Ports, Reference, Room, SandboxDisk, VolumeHold, VolumeStore,
 };
 
 /// A machine's size where a sandbox leaves it to the server.
@@ -589,7 +589,7 @@ impl Sandbox {
                     }
                     None => None,
                 };
-                Ok(VolumeMount {
+                Ok(MachineVolume {
                     path,
                     at: asked.path.clone(),
                     read_only: asked.readonly,

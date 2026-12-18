@@ -1,4 +1,4 @@
-// Images, volumes and their mounts, sandboxes, and the jobs of images and sandboxes,
+// Images, volumes and their sources, sandboxes, and the jobs of images and sandboxes,
 // against the fixture's `virtx-stdio`, and its `virtx-server-tcp` where a port is forwarded.
 
 import assert from 'node:assert/strict'

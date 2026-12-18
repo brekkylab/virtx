@@ -44,7 +44,7 @@ def test_an_image_is_named_by_its_spelling() -> None:
     assert virtx.image_name("sha256:0") == virtx.ImageTag("sha256:0")
 
 
-def test_a_mount_source_keeps_its_credentials_out_of_its_repr() -> None:
+def test_a_remote_source_keeps_its_credentials_out_of_its_repr() -> None:
     source = virtx.GdriveSource("id", "secret", "token")
     assert source.to_dict() == {
         "type": "gdrive",

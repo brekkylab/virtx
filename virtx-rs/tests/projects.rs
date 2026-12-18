@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use virtx::{Auth, Client, Files, Role, SandboxCreateArgs, SandboxVolume};
+use virtx::{Auth, Client, Files, Role, SandboxCreateArgs, VolumeMount};
 
 mod common;
 
@@ -210,7 +210,7 @@ fn members_share_a_project_and_no_one_else_reaches_it(served: &Served) {
 
     // A sandbox one member boots is the other's to see, to run in, and to remove.
     let args = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some(name.clone()),
             path: "/data".into(),
             readonly: false,

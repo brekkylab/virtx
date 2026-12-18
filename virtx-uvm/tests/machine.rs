@@ -2512,6 +2512,7 @@ async fn built_in(
         gpu_memory_mib: None,
         network: false,
         outward: None,
+        egress_policy: None,
     };
     let mut said = Vec::new();
     let step = Step::run(command);
@@ -2759,6 +2760,7 @@ async fn a_build_s_machine_takes_no_snapshot(home: Home) {
         gpu_memory_mib: None,
         network: false,
         outward: None,
+        egress_policy: None,
     };
     let started = std::time::SystemTime::now();
     let step = virtx_core::Step::Run("echo built > /built".into());
@@ -3174,6 +3176,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
             gpu_memory_mib: None,
             network: false,
             outward: None,
+            egress_policy: None,
         },
         volumes: vec![VolumeMount {
             path: volume.path().to_path_buf(),

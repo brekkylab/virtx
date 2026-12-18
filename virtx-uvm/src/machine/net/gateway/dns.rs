@@ -3,14 +3,16 @@
 //! from with the query's ID -- one host socket for every lookup, however many ports they are
 //! sent from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use polling::{Event, Poller};
 
+use super::filter::{self, Filter};
 use super::flow::EndpointPair;
 use super::link::Link;
 
@@ -36,12 +38,23 @@ pub(super) struct Dns {
     /// What the poller has been asked to report, and not yet reported.
     armed: bool,
     ready: bool,
+    /// The sandbox's egress policy, where there is one: a name it does not allow resolves to
+    /// nothing, and an allowed name's addresses are pinned on it for its egress to reach.
+    filter: Option<Arc<Mutex<Filter>>>,
+    /// The answers held for the guest for names the policy denied, each to go back as the link
+    /// takes it.
+    denied: VecDeque<(EndpointPair, Box<[u8]>)>,
 }
 
 impl Dns {
     /// Queries sent on to `resolver`, its socket waited on by `poller` under `key`. A resolver
     /// this host cannot send to gets none.
-    pub(super) fn new(poller: &Poller, key: usize, resolver: Option<SocketAddr>) -> Dns {
+    pub(super) fn new(
+        poller: &Poller,
+        key: usize,
+        resolver: Option<SocketAddr>,
+        filter: Option<Arc<Mutex<Filter>>>,
+    ) -> Dns {
         let open = |at: SocketAddr| -> io::Result<UdpSocket> {
             let any: SocketAddr = match at {
                 SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -63,12 +76,28 @@ impl Dns {
             buf: vec![0; u16::MAX as usize].into_boxed_slice(),
             armed: false,
             ready: false,
+            filter,
+            denied: VecDeque::new(),
         }
     }
 
     /// Send on `query`, which the guest sent between `ends`. One too short to carry an ID, or
     /// past [`MAX_PENDING`], is dropped.
     pub(super) fn query(&mut self, ends: EndpointPair, query: &[u8]) {
+        // Where there is a policy, a name it does not allow resolves to nothing: the query is not
+        // sent on, and the guest hears back that the name does not exist.
+        if let Some(filter) = &self.filter {
+            let allowed = filter::query_name(query)
+                .is_some_and(|name| filter.lock().unwrap().resolves(&name));
+            if !allowed {
+                if self.denied.len() < MAX_PENDING
+                    && let Some(answer) = filter::nxdomain(query)
+                {
+                    self.denied.push_back((ends, answer.into_boxed_slice()));
+                }
+                return;
+            }
+        }
         let Some(host) = &self.host else {
             return;
         };
@@ -100,6 +129,17 @@ impl Dns {
     /// Carry each answer the socket has to the guest, if it was reported, while the link will
     /// take more; and wait on it while the link will.
     pub(super) fn pump(&mut self, poller: &Poller, link: &mut Link) {
+        // The answers held for denied names first, each to the guest as the link takes it.
+        while !link.full() {
+            let Some((ends, answer)) = self.denied.pop_front() else {
+                break;
+            };
+            let n = answer.len();
+            link.datagram(ends.1, ends.0, |payload| {
+                payload.get_mut(..n)?.copy_from_slice(&answer);
+                Some(n)
+            });
+        }
         let Some(host) = &self.host else {
             return;
         };
@@ -119,10 +159,22 @@ impl Dns {
             };
             self.buf[..2].copy_from_slice(&own.to_be_bytes());
             let answer = &self.buf[..n];
+            // The addresses an allowed name resolved to are pinned, so the egress reaches them.
+            let pins = self
+                .filter
+                .as_ref()
+                .map(|_| filter::answer_addrs(answer))
+                .unwrap_or_default();
             link.datagram(ends.1, ends.0, |payload| {
                 payload.get_mut(..n)?.copy_from_slice(answer);
                 Some(n)
             });
+            if let Some(filter) = &self.filter {
+                let mut filter = filter.lock().unwrap();
+                for ip in pins {
+                    filter.pin(ip);
+                }
+            }
         }
         self.ready = false;
         let read = !link.full();

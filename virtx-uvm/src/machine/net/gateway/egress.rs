@@ -16,8 +16,9 @@
 //! dropped.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use super::filter::Filter;
 use super::{LAN, resolver};
 use crate::machine::ClientRelay;
 use crate::outward::{Flow, Outward, Protocol};
@@ -35,6 +36,10 @@ pub(super) struct Egress {
     /// The embedder's say on each flow to the internet, and what it was given for this
     /// machine.
     pub(super) outward: Option<(Arc<dyn Outward>, serde_json::Value)>,
+    /// The sandbox's egress policy, enforced here on each flow's address and shared with the
+    /// resolver, which pins what an allowed name resolves to. `None` leaves the network
+    /// unfiltered.
+    pub(super) filter: Option<Arc<Mutex<Filter>>>,
 }
 
 /// Where a guest's TCP connection goes on this host, and what is sent there first.
@@ -57,6 +62,7 @@ impl Egress {
             resolver: resolver.map(|ip| SocketAddr::new(ip.into(), DNS_PORT)),
             client,
             outward: None,
+            filter: None,
         }
     }
 
@@ -68,6 +74,17 @@ impl Egress {
     ) -> Egress {
         self.outward = Some((outward, given));
         self
+    }
+
+    /// Each flow to the internet held to `filter`, the sandbox's egress policy, as well.
+    pub(super) fn with_filter(mut self, filter: Arc<Mutex<Filter>>) -> Egress {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// Whether the policy, where there is one, lets a flow reach `ip`.
+    fn passes(&self, ip: IpAddr) -> bool {
+        (self.filter.as_ref()).is_none_or(|filter| filter.lock().unwrap().reaches(ip))
     }
 
     /// Where a TCP connection the guest opened to `to` goes on this host, or `None` for
@@ -100,7 +117,7 @@ impl Egress {
             (self.outward.as_ref())
                 .is_none_or(|(outward, given)| outward.outward(given, &Flow::new(to, protocol)))
         };
-        (routed(to.ip()) && outward()).then_some(to)
+        (routed(to.ip()) && self.passes(to.ip()) && outward()).then_some(to)
     }
 }
 
@@ -180,6 +197,7 @@ mod tests {
             resolver: Some(SocketAddr::new(Ipv4Addr::new(192, 168, 1, 1).into(), 53)),
             client: None,
             outward: None,
+            filter: None,
         }
     }
 

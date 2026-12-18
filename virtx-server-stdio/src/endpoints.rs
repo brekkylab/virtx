@@ -684,6 +684,7 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
                         gpu_memory_mib: None,
                         network: true,
                         outward: None,
+                        egress_policy: None,
                     },
                     &mut report,
                 )

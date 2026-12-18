@@ -15,6 +15,7 @@
 
 mod dns;
 mod egress;
+mod filter;
 mod flow;
 #[allow(clippy::module_inception)]
 mod gateway;

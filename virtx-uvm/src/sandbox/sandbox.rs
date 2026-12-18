@@ -1791,6 +1791,8 @@ fn machine_spec(args: &SandboxCreateArgs) -> MachineSpec {
         network: args.network,
         // The embedder's, asked as each of its machines boots ([`Sandbox::wake`]).
         outward: None,
+        // The gateway's own filter, carried with the sandbox and reapplied on every boot.
+        egress_policy: args.egress_policy.clone(),
     }
 }
 

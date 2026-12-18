@@ -2349,6 +2349,51 @@ impl From<tokio::task::JoinError> for Refused {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_followed_image_job_does_not_keep_the_server_from_leaving_its_home() {
+        let root = tempfile::tempdir().unwrap();
+        let images = ImageStore::new(root.path().join("images")).unwrap();
+        let registry = Arc::new(RegistryServer::new(images.clone(), "/images").unwrap());
+        let home = Arc::new(Home::new(ProjectId::new(), images, registry, root.path()).unwrap());
+        let job = image_job(&home, ImageJobKind::Build, "app".into(), None, |mut log| {
+            log("building".into());
+            std::future::pending()
+        })
+        .unwrap_or_else(|_| panic!("starting the local image job"));
+        let location = job
+            .headers()
+            .get(http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(crate::serve::until(
+            listener,
+            router().layer(Extension(Arc::clone(&home))),
+            async { stopped.await.unwrap() },
+            Duration::from_millis(50),
+        ));
+        let mut following = reqwest::get(format!("http://{address}{location}/events"))
+            .await
+            .unwrap();
+        assert_eq!(following.status(), StatusCode::OK);
+        assert!(following.chunk().await.unwrap().is_some());
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server returns even with the log still open")
+            .unwrap()
+            .unwrap();
+        home.leave_all();
+        let tail = tokio::time::timeout(Duration::from_secs(5), following.text())
+            .await
+            .expect("leaving the home ends the job log")
+            .unwrap();
+        assert!(tail.contains("cancelled"), "{tail}");
+    }
+
     #[test]
     fn a_refusal_s_status_is_the_one_it_is_answered_with() {
         let refusals: [Refused; 4] = [

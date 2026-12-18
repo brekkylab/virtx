@@ -13,8 +13,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use virtx_core::{
-    ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJob, SandboxJobEndReason,
-    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources,
+    ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxExecArgs, SandboxJob,
+    SandboxJobEndReason, SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources,
 };
 
 use super::client_ports::{ClientPortTaker, ClientPorts};
@@ -686,16 +686,17 @@ impl Sandbox {
         }
     }
 
-    /// Start `cmd` in it, beside whatever else runs there, with a stdin to
-    /// [write](Sandbox::write_stdin) if `stdin`, and kill it after `timeout`.
-    pub async fn exec(
-        self: &Arc<Self>,
-        cmd: Vec<String>,
-        stdin: bool,
-        timeout: Option<Duration>,
-        env: Vec<(String, String)>,
-        cwd: Option<String>,
-    ) -> Result<Arc<Job>, Error> {
+    /// Start a process in it as `args` says, beside whatever else runs there: with a stdin to
+    /// [write](Sandbox::write_stdin) if it asks for one, and killed once its `timeout_ms` runs out.
+    pub async fn exec(self: &Arc<Self>, args: SandboxExecArgs) -> Result<Arc<Job>, Error> {
+        let SandboxExecArgs {
+            cmd,
+            stdin,
+            timeout_ms,
+            env,
+            cwd,
+        } = args;
+        let timeout = timeout_ms.map(Duration::from_millis);
         // In use until the job runs, which keeps it in use from there.
         let _activity = self.activity();
         let machine = self.wake().await?;

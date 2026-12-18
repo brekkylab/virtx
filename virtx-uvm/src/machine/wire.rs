@@ -16,6 +16,7 @@
 //! The bytes of a file go as a frame of their own ([`send_data`]) after the message they belong
 //! to: a [`Write`](IoReq::Write), and a [`Data`](IoResp::Data).
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -90,11 +91,11 @@ pub enum CtrlReq {
         /// Its stdin a pipe, written with [`Stdin`](CtrlReq::Stdin): empty if not.
         #[serde(default)]
         stdin: bool,
-        /// Extra environment for the process, on top of what the guest already has. Each pair is
-        /// set (or overridden) before it starts; empty leaves the guest's own environment.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        env: Vec<(String, String)>,
-        /// Its working directory, created if it does not yet exist; the guest's default when unset.
+        /// Variables set for it on top of the guest's environment, each name to its value.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        /// Its working directory, made first where it is not there; the guest's default when
+        /// unset.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
     },

@@ -115,7 +115,7 @@ struct Exec {
     stdin: bool,
     timeout_ms: Option<u64>,
     #[serde(default)]
-    env: Vec<(String, String)>,
+    env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     cwd: Option<String>,
 }

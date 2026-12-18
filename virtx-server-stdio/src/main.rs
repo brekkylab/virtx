@@ -1668,6 +1668,12 @@ mod tests {
             ),
             (
                 "POST",
+                "/sandboxes/nobody/jobs/exec/",
+                r#"{"cmd": ["ls"], "env": {"A=B": "1"}}"#,
+                r#"env: an object of variables' names to their values, each name not empty and without `=` or NUL, not "A=B""#,
+            ),
+            (
+                "POST",
                 "/sandboxes/nobody/jobs/j/signal",
                 r#"{"signl": "TERM"}"#,
                 "signl: not a member; the members are `signal`",

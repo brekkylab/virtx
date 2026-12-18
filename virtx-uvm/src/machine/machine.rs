@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -431,7 +431,7 @@ impl Machine {
         &self,
         cmd: Vec<String>,
         stdin: bool,
-        env: Vec<(String, String)>,
+        env: BTreeMap<String, String>,
         cwd: Option<String>,
     ) -> Result<()> {
         if cmd.is_empty() {

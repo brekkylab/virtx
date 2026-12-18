@@ -19,7 +19,7 @@
 //! every command inherits, what `/alib` holds for this image ([`alib_env`]): only from in here
 //! is the image's root seen.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -919,7 +919,7 @@ fn exec(
     stdins: &Stdins,
     cmd: Vec<String>,
     stdin: bool,
-    env: Vec<(String, String)>,
+    env: BTreeMap<String, String>,
     cwd: Option<String>,
 ) {
     let mut command = Command::new(&cmd[0]);
@@ -930,10 +930,13 @@ fn exec(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    // A working directory is created if it is not there yet, so the caller can name one without a
-    // preceding command to make it; left as the guest's default when unset.
+    // Made first, so a caller names one without a command before to make it; a directory that
+    // cannot be made is why the process did not start, not its command.
     if let Some(cwd) = &cwd {
-        let _ = fs::create_dir_all(cwd);
+        if let Err(e) = fs::create_dir_all(cwd) {
+            send(out, &CtrlResp::Started(Err(format!("{cwd}: {e}"))));
+            return;
+        }
         command.current_dir(cwd);
     }
     let cgroup = in_jobs(&mut command);

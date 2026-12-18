@@ -189,6 +189,21 @@ async def test_a_process_past_its_timeout_ends_with_the_reason(client: Client) -
     await sandbox.remove()
 
 
+async def test_a_process_runs_with_the_variables_and_in_the_directory_it_is_given(
+    client: Client,
+) -> None:
+    await alpine(client)
+    sandbox = await client.create_sandbox(ALPINE)
+    script = 'echo "$GREETING"; pwd'
+    job = await sandbox.exec(["sh", "-c", script], env={"GREETING": "hi"}, cwd="/work")
+    said = [entry.entry async for entry in job.log()]
+    assert said[:2] == [Stdout("hi"), Stdout("/work")]
+    with pytest.raises(VirtxError) as refused:
+        await sandbox.exec(["true"], env={"A=B": "1"})
+    assert refused.value.status == 400
+    await sandbox.remove()
+
+
 async def test_a_process_whose_sandbox_is_removed_ends_with_the_reason(client: Client) -> None:
     await alpine(client)
     sandbox = await client.create_sandbox(ALPINE)

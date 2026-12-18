@@ -473,6 +473,7 @@ pub(super) fn boot(
         devices.add(net::device(
             machine.spec.network,
             machine.spec.outward.clone().unwrap_or_default(),
+            machine.spec.egress_policy.clone(),
             published,
             machine.client_ports.clone(),
         )?);

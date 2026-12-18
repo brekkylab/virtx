@@ -103,6 +103,13 @@ pub struct SandboxCreateArgs {
     /// by is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abins: Vec<String>,
+
+    /// Which flows to the internet its processes may open, enforced at the VM's gateway. `None`
+    /// leaves [`network`](Self::network) unfiltered; a policy makes it default-deny, so only a
+    /// flow an [`Allow`](EgressEffect::Allow) rule matches goes (see [`EgressPolicy`]). Refused
+    /// together with `network: false`, which already reaches nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_policy: Option<EgressPolicy>,
 }
 
 impl SandboxCreateArgs {
@@ -134,6 +141,7 @@ impl SandboxCreateArgs {
             gpu_memory_mib: None,
             volumes: Vec::new(),
             abins: Vec::new(),
+            egress_policy: None,
         }
     }
 
@@ -205,6 +213,93 @@ impl SandboxCreateArgs {
         self.abins.push(name.into());
         self
     }
+
+    /// Filter its flows to the internet by `policy`, enforced at the VM's gateway: with one set,
+    /// its network is default-deny (see [`EgressPolicy`]).
+    pub fn egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.egress_policy = Some(policy);
+        self
+    }
+}
+
+/// Which flows to the internet a sandbox's processes may open, enforced at the VM's gateway, not
+/// by any proxy or tool the guest could sidestep.
+///
+/// It is **default-deny**: a flow goes only where an [`Allow`](EgressEffect::Allow) rule matches
+/// its destination and no [`Deny`](EgressEffect::Deny) rule does; a `Deny` wins over an `Allow`
+/// that also matches, whatever their order. A domain rule is matched by name, through the
+/// gateway's own resolver: a name an [`Allow`](EgressEffect::Allow) [`Domain`](EgressTarget::Domain)
+/// or [`Host`](EgressTarget::Host) covers resolves, and a connection to an address it resolved to
+/// goes; every other name fails to resolve, and a connection to a bare address goes only where an
+/// [`Ip`](EgressTarget::Ip) or [`Cidr`](EgressTarget::Cidr) rule allows it. An empty policy denies
+/// everything; no policy at all (`None`) leaves the network unfiltered.
+///
+/// Names are looked up over UDP alone: the nameserver takes no TCP under a policy, so a name
+/// whose answer does not fit a datagram does not resolve. An address an allowed name resolved to
+/// is reached on any port, by whatever name shares it, for an hour or its record's TTL, whichever
+/// is longer; a [`Deny`](EgressEffect::Deny) [`Host`](EgressTarget::Host) or
+/// [`Domain`](EgressTarget::Domain) stops the name resolving, not a flow to an address another
+/// rule lets through. A host or domain that is empty, or a CIDR that does not read, is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressPolicy {
+    /// The rules, each allowing or denying flows to a target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<EgressRule>,
+}
+
+impl EgressPolicy {
+    /// An empty policy, which denies every flow until rules are added.
+    pub fn new() -> EgressPolicy {
+        EgressPolicy { rules: Vec::new() }
+    }
+
+    /// Allow flows to `target`, beside the rules set before.
+    pub fn allow(mut self, target: EgressTarget) -> EgressPolicy {
+        self.rules.push(EgressRule {
+            effect: EgressEffect::Allow,
+            target,
+        });
+        self
+    }
+
+    /// Deny flows to `target` (overriding any allow it also matches), beside the rules set before.
+    pub fn deny(mut self, target: EgressTarget) -> EgressPolicy {
+        self.rules.push(EgressRule {
+            effect: EgressEffect::Deny,
+            target,
+        });
+        self
+    }
+}
+
+/// One rule of an [`EgressPolicy`]: whether flows to `target` are allowed or denied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRule {
+    pub effect: EgressEffect,
+    pub target: EgressTarget,
+}
+
+/// Whether a rule allows or denies the flows it matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressEffect {
+    Allow,
+    Deny,
+}
+
+/// What a rule matches: a destination a flow may or may not reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressTarget {
+    /// One host, by name, exactly: `example.com` and no name under it.
+    Host(String),
+    /// A domain and every name under it: `example.com` matches `example.com`, `api.example.com`
+    /// and deeper.
+    Domain(String),
+    /// A single IP address.
+    Ip(std::net::IpAddr),
+    /// Every address in a CIDR block, written `addr/len`, as `10.0.0.0/8` or `2001:db8::/32`.
+    Cidr(String),
 }
 
 /// What resizing a sandbox takes: `PATCH /sandboxes/{id}`'s body, each member optional and left

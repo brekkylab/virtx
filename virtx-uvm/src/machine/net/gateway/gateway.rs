@@ -1,6 +1,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::ops::Range;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use polling::{Event, Events, Poller};
@@ -10,10 +11,12 @@ use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, IpCidr, IpProtocol, Ipv4Packet, Ipv6Packet,
     TcpPacket, UdpPacket,
 };
+use virtx_core::EgressPolicy;
 
 use super::LAN;
 use super::dns::Dns;
 use super::egress::{Egress, is_dns};
+use super::filter::Filter;
 use super::flow::{EndpointPair, Flows};
 use super::link::Link;
 use crate::machine::ClientRelay;
@@ -45,12 +48,16 @@ impl Gateway {
         link: Link,
         egress: bool,
         given: serde_json::Value,
+        egress_policy: Option<EgressPolicy>,
         published: Vec<(u16, TcpListener)>,
         client: Option<ClientRelay>,
     ) -> io::Result<Self> {
         let mut decided = Egress::new(egress, client);
         if let Some(outward) = crate::outward::outward() {
             decided = decided.with_outward(outward, given);
+        }
+        if let Some(policy) = egress_policy {
+            decided = decided.with_filter(Arc::new(Mutex::new(Filter::new(&policy))));
         }
         Self::with_egress(link, decided, published)
     }
@@ -91,7 +98,12 @@ impl Gateway {
             listener.set_nonblocking(true)?;
             unsafe { poller.add(listener, Event::readable(DNS - 1 - i))? };
         }
-        let dns = Dns::new(&poller, DNS, egress.resolver.filter(|_| egress.enabled));
+        let dns = Dns::new(
+            &poller,
+            DNS,
+            egress.resolver.filter(|_| egress.enabled),
+            egress.filter.clone(),
+        );
         Ok(Gateway {
             poller,
             link,
@@ -429,6 +441,7 @@ mod tests {
             resolver: Some(at),
             client: None,
             outward: None,
+            filter: None,
         }
     }
 
@@ -596,6 +609,7 @@ mod tests {
                 key: "k".repeat(64),
             }),
             outward: None,
+            filter: None,
         }
     }
 
@@ -805,6 +819,7 @@ mod tests {
             resolver: None,
             client: None,
             outward: None,
+            filter: None,
         };
         let mut guest = Guest::new(none, vec![(8080, listener)]);
         let buffer = || tcp::SocketBuffer::new(vec![0; 1 << 16]);

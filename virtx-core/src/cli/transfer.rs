@@ -38,3 +38,58 @@ async fn drain<R>(
     }
     anyhow::bail!("the transfer ended without saying what it did")
 }
+
+#[cfg(test)]
+mod tests {
+    use futures_util::stream;
+
+    use super::*;
+    use crate::Progress;
+
+    fn progress(progress: u64) -> Result<Event<&'static str, String>, Error> {
+        Ok(Event::Progress(Progress {
+            progress,
+            total: Some(2),
+            content: Some("blob".to_owned()),
+        }))
+    }
+
+    fn output(output: &'static str) -> Result<Event<&'static str, String>, Error> {
+        Ok(Event::Output(output))
+    }
+
+    const ENDED: &str = "the transfer ended without saying what it did";
+
+    #[tokio::test]
+    async fn the_output_after_progress_is_the_answer() {
+        let events = stream::iter([progress(1), progress(2), output("done")]);
+        assert_eq!(drain(events, true).await.unwrap(), "done");
+    }
+
+    #[tokio::test]
+    async fn the_first_output_is_the_answer() {
+        let events = stream::iter([output("first"), output("second")]);
+        assert_eq!(drain(events, true).await.unwrap(), "first");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_with_no_output_fails() {
+        let events = stream::iter([progress(1)]);
+        assert_eq!(drain(events, true).await.unwrap_err().to_string(), ENDED);
+        let events = stream::iter(Vec::<Result<Event<&str, String>, Error>>::new());
+        assert_eq!(drain(events, true).await.unwrap_err().to_string(), ENDED);
+    }
+
+    #[tokio::test]
+    async fn an_error_ends_the_transfer_before_a_later_output() {
+        let events = stream::iter([
+            progress(1),
+            Err(Error::Client("the blob is gone".into())),
+            output("done"),
+        ]);
+        assert_eq!(
+            drain(events, true).await.unwrap_err().to_string(),
+            "the blob is gone"
+        );
+    }
+}

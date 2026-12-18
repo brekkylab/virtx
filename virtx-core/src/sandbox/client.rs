@@ -506,4 +506,16 @@ mod tests {
             assert_eq!(*asked.lock().unwrap(), requests, "{mode}");
         }
     }
+
+    /// The path of a sandbox is `/sandboxes/` and its id as one segment, and a job's is its
+    /// sandbox's, `/jobs/` and the job as one segment: a space or a slash in either
+    /// percent-encoded, as a `/` left as it is would name another path.
+    #[test]
+    fn a_sandbox_path_and_a_job_path_are_each_id_as_one_segment() {
+        assert_eq!(sandbox("abc"), "/sandboxes/abc");
+        assert_eq!(sandbox("a b"), "/sandboxes/a%20b");
+        assert_eq!(sandbox("a/b"), "/sandboxes/a%2Fb");
+        assert_eq!(job("abc", "j1"), "/sandboxes/abc/jobs/j1");
+        assert_eq!(job("a b", "j/1"), "/sandboxes/a%20b/jobs/j%2F1");
+    }
 }

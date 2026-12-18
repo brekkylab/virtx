@@ -2425,6 +2425,29 @@ async fn a_sandbox_s_iptables_adds_the_rules_a_container_engine_does(home: Home)
     close(sandbox).await;
 }
 
+/// What a container engine gives its containers: a bridge with a veth pair into each one's network
+/// namespace, whose traffic between them iptables sees, as Docker's `--icc=false` drops it, and the
+/// message queues it mounts at a container's `/dev/mqueue`.
+async fn a_sandbox_bridges_a_network_namespace_as_a_container_engine_does(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let network = "apk add --no-cache -q iproute2 iptables >/dev/null || exit 9
+        ip link add docker0 type bridge && ip addr add 172.17.0.1/16 dev docker0 || exit 1
+        ip link set docker0 up || exit 2
+        for n in 2 3; do
+            ip netns add box$n && ip link add veth$n type veth peer name eth0 netns box$n || exit 3
+            ip link set veth$n master docker0 up && ip -n box$n link set eth0 up || exit 4
+            ip -n box$n addr add 172.17.0.$n/16 dev eth0 || exit 5
+        done
+        sysctl -qw net.bridge.bridge-nf-call-iptables=1 || exit 6
+        ip netns exec box2 ping -qc 1 -W 10 172.17.0.3 >/dev/null || exit 7
+        iptables -A FORWARD -i docker0 -o docker0 -j DROP || exit 8
+        ip netns exec box2 ping -qc 1 -W 1 172.17.0.3 >/dev/null && exit 10
+        mkdir /tmp/mqueue && mount -t mqueue mqueue /tmp/mqueue || exit 11";
+    let ran = run(&sandbox, &["sh", "-c", network], None).await.unwrap();
+    assert_eq!(ran, (vec![], 0));
+    close(sandbox).await;
+}
+
 async fn a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config(home: Home) {
     let mut args = SandboxCreateArgs::new(DEBIAN);
     args.memory_mib = Some(1024);
@@ -4106,6 +4129,8 @@ fn main() -> ExitCode {
         a_sandbox_without_a_network_reaches_nothing_off_its_machine,
         a_sandbox_s_published_ports_carry_megabytes_each_way,
         a_sandbox_s_port_on_local_is_reached_while_it_is_taken,
+        a_sandbox_s_iptables_adds_the_rules_a_container_engine_does,
+        a_sandbox_bridges_a_network_namespace_as_a_container_engine_does,
         the_embedder_decides_and_hears_of_each_flow_to_the_internet,
         a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config,
         a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it,
@@ -4142,12 +4167,10 @@ fn main() -> ExitCode {
     #[cfg(target_arch = "x86_64")]
     beside.extend(tests![a_32_bit_program_runs_in_an_x86_64_guest]);
     // The Windows guest kernel has no ACPI, so its guest halts rather than powers off, and is
-    // ended only once it has been silent, as one that halts. Nor has it netfilter, which
-    // libkrunfw's patch for iptables leaves out of the Windows config.
+    // ended only once it has been silent, as one that halts.
     if cfg!(not(windows)) {
         beside.extend(tests![
-            a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs,
-            a_sandbox_s_iptables_adds_the_rules_a_container_engine_does
+            a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs
         ]);
     }
     // A Windows host keeps a volume's file's owner and mode in a stream of the file, and a macOS

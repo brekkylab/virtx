@@ -113,4 +113,13 @@ mod tests {
             assert_eq!(mount(path).unwrap(), expected, "for {path:?}");
         }
     }
+
+    /// The path of a volume is `/volumes/` and its name as one segment, a space or a slash in
+    /// it percent-encoded.
+    #[test]
+    fn a_volume_path_is_its_name_as_one_segment() {
+        assert_eq!(volume("data"), "/volumes/data");
+        assert_eq!(volume("a b"), "/volumes/a%20b");
+        assert_eq!(volume("a/b"), "/volumes/a%2Fb");
+    }
 }

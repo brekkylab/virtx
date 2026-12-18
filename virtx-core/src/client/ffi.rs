@@ -896,9 +896,10 @@ pub unsafe extern "C" fn virtx_client_copy_file(
 /// Answers with the sandboxes, as
 /// `[{"id": "...", "name"?: "...", "image": "algorithm:hex", "tag"?: "name:tag",
 /// "state": "up" | "parked" | "exited", "running": bool, "vcpus"?: n, "memory_mib"?: n,
-/// "disk_gib"?: n, "created_at"?: "RFC 3339", "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...",
-/// "label"?}], "abins"?: ["..."], "error"?: "..."}, ...]`, a port in the sandbox's `url` the
-/// loopback address a server on this machine answers for it.
+/// "disk_gib"?: n, "created_at"?: "RFC 3339",
+/// "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...", "label"?}],
+/// "abins"?: ["..."], "error"?: "..."}, ...]`, a port in the sandbox's `url` the loopback
+/// address a server on this machine answers for it.
 ///
 /// # Safety
 ///

@@ -322,7 +322,7 @@ A sandbox is a VM booted from an image, with [volumes](#volumes) mounted into it
 A sandbox is answered as `{id, name?, image, tag?, state, running, vcpus, memory_mib, disk_gib, created_at, ports?, abins?, error?}`, by each of these and by a [package](#packages)'s.
 
 - `image` in the body is `{"type": "tag", "tag": "name:tag"}` or `{"type": "digest", "digest": "algorithm:hex"}`, an image in the server's [images](#images); in the answer, the digest of the image it booted.
-- `tag` in the answer is the `name:tag` the body named, as it was then, so the tag may point at another image since; it is left out for a sandbox made by digest.
+- `tag` in the answer is the tag the body named, spelled as the body spelled it, as it was then, so the tag may point at another image since; it is left out for a sandbox made by digest.
 - `name`, if given, names it among the sandboxes a listing answers, so a client finds it again with `GET /sandboxes/?name={name}` rather than keeping its id; the answer names it as given. It is letters, digits, `.`, `_` and `-`, not starting with `.` or `-`, and at most 128 characters, as a volume's, compared as written, so case counts; any other is refused with `400`, `invalid`. A name another sandbox has is refused with `409`, `exists`; once that one is deleted, the name is free.
 - `network` is whether its processes reach a network at all, and is `true` without it.
 - A server MAY refuse a sandbox's outgoing connection: a refused `connect` fails as if nothing listened, and a refused datagram is dropped.
@@ -356,7 +356,7 @@ A connection to one of its ports while its VM is stopped is closed, as one to a 
 
 A server that ends MAY keep its sandboxes for when it is started again over what it kept, and otherwise deletes them as it ends.
 It stops the VM of each it keeps, and, started again, knows each as one whose VM it stopped: booted again as above, its files as it left them, its ports reached as before, and `"parked"` where it was not `"exited"`.
-One it kept and cannot know again, such as one whose image is gone, it MAY still list until its `DELETE`, `"exited"`, with an `error`, a string saying why, and each other member as the server still knows it: every other request about it is refused `409`, `ended`, and its `DELETE` removes what it kept of it.
+One it kept and cannot know again, such as one whose image is gone, it MAY still list until its `DELETE`, `"exited"`, with an `error`, a string saying why, and each other member as the server still knows it, `vcpus`, `memory_mib` and `disk_gib` left out where it does not know its size: every other request about it is refused `409`, `ended`, and its `DELETE` removes what it kept of it.
 
 #### Ports
 

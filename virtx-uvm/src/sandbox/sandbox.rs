@@ -530,10 +530,10 @@ impl Sandbox {
         Ok(sandbox)
     }
 
-    /// The sandbox `args` makes, of image `digest`, as `made` says it was made, parked: over the upper disk `kept` gives,
-    /// where it gives one, and otherwise over one it makes; exited where the record `kept`
-    /// gives says so. Blocking work: merging the image's layers' metadata, and formatting an
-    /// upper disk.
+    /// The sandbox `args` makes, of image `digest`, as `made` says it was made, parked: over the
+    /// upper disk `kept` gives, where it gives one, and otherwise over one it makes; exited where
+    /// the record `kept` gives says so. Blocking work: merging the image's layers' metadata, and
+    /// formatting an upper disk.
     #[allow(clippy::too_many_arguments)]
     fn build(
         images: &ImageStore,
@@ -1642,13 +1642,17 @@ impl Sandbox {
         for upper in Upper::kept(&dir) {
             let id = upper.id.clone();
             let mut read = Record::read(&dir, &id);
-            if let Ok(record) = &mut read {
-                Made::of(record, &dir, &id, &upper.path);
-            }
-            let mut record = read.as_ref().ok().cloned();
-            let known = read.and_then(|mut record| {
+            let made = match &mut read {
+                Ok(record) => Made::of(record, &dir, &id, &upper.path),
+                Err(_) => Made {
+                    tag: None,
+                    created_at: made_at(&upper.path),
+                },
+            };
+            let record = read.as_ref().ok().cloned();
+            let known = read.and_then(|record| {
                 let digest = record.image()?;
-                let made = Made::of(&mut record, &dir, &id, &upper.path);
+                let made = made.clone();
                 let (args, kept) = (record.args.clone(), (Some(upper), Some(record)));
                 let (vm, backing) = (vm.clone(), backing.clone());
                 Sandbox::build(
@@ -1661,13 +1665,6 @@ impl Sandbox {
                     eprintln!("sandbox {id} under {} not known again: {e}", dir.display());
                     // Let go as the sandbox not made was dropped, kept; held again here.
                     if let Some(upper) = Upper::kept_one(&dir, &id) {
-                        let made = match &mut record {
-                            Some(record) => Made::of(record, &dir, &id, &upper.path),
-                            None => Made {
-                                tag: None,
-                                created_at: made_at(&upper.path),
-                            },
-                        };
                         kept.unknown.push(Unknown {
                             id,
                             record,
@@ -1791,9 +1788,7 @@ impl Unknown {
             ImageName::Digest { digest } => Some(digest.clone()),
             ImageName::Tag { .. } => None,
         });
-        let size = |asked: fn(&SandboxCreateArgs) -> Option<u32>, default| {
-            args.map(|args| asked(args).unwrap_or(default))
-        };
+        let spec = args.map(machine_spec);
         virtx_core::Sandbox {
             id: self.id.clone(),
             name: self.name().map(str::to_owned),
@@ -1801,9 +1796,9 @@ impl Unknown {
             tag: self.made.tag.clone(),
             state: SandboxState::Exited,
             running: false,
-            vcpus: size(|args| args.vcpus.map(u32::from), DEFAULT_VCPUS.into()).map(|n| n as u8),
-            memory_mib: size(|args| args.memory_mib, DEFAULT_MEMORY_MIB),
-            disk_gib: size(|args| args.disk_gib, DEFAULT_DISK_GIB),
+            vcpus: spec.as_ref().map(|spec| spec.vcpus),
+            memory_mib: spec.as_ref().map(|spec| spec.ram_mib),
+            disk_gib: args.map(|args| args.disk_gib.unwrap_or(DEFAULT_DISK_GIB)),
             created_at: Some(self.made.created_at.clone()),
             ports: Vec::new(),
             abins: Vec::new(),

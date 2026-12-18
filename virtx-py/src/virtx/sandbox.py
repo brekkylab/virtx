@@ -163,8 +163,8 @@ class Sandbox(Files):
     ``UP`` or ``EXITED`` by it."""
 
     tag: str | None = None
-    """The ``name:tag`` it was made by, as the tag was then, which may point at another image
-    since; ``None`` for one made by digest, and from an older server."""
+    """The tag it was made by, spelled as it was asked for, as the tag was then, which may point
+    at another image since; ``None`` for one made by digest, and from an older server."""
 
     vcpus: int | None = None
     """How many vCPUs its VM boots with, from its next boot on; ``None`` from an older server."""
@@ -197,7 +197,7 @@ class Sandbox(Files):
             value.get("name"),
             value["image"],
             value["running"],
-            _state(value),
+            SandboxState(value["state"]),
             tag=value.get("tag"),
             vcpus=value.get("vcpus"),
             memory_mib=value.get("memory_mib"),
@@ -439,15 +439,6 @@ def _known(kind: type[E], value: str) -> E | str:
         return kind(value)
     except ValueError:
         return value
-
-
-def _state(value: Mapping[str, Any]) -> SandboxState:
-    """A sandbox's ``state``, or, from an older server that says only ``running``, ``UP`` or
-    ``EXITED`` by it."""
-    state = value.get("state")
-    if state is not None:
-        return SandboxState(state)
-    return SandboxState.UP if value["running"] else SandboxState.EXITED
 
 
 def _time(value: str | None) -> datetime | None:

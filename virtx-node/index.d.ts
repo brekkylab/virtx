@@ -358,7 +358,7 @@ export interface SandboxInfo {
   name?: string
   /** The digest of the image it was made from. */
   image: string
-  /** The `name:tag` it was made by, as the tag was then; absent for one made by digest. */
+  /** The tag it was made by, spelled as it was asked for, as the tag was then; absent for one made by digest. */
   tag?: string
   /** Where its VM is. */
   state: SandboxState

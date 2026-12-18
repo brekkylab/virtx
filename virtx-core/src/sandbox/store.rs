@@ -27,13 +27,14 @@ pub struct Sandbox {
     /// The digest of the image it booted, as `algorithm:hex`.
     pub image: String,
 
-    /// The `name:tag` it was made by, where it was made by one: the tag as it was then, which
-    /// may point at another image since. `None` for one made by digest.
+    /// The tag it was made by, where it was made by one, spelled as it was asked for: the tag as
+    /// it was then, which may point at another image since. `None` for one made by digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
 
-    /// Where its VM is: up, parked, or exited. From a server that answers none, or one this client does not know, `Up` while
-    /// `running`, which does not tell up from parked, and `Exited` otherwise.
+    /// Where its VM is: up, parked, or exited. From a server that answers none, or one this
+    /// client does not know, `Up` while `running`, which does not tell up from parked, and
+    /// `Exited` otherwise.
     pub state: SandboxState,
 
     /// Whether it takes processes: `state` is not `Exited`. Answered for clients before `state`.

@@ -407,7 +407,7 @@ A sandbox job is a process in a [sandbox](#sandboxes), run beside whatever else 
 | Request | Body | Answer |
 | --- | --- | --- |
 | `GET /sandboxes/{id}/jobs/` | | `200`, array of sandbox jobs |
-| `POST /sandboxes/{id}/jobs/exec/` | `{cmd, stdin?, timeout_ms?}` | `201`, the job, or [with its log](#an-exec-answered-with-its-log) |
+| `POST /sandboxes/{id}/jobs/exec/` | `{cmd, stdin?, timeout_ms?, env?, cwd?}` | `201`, the job, or [with its log](#an-exec-answered-with-its-log) |
 | `GET /sandboxes/{id}/jobs/{job}` | | `200`, the job |
 | `DELETE /sandboxes/{id}/jobs/{job}` | | `204` |
 | `POST /sandboxes/{id}/jobs/{job}/signal` | `{signal}` | `204` |
@@ -423,7 +423,9 @@ A sandbox job is `{id, kind, pid, cmd, running, started_at, ended_at?, code?, re
 - `code`, once it has ended, is its exit status, or `128 + signal` for one a signal ended.
 - `reason`, once it has ended, is why, where the process did not end by itself and the server says, as below.
 
-A command that cannot be started, such as one not found, is refused with `422`, `not_started`, and makes no job.
+An exec's `env` is an object of variables' names to their values, set for its process on top of the sandbox's environment, each overriding a variable of the same name there; a name that is empty or holds `=` or NUL is refused with `400`. Its `cwd` is the process's working directory, made first where it is not there; without it, the sandbox's default.
+
+A command that cannot be started, such as one not found or one whose `cwd` cannot be made, is refused with `422`, `not_started`, and makes no job.
 
 #### An exec answered with its log
 

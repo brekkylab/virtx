@@ -843,6 +843,8 @@ impl Client {
             "cmd": args.cmd,
             "stdin": args.stdin,
             "timeout_ms": args.timeout_ms,
+            "env": args.env,
+            "cwd": args.cwd,
         });
         let client = self.clone();
         let call: Call<SandboxJobInfo> = self.call(self.api.virtx_client_exec_sandbox, args);
@@ -931,6 +933,8 @@ impl Client {
             "cmd": args.cmd,
             "stdin": args.stdin,
             "timeout_ms": args.timeout_ms,
+            "env": args.env,
+            "cwd": args.cwd,
         });
         Events::new(
             self.api,

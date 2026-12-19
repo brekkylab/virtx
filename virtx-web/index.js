@@ -36,8 +36,8 @@ class VirtxError extends Error {
 }
 
 // The members whose value is the caller's own, its keys sent and answered as they are: a JSON
-// Web Token's claims, which a package's access names.
-const VERBATIM = new Set(['claims'])
+// Web Token's claims, which a package's access names, and the variables an exec sets.
+const VERBATIM = new Set(['claims', 'env'])
 
 // camelCase keys to the wire's snake_case, and back, through plain objects and arrays.
 function rekey(value, key) {
@@ -648,9 +648,10 @@ class Sandbox extends Files {
   }
 
   // Starts `cmd` in it, its stdin open for `writeStdin` if `stdin`, killed after `timeoutMs` if
-  // given: the job, and its output as its `log`. Iterated before the code awaits anything else,
-  // the job is started and its log read as one request, where the server answers so; the job is
-  // started on its own at the next microtask otherwise, and its log is a second request.
+  // given, with the variables `env` sets, in `cwd` if given: the job, and its output as its
+  // `log`. Iterated before the code awaits anything else, the job is started and its log read as
+  // one request, where the server answers so; the job is started on its own at the next
+  // microtask otherwise, and its log is a second request.
   exec(cmd, options = {}) {
     const { client, id } = this
     const args = { ...options, sandbox: id, cmd }

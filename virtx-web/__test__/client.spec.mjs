@@ -119,6 +119,18 @@ test("a sandbox's job is started, its log iterated and its end answered", async 
     )
     assert.equal(entries.at(-1).end.code, 3)
 
+    // Each variable's name goes as it is, a camelCase one too.
+    const placed = []
+    const env = { GREETING: 'hi', camelName: 'kept' }
+    const script = 'echo "$GREETING $camelName"; pwd'
+    for await (const entry of sandbox.exec(['sh', '-c', script], { env, cwd: '/work' })) {
+      placed.push(entry)
+    }
+    assert.deepEqual(
+      placed.filter((entry) => 'stdout' in entry).map((entry) => entry.stdout),
+      ['hi kept', '/work'],
+    )
+
     const job = await sandbox.exec(['true'])
     assert.equal(await job.complete(), 0)
     const ended = await job.get()

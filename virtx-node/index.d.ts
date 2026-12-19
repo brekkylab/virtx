@@ -387,7 +387,7 @@ export class Sandbox extends Files implements SandboxInfo {
    * one in use is refused `409`; its disk alone stops nothing. What is left out stays as it is.
    */
   resize(options?: SandboxResizeOptions): Promise<SandboxResources>
-  /** Stop it, end its jobs and forget it, with everything it wrote outside its volumes. */
+  /** Stop it, end its jobs and forget it, with everything it wrote outside its named volumes. */
   remove(): Promise<void>
 }
 
@@ -438,8 +438,8 @@ export interface SandboxCreateOptions {
   diskGib?: number
   gpu?: boolean
   gpuMemoryMib?: number
-  /** Each volume, or its name, and where it is mounted. */
-  volumes?: { volume: string | Volume; path: string; readonly?: boolean }[]
+  /** Each volume, or its name, and where it is mounted. One without `volume` is an anonymous volume: a directory of its own disk, outside the overlay that is its root, which starts empty and goes with it. */
+  volumes?: { volume?: string | Volume; path: string; readonly?: boolean }[]
   /** virtx's own programs it gets at `/abin`, by name, each with its `SKILL.md` at `/abin/skills/{name}/`. */
   abins?: string[]
 }
@@ -468,7 +468,7 @@ export interface PackageLimits {
 export interface PackageOptions extends Omit<SandboxCreateOptions, 'name'> {
   /** How large one its access let in may resize a sandbox they made of it. */
   max?: SandboxResizeOptions
-  /** Who beside the project's members may make one. With any, its volumes are mounted read-only. */
+  /** Who beside the project's members may make one. With any, its named volumes are mounted read-only. */
   access?: PackageAccess[]
   /** The web pages they may do so from, and reach it from, as `https://app.example`. */
   origins?: string[]
@@ -755,7 +755,7 @@ export class Client {
   getVolume(name: string): Promise<Volume>
   /** Every package in the project. */
   listPackage(): Promise<Package[]>
-  /** Keep the package `name`, made or replaced in whole: each sandbox made of it made of `image` as `createSandbox` makes one. Its image and volumes have to be on the server already. */
+  /** Keep the package `name`, made or replaced in whole: each sandbox made of it made of `image` as `createSandbox` makes one. Its image and named volumes have to be on the server already. */
   putPackage(name: string, image: string | ImageName, options?: PackageOptions): Promise<Package>
   /** The package `package` names: by its id, or its name in the project. */
   getPackage(pkg: string): Promise<Package>

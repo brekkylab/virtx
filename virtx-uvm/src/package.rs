@@ -251,14 +251,14 @@ fn check(args: &PackagePutArgs, vm: &[OsString]) -> Result<(), SandboxError> {
         }
     }
     // Each one let in has a sandbox of their own, and a volume mounted writable in each would
-    // be one they all write.
+    // be one they all write. An anonymous one is each sandbox's own.
     if !args.access.is_empty()
-        && let Some(mount) = args.sandbox.volumes.iter().find(|mount| !mount.readonly)
+        && let Some(named) = (args.sandbox.volumes.iter())
+            .find_map(|mount| mount.volume.as_ref().filter(|_| !mount.readonly))
     {
         return invalid(format!(
-            "sandbox: volumes: {} is mounted writable, which every sandbox `access` lets one \
-             make would share: mount it read-only",
-            mount.volume
+            "sandbox: volumes: {named} is mounted writable, which every sandbox `access` lets \
+             one make would share: mount it read-only"
         ));
     }
     for way in &args.access {
@@ -437,8 +437,11 @@ mod tests {
             .steady()
             .put("app", writable, &[], || "p".into())
             .unwrap();
-        let read_only =
-            PackagePutArgs::new(SandboxCreateArgs::new("app:1").readonly_volume("data", "/data"));
+        let read_only = PackagePutArgs::new(
+            SandboxCreateArgs::new("app:1")
+                .readonly_volume("data", "/data")
+                .anonymous_volume("/scratch"),
+        );
         store
             .steady()
             .put("app", read_only.access(local), &[], || "p".into())

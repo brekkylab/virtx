@@ -81,14 +81,18 @@ class PortSpec:
 
 @dataclass(frozen=True)
 class SandboxVolume:
-    """A volume, a ``Volume`` or its name, mounted at ``path`` in a sandbox."""
+    """A volume, a ``Volume`` or its name, mounted at ``path`` in a sandbox. With ``None`` it is
+    an anonymous volume: a directory of the sandbox's own disk, outside the overlay that is its
+    root, which starts empty and goes with the sandbox."""
 
-    volume: str | Volume
+    volume: str | Volume | None
     path: str
     readonly: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """As the wire has it."""
+        if self.volume is None:
+            return {"path": self.path, "readonly": self.readonly}
         volume = self.volume.name if isinstance(self.volume, Volume) else self.volume
         return {"volume": volume, "path": self.path, "readonly": self.readonly}
 
@@ -236,7 +240,7 @@ class Sandbox(Files):
         return SandboxResources.from_dict(output)
 
     async def remove(self) -> None:
-        """Stop it, end its jobs, and forget it, with everything it wrote outside its volumes."""
+        """Stop it, end its jobs, and forget it, with everything it wrote outside its named volumes."""
         await self.client._call("virtx_client_remove_sandbox", args(id=self.id))
 
 

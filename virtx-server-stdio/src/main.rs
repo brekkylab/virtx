@@ -397,7 +397,8 @@ mod tests {
             (status, String::from_utf8(body.to_vec()).unwrap())
         };
         let mounting = r#"{"sandbox": {"image": {"type": "tag", "tag": "app:1"},
-            "volumes": [{"volume": "data", "path": "/data", "readonly": true}]},
+            "volumes": [{"volume": "data", "path": "/data", "readonly": true},
+                {"path": "/scratch"}]},
             "access": [{"type": "jwt", "issuer": "https://idp.example", "audience": "app"}]}"#;
         assert_eq!(send("PUT", "/packages/app", mounting).await.0, 404);
         server.file_image("app:1");
@@ -683,14 +684,14 @@ mod tests {
         );
         let mut args = here();
         args.volumes = vec![SandboxVolume {
-            volume: "missing".into(),
+            volume: Some("missing".into()),
             path: "/data".into(),
             readonly: false,
         }];
         assert_eq!(refused(args).await, 404);
         server.client.create_volume(Some("data")).await.unwrap();
         let at = |path: &str| SandboxVolume {
-            volume: "data".into(),
+            volume: Some("data".into()),
             path: path.into(),
             readonly: false,
         };
@@ -712,6 +713,49 @@ mod tests {
             args.volumes = volumes;
             assert_eq!(refused(args).await, 400, "{spelled:?}");
         }
+        let anonymous = |path: &str, readonly: bool| SandboxVolume {
+            volume: None,
+            path: path.into(),
+            readonly,
+        };
+        for (volumes, why) in [
+            (vec![anonymous("/scratch", true)], "read-only"),
+            (vec![anonymous("/proc", false)], "/proc, /sys or /dev"),
+            (
+                vec![anonymous("/sys/fs/cgroup", false)],
+                "/proc, /sys or /dev",
+            ),
+            (vec![anonymous("//dev//shm/", false)], "/proc, /sys or /dev"),
+            (vec![anonymous("scratch", false)], "an anonymous volume at"),
+            (vec![anonymous("/", false)], "an anonymous volume at"),
+            (
+                vec![anonymous("/scratch/..", false)],
+                "an anonymous volume at",
+            ),
+            (
+                vec![at("/data"), anonymous("/data/", false)],
+                "another volume is there",
+            ),
+            (
+                vec![anonymous("/scratch", false), anonymous("//scratch/", false)],
+                "another volume is there",
+            ),
+        ] {
+            let spelled: Vec<_> = volumes.iter().map(|v| v.path.clone()).collect();
+            let mut args = here();
+            args.volumes = volumes;
+            match server.client.create_sandbox(&args).await {
+                Err(Error::Status(400, body, _)) => assert!(body.contains(why), "{body}"),
+                other => panic!("{spelled:?}: expected a refusal, got {other:?}"),
+            }
+        }
+        // Past the check of its volumes, which looks for no volume of an anonymous one's and
+        // takes a path that only begins as the kernel's own do: refused its image alone.
+        let mut args = SandboxCreateArgs::new("nothing:here");
+        args.volumes = ["/scratch", "/devices", "/sysroot", "/process"]
+            .map(|path| anonymous(path, false))
+            .into();
+        assert_eq!(refused(args).await, 404);
         for name in ["nope", "skills", "../virtx-stdio"] {
             assert_eq!(refused(here().abin(name)).await, 400, "{name}");
         }

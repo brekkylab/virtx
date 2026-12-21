@@ -894,10 +894,12 @@ pub unsafe extern "C" fn virtx_client_copy_file(
 }
 
 /// Answers with the sandboxes, as
-/// `[{"id": "...", "image": "algorithm:hex", "running": bool,
-/// "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...", "label"?}]}, ...]`, a
-/// port in the sandbox's `url` the loopback address a server on this machine answers for
-/// it.
+/// `[{"id": "...", "name"?: "...", "image": "algorithm:hex", "tag"?: "name:tag",
+/// "state": "up" | "parked" | "exited", "running": bool, "vcpus"?: n, "memory_mib"?: n,
+/// "disk_gib"?: n, "created_at"?: "RFC 3339",
+/// "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...", "label"?}],
+/// "abins"?: ["..."], "error"?: "..."}, ...]`, a port in the sandbox's `url` the loopback
+/// address a server on this machine answers for it.
 ///
 /// # Safety
 ///
@@ -914,9 +916,9 @@ pub unsafe extern "C" fn virtx_client_list_sandbox(client: *mut VirtxClient) -> 
 /// "vcpus": n, "memory_mib": n, "disk_gib": n, "gpu": bool, "gpu_memory_mib": n,
 /// "volumes": [{"volume": "...", "path": "/...", "readonly": bool}], "abins": ["..."]}`,
 /// the image as `{"type": "tag", "tag": "name:tag"}` or
-/// `{"type": "digest", "digest": "algorithm:hex"}` and all but it optional. Answers with the
-/// sandbox as `virtx_client_list_sandbox` answers each. Its ports, on either side, are
-/// forwarded with `virtx_port_forwarder_open`.
+/// `{"type": "digest", "digest": "algorithm:hex"}` and all but it optional. A volume without
+/// `"volume"` is an anonymous one. Answers with the sandbox as `virtx_client_list_sandbox`
+/// answers each. Its ports, on either side, are forwarded with `virtx_port_forwarder_open`.
 ///
 /// # Safety
 ///
@@ -1055,8 +1057,8 @@ pub unsafe extern "C" fn virtx_client_find_sandbox(
 }
 
 /// Resizes the sandbox `id`, given `{"id": "...", "vcpus": n, "memory_mib": n,
-/// "disk_gib": n}`, all but `id` optional. Answers with its size as it is to be, as
-/// `{"vcpus": n, "memory_mib": n, "disk_gib": n, "up": bool}`.
+/// "disk_gib": n}`, all but `id` optional. Answers with the sandbox, as
+/// `virtx_client_list_sandbox` answers each, its size as it is to be.
 ///
 /// # Safety
 ///

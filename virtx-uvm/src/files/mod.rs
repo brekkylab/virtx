@@ -131,8 +131,8 @@ impl Files {
         request: Request<Body>,
     ) -> Response {
         let sandbox = activity.sandbox();
-        let mounts: Arc<[(String, PathBuf)]> = sandbox.mounts().into();
-        let mut dirs: Vec<PathBuf> = mounts.iter().map(|(_, dir)| dir.clone()).collect();
+        let mounts: Arc<[(String, Option<PathBuf>)]> = sandbox.mounts().into();
+        let mut dirs: Vec<PathBuf> = mounts.iter().filter_map(|(_, dir)| dir.clone()).collect();
         dirs.sort();
         dirs.dedup();
         let volumes = dirs

@@ -91,8 +91,8 @@ pub struct MachineConfig {
 
     /// The window, in milliseconds, over which its process measures what it uses once the guest
     /// is up, and tells the host ([`usage`](crate::usage)): a sandbox's machine's, booted
-    /// where the server [`set_sampled`](crate::usage::set_sampled). `None`, as a build's
-    /// machine has, measures nothing.
+    /// where the server [`watch`](crate::usage::watch)es. `None`, as a build's machine has,
+    /// measures nothing.
     #[serde(default)]
     pub samples: Option<u64>,
 }

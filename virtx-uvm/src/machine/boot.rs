@@ -621,7 +621,9 @@ pub(super) fn boot(
         let mut sampling = machine
             .samples
             .map(|window| (window, Arc::clone(&for_guest)));
-        let said = Arc::new(Mutex::new(crate::usage::Said::default()));
+        let said = Arc::new(Mutex::new(crate::usage::Said::new(
+            u64::from(machine.spec.ram_mib) << 20,
+        )));
         move || {
             // Read only where a snapshot is taken, on x86_64 Linux.
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

@@ -204,7 +204,7 @@ pub struct Sample {
     /// When the window ended: milliseconds since the epoch, by the host's wall clock.
     pub at_ms: u64,
     /// How long the window was, in milliseconds: about what the server chose
-    /// (`usage::set_sampled`), longer where the process was stopped meanwhile.
+    /// (`usage::watch`), longer where the process was stopped meanwhile.
     pub window_ms: u64,
     /// The time the vCPUs ran in it, summed over them, in nanoseconds: `window_ms` in
     /// nanoseconds times the vCPUs where each ran all of it.
@@ -228,12 +228,13 @@ pub struct Sample {
 /// machine's process holds on the host all the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestMemory {
-    /// All there is: `/proc/meminfo`'s `MemTotal`.
+    /// All there is: `/proc/meminfo`'s `MemTotal`, never more than the machine was given.
     pub total: u64,
-    /// What was used, `MemTotal` less `MemAvailable`, as the agent last said it.
+    /// What was used, `MemTotal` less `MemAvailable`, as the agent last said it: never more than
+    /// `total`, whatever the agent said.
     pub used: u64,
     /// The most used the agent said in the window, or `used` where it said nothing new in it:
-    /// never less than `used`.
+    /// never less than `used`, nor more than `total`.
     pub used_peak: u64,
 }
 

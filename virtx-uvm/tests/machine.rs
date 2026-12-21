@@ -2269,36 +2269,36 @@ async fn the_embedder_decides_and_hears_of_each_flow_to_the_internet(home: Home)
     );
 }
 
-/// A sandbox's machine booted where the server asked for samples measures itself once it is up:
+/// A sandbox's machine booted where the server watches usage measures itself once it is up:
 /// each window, the time its vCPUs ran -- most of the window while a command spins on one of
 /// them -- the memory its process holds, its peak no less, and the memory the guest used as its
-/// agent says it, of all the guest has, which reach the server with the sandbox they came from.
+/// agent says it, of all the guest has, which the server hears with the sandbox they came from,
+/// and the sandbox keeps the last of while it is up.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn a_sandbox_s_machine_measures_itself_where_the_server_asked(home: Home) {
+async fn a_sandbox_s_machine_measures_itself_where_the_server_watches(home: Home) {
     use virtx_uvm::usage::{self, Sample};
 
-    let heard = Arc::new(Mutex::new(Vec::new()));
     // Windows of 5 s, not virtx cloud's 10: the server's to choose.
-    usage::set_sampled(Duration::from_secs(5), {
-        let heard = Arc::clone(&heard);
-        move |sandbox, root, sample| {
-            (heard.lock().unwrap()).push((sandbox.to_owned(), root.to_owned(), sample));
-        }
-    });
+    let mut watch = usage::watch(Duration::from_secs(5), 1000);
     let sandbox = home.sandbox(&small(), None).await;
     // One vCPU spun for two windows and more.
     let spin = "timeout 13 sh -c 'while :; do :; done'; true";
     let (lines, code) = run(&sandbox, &["sh", "-c", spin], None).await.unwrap();
     assert_eq!(code, 0, "{lines:?}");
+    let last = sandbox.usage();
     let id = sandbox.id().to_owned();
     close(sandbox).await;
 
-    let measured: Vec<Sample> = (heard.lock().unwrap().iter())
-        .filter(|(_, root, _)| *root == home.root)
-        .inspect(|(sandbox, _, _)| assert_eq!(*sandbox, id))
-        .map(|(_, _, sample)| *sample)
+    let measured: Vec<Sample> = std::iter::from_fn(|| watch.try_recv())
+        .filter(|measured| measured.root == home.root)
+        .inspect(|measured| assert_eq!(measured.sandbox, id))
+        .map(|measured| measured.sample)
         .collect();
     assert!(measured.len() >= 2, "measured too little: {measured:?}");
+    assert!(
+        last.is_some_and(|last| measured.contains(&last)),
+        "the last kept: {last:?} of {measured:?}"
+    );
     for sample in &measured {
         assert!(
             (5_000..10_000).contains(&sample.window_ms),
@@ -4475,7 +4475,7 @@ fn main() -> ExitCode {
     // A machine measures itself on Linux and macOS alone.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     beside.extend(tests![
-        a_sandbox_s_machine_measures_itself_where_the_server_asked
+        a_sandbox_s_machine_measures_itself_where_the_server_watches
     ]);
     // A guest is the host's architecture, and only an x86_64 one runs i386 programs.
     #[cfg(target_arch = "x86_64")]

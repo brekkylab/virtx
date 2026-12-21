@@ -1,12 +1,13 @@
 //! What each sandbox's machine uses of its host, as its own process measures it, for an embedder
 //! that shows a sandbox's CPU and memory over time.
 //!
-//! A server that [`set_sampled`] has each sandbox's machine measure itself once it is up: every
+//! A server that [`watch`]es has each sandbox's machine measure itself once it is up: every
 //! [`TICK`], the time its vCPUs ran and the memory it holds, and every window the server chose a
 //! [`Sample`] of it -- the time they ran in it, the most they ran in any one second of it, the
-//! memory held as it ended and the most held at once in it -- which reaches the server's
-//! [`set_sampled`] with the sandbox it came from. A server that never says it boots its machines
-//! as before: nothing is measured, and no thread wakes for it.
+//! memory held as it ended and the most held at once in it -- which the server hears on its
+//! [`Watch`] with the sandbox it came from ([`Measured`]), and which the sandbox keeps the last of
+//! while its machine is up ([`Sandbox::usage`](crate::Sandbox::usage)). A server that never
+//! watches boots its machines as before: nothing is measured, and no thread wakes for it.
 //!
 //! The time is the vCPUs' alone, the threads libkrun names `fc_vcpu`: the process's other
 //! threads -- the network's, the disks', the VMM's -- are its host's work for the guest, not the
@@ -30,5 +31,5 @@ mod sampled;
 
 pub use crate::machine::wire::{GuestMemory, Sample};
 pub(crate) use measure::{Said, start};
-pub use sampled::{TICK, set_sampled};
+pub use sampled::{Measured, TICK, Watch, watch};
 pub(crate) use sampled::{sampled, wanted};

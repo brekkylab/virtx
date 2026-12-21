@@ -146,6 +146,51 @@ fn watch_thrashing() {
     }
 }
 
+/// How often the guest's memory is said, once the host has asked ([`CtrlReq::Memory`]).
+const MEMORY_EVERY: Duration = Duration::from_secs(1);
+
+/// Whether the guest's memory is said: from the host's first [`CtrlReq::Memory`] on, so a host
+/// that never asks has no thread and nothing read for it.
+static SAYING_MEMORY: std::sync::Once = std::sync::Once::new();
+
+/// Say the guest's memory on `out` every [`MEMORY_EVERY`], from a thread of its own, from the
+/// first time the host asks on.
+fn say_memory(out: &Out) {
+    SAYING_MEMORY.call_once(|| {
+        let out = Arc::clone(out);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(MEMORY_EVERY);
+                if let Some((total, used)) = read_memory() {
+                    send(&out, &CtrlResp::Memory { total, used });
+                }
+            }
+        });
+    });
+}
+
+/// All the guest's memory and what is used of it now, by [`memory_of`].
+fn read_memory() -> Option<(u64, u64)> {
+    memory_of(&fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// Of `/proc/meminfo`, in bytes: all there is (`MemTotal`), and what is used of it, all there is
+/// less what programs can have without swapping (`MemAvailable`): the free memory, and the page
+/// cache and other caches the kernel gives back for them. `None` where it says either not.
+fn memory_of(meminfo: &str) -> Option<(u64, u64)> {
+    let total = meminfo_kib(meminfo, "MemTotal")?;
+    let available = meminfo_kib(meminfo, "MemAvailable")?;
+    Some((total << 10, total.saturating_sub(available) << 10))
+}
+
+/// The kibibytes `/proc/meminfo` gives `field`: a line `<field>:  <n> kB`.
+fn meminfo_kib(meminfo: &str, field: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        let rest = line.strip_prefix(field)?.strip_prefix(':')?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
+
 /// The cgroup for commands, made: its `pids.max` the kernel's threads or pids, the fewer, less
 /// [`AGENT_PIDS`], and each command's that less [`JOB_PIDS_ROOM`]; its `memory.max` the
 /// machine's less [`AGENT_MEMORY`], and each command's that less [`JOB_ROOM`]. What it could not
@@ -222,10 +267,8 @@ fn oom_killed(own: &Path) -> bool {
 
 /// The machine's memory, in bytes: `MemTotal` in `/proc/meminfo`.
 fn memory_total() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info.lines().find(|line| line.starts_with("MemTotal:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib << 10)
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    Some(meminfo_kib(&meminfo, "MemTotal")? << 10)
 }
 
 /// `command`'s process put in a cgroup of its own under [`JOBS`] before it starts, if there is
@@ -914,6 +957,7 @@ fn serve() -> io::Result<()> {
                 });
             }
             CtrlReq::Ping => send(&out, &CtrlResp::Pong),
+            CtrlReq::Memory => say_memory(&out),
         }
     }
     Ok(())
@@ -1621,5 +1665,16 @@ mod tests {
         assert_eq!(below_root("data/a.txt"), Err(IoFailure::Forbidden));
         assert_eq!(below_root("/data/../etc"), Err(IoFailure::Forbidden));
         assert_eq!(below_root("/sys"), Err(IoFailure::NotFound));
+    }
+
+    /// The guest's memory is `/proc/meminfo`'s as the kernel writes it, each field by its whole
+    /// name, in bytes: used is all there is less what programs can have, so the page cache,
+    /// which the kernel gives back for them, is not used.
+    #[test]
+    fn the_memory_used_is_all_there_is_less_what_programs_can_have() {
+        let meminfo = "MemTotalx:  9 kB\nMemTotal:        1004000 kB\nMemFree:          100000 kB\n\
+                       MemAvailable:     804000 kB\nCached:           700000 kB\n";
+        assert_eq!(memory_of(meminfo), Some((1_004_000 * 1024, 200_000 * 1024)));
+        assert_eq!(memory_of("MemTotal: 1000 kB\nMemFree: 10 kB\n"), None);
     }
 }

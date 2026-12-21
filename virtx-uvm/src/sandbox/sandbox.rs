@@ -23,7 +23,7 @@ use super::record::Record;
 use super::upper::Upper;
 use super::{Error, Job};
 use crate::backend::{Backing, Held, Stored, Wanted};
-use crate::machine::wire::{CtrlResp, Taken};
+use crate::machine::wire::{CtrlResp, Sample, Taken};
 use crate::{
     Digest, ImageHold, ImageStore, ImageStoreError, Machine, MachineConfig, MachineSpec, Ports,
     Reference, Room, SandboxDisk, VolumeHold, VolumeMount, VolumeStore,
@@ -198,6 +198,8 @@ struct Up {
     /// Who waits for its guest to say it has synced: shared with what reads the machine, which
     /// answers it even once the machine has been taken out of the state.
     synced: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    /// The last it measured of itself, where its server watches its usage.
+    sampled: Option<Sample>,
 }
 
 /// A sandbox: a machine booted as it was made, again whenever it is needed after it was
@@ -637,6 +639,8 @@ impl Sandbox {
             // Set as each of its machines boots ([`Sandbox::wake`]).
             sandbox_disk: None,
             snapshots: Some(root.join(SNAPSHOTS)),
+            // Set as each of its machines boots ([`Sandbox::wake`]).
+            samples: None,
         };
         let disk_gib = args.disk_gib.unwrap_or(DEFAULT_DISK_GIB);
         let exited = record.as_ref().is_some_and(|record| record.exited);
@@ -712,6 +716,15 @@ impl Sandbox {
     pub fn up_since(&self) -> Option<SystemTime> {
         match &*self.state.lock().unwrap() {
             State::Up(up) => Some(up.since.0),
+            _ => None,
+        }
+    }
+
+    /// What its machine last measured of itself, while it is up and has measured a window, where
+    /// its server [watches](crate::usage::watch) its usage; `None` otherwise.
+    pub fn usage(&self) -> Option<Sample> {
+        match &*self.state.lock().unwrap() {
+            State::Up(up) => up.sampled,
             _ => None,
         }
     }
@@ -1183,6 +1196,8 @@ impl Sandbox {
             *booting.served.lock().unwrap() = Some(source.is_some());
             config.sandbox_disk = Some(SandboxDisk { source });
             config.spec.outward = crate::outward::given(&booting.root);
+            config.samples = crate::usage::wanted()
+                .map(|window| u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
             Ok::<_, Error>((Machine::start(config, &vm)?, held))
         });
         let (machine, held) = machine.await??;
@@ -1201,6 +1216,7 @@ impl Sandbox {
                     _room: room.take(),
                     starting: Arc::clone(&starting),
                     synced: Arc::clone(&synced),
+                    sampled: None,
                 });
                 // Told while the state is held, so its going down, however soon, is told after.
                 super::runs::up(&self.id, &self.root, since.0);
@@ -1378,7 +1394,20 @@ impl Sandbox {
                     }
                 }
                 CtrlResp::Told(message) => crate::outward::told(&self.id, &self.root, message),
-                CtrlResp::Ready(_) | CtrlResp::Log { .. } | CtrlResp::Pong | CtrlResp::Waiting => {}
+                // Heard before it is kept, so the last kept is one heard.
+                CtrlResp::Sampled(sample) => {
+                    crate::usage::sampled(&self.id, &self.root, sample);
+                    if let State::Up(up) = &mut *self.state.lock().unwrap()
+                        && Arc::ptr_eq(&up.machine, machine)
+                    {
+                        up.sampled = Some(sample);
+                    }
+                }
+                CtrlResp::Ready(_)
+                | CtrlResp::Log { .. }
+                | CtrlResp::Pong
+                | CtrlResp::Memory { .. }
+                | CtrlResp::Waiting => {}
             }
         }
         // Gone, and what ran in it with it: killed, as far as anything in it can tell. Parked,

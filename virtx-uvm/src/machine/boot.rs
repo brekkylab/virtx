@@ -616,6 +616,14 @@ pub(super) fn boot(
         let info_after = info.clone();
         let rootfs = machine.rootfs.clone();
         let snapshots = machine.snapshots.clone();
+        // Measured from the guest's coming up, its vCPUs' threads there to be found, and once;
+        // what the agent says of the guest's memory kept here for it.
+        let mut sampling = machine
+            .samples
+            .map(|window| (window, Arc::clone(&for_guest)));
+        let said = Arc::new(Mutex::new(crate::usage::Said::new(
+            u64::from(machine.spec.ram_mib) << 20,
+        )));
         move || {
             // Read only where a snapshot is taken, on x86_64 Linux.
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -666,7 +674,11 @@ pub(super) fn boot(
                     }
                     continue;
                 }
-                *heard.lock().unwrap() = Some(Instant::now());
+                // The guest's memory is said from a thread of the agent's own, which shows
+                // nothing of whether the agent answers.
+                if !matches!(message, CtrlResp::Memory { .. }) {
+                    *heard.lock().unwrap() = Some(Instant::now());
+                }
                 let _ = match message {
                     CtrlResp::Ready(_) => {
                         if let Some(disk) = &booting {
@@ -676,9 +688,30 @@ pub(super) fn boot(
                         if let Some(dir) = &restored {
                             snapshot::restore_ready(dir);
                         }
+                        if let Some((window, for_samples)) = sampling.take() {
+                            let ask = move || {
+                                let _ =
+                                    wire::send(&mut *for_samples.lock().unwrap(), &CtrlReq::Memory);
+                            };
+                            let said = Arc::clone(&said);
+                            crate::usage::start(
+                                Duration::from_millis(window),
+                                ask,
+                                said,
+                                |sample| {
+                                    let _ = send(&CtrlResp::Sampled(sample));
+                                },
+                            );
+                        }
                         send(&CtrlResp::Ready(addresses.clone()))
                     }
                     CtrlResp::Pong => Ok(()),
+                    CtrlResp::Memory { total, used } => {
+                        said.lock().unwrap().said(Instant::now(), total, used);
+                        Ok(())
+                    }
+                    // This process's to say: the guest's goes no further.
+                    CtrlResp::Sampled(_) => Ok(()),
                     message => send(&message),
                 };
             }

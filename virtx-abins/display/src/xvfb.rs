@@ -134,8 +134,12 @@ impl Server {
 
         let deadline = Instant::now() + START_TIMEOUT;
         let mut up = false;
-        while !(up && server.framebuffer.exists()) {
+        loop {
+            // Read before the check, so that the pass which hears the number ends the wait.
             up |= said.read(&mut [0; 8]).is_ok_and(|n| n > 0);
+            if up && server.framebuffer.exists() {
+                break;
+            }
             if let Ok(Some(status)) = server.child.try_wait() {
                 return Err(format!(
                     "{what} ended as it started ({status}):\n{}",

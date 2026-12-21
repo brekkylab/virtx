@@ -63,8 +63,8 @@ pub struct SandboxExecArgs {
     pub timeout_ms: Option<u64>,
 
     /// Variables set for the process on top of the guest's environment, each name to its value:
-    /// one the guest has already is overridden. A name that is empty or holds `=` or NUL is
-    /// refused.
+    /// one the guest has already is overridden. A name that is empty or holds `=` or NUL, and a
+    /// value that holds NUL, are refused.
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -73,23 +73,44 @@ pub struct SandboxExecArgs {
     pub env: BTreeMap<String, String>,
 
     /// The process's working directory, made first where it is not there. The guest's default
-    /// when unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// when unset; an empty one, or one that holds NUL, is refused.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "directory"
+    )]
     pub cwd: Option<String>,
 }
 
-/// An exec's `env`, each name one a process's environment can hold.
+/// An exec's `env`, each name and value one a process's environment can hold.
 fn variables<'de, D: Deserializer<'de>>(to: D) -> Result<BTreeMap<String, String>, D::Error> {
     let env = BTreeMap::<String, String>::deserialize(to)?;
-    match env
-        .keys()
-        .find(|name| name.is_empty() || name.contains(['=', '\0']))
-    {
-        Some(name) => Err(de::Error::custom(format_args!(
+    let unheld = env.iter().find_map(|(name, value)| {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            Some(format!("the name {name:?}"))
+        } else {
+            value
+                .contains('\0')
+                .then(|| format!("NUL in {name:?}'s value"))
+        }
+    });
+    match unheld {
+        Some(unheld) => Err(de::Error::custom(format_args!(
             "an object of variables' names to their values, each name not empty and without `=` \
-             or NUL, not {name:?}"
+             or NUL and each value without NUL, not with {unheld}"
         ))),
         None => Ok(env),
+    }
+}
+
+/// An exec's `cwd`, a path a process can be started in.
+fn directory<'de, D: Deserializer<'de>>(to: D) -> Result<Option<String>, D::Error> {
+    let cwd = Option::<String>::deserialize(to)?;
+    match cwd.as_deref() {
+        Some(dir) if dir.is_empty() || dir.contains('\0') => Err(de::Error::custom(
+            "a directory's path, not empty and without NUL",
+        )),
+        _ => Ok(cwd),
     }
 }
 
@@ -294,15 +315,21 @@ mod tests {
     }
 
     #[test]
-    fn an_env_name_no_environment_holds_is_refused() {
+    fn an_env_or_a_cwd_no_process_can_be_given_is_refused() {
+        let refused = |value| serde_json::from_value::<SandboxExecArgs>(value).unwrap_err();
         for name in ["", "A=B", "A\0"] {
-            let value = json!({"cmd": ["env"], "env": {name: "1"}});
-            let refused = serde_json::from_value::<SandboxExecArgs>(value).unwrap_err();
-            assert!(
-                refused.to_string().contains("variables' names"),
-                "{name:?}: {refused}"
-            );
+            let said = refused(json!({"cmd": ["env"], "env": {name: "1"}})).to_string();
+            assert!(said.contains(&format!("the name {name:?}")), "{said}");
         }
+        let said = refused(json!({"cmd": ["env"], "env": {"A": "a\0b"}})).to_string();
+        assert!(said.contains(r#"NUL in "A"'s value"#), "{said}");
+        for cwd in ["", "/a\0b"] {
+            let said = refused(json!({"cmd": ["pwd"], "cwd": cwd})).to_string();
+            assert!(said.contains("a directory's path"), "{cwd:?}: {said}");
+        }
+        let unset = json!({"cmd": ["pwd"], "cwd": null});
+        let unset = serde_json::from_value::<SandboxExecArgs>(unset).unwrap();
+        assert_eq!(unset.cwd, None);
     }
 
     #[test]

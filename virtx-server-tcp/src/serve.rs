@@ -1514,7 +1514,19 @@ mod tests {
                 "POST",
                 "sandboxes/nobody/jobs/exec/",
                 r#"{"cmd": ["ls"], "env": {"A=B": "1"}}"#,
-                r#"env: an object of variables' names to their values, each name not empty and without `=` or NUL, not "A=B""#,
+                r#"env: an object of variables' names to their values, each name not empty and without `=` or NUL and each value without NUL, not with the name "A=B""#,
+            ),
+            (
+                "POST",
+                "sandboxes/nobody/jobs/exec/",
+                r#"{"cmd": ["ls"], "env": {"A": "a\u0000b"}}"#,
+                r#"env: an object of variables' names to their values, each name not empty and without `=` or NUL and each value without NUL, not with NUL in "A"'s value"#,
+            ),
+            (
+                "POST",
+                "sandboxes/nobody/jobs/exec/",
+                r#"{"cmd": ["ls"], "cwd": ""}"#,
+                r#"cwd: a directory's path, not empty and without NUL, not """#,
             ),
             (
                 "POST",

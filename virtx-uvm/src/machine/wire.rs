@@ -197,8 +197,8 @@ pub enum CtrlResp {
 }
 
 /// What a machine's process measured of itself over a window (`crate::usage`): the time the
-/// guest's vCPUs ran in it, the memory the process held, and the memory the guest used as its
-/// agent said it.
+/// guest's vCPUs ran in it and waited for a host CPU, the memory the process held, and the memory
+/// the guest used as its agent said it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sample {
     /// When the window ended: milliseconds since the epoch, by the host's wall clock.
@@ -212,6 +212,11 @@ pub struct Sample {
     /// The most the vCPUs ran, summed over them, in any one second of it, in nanoseconds: the
     /// busiest second, which the window's sum averages away.
     pub cpu_peak_ns: u64,
+    /// The time the vCPUs were ready to run in it but had no host CPU, summed over them, in
+    /// nanoseconds, which `cpu_ns` does not show: kept from them by the host's other threads, the
+    /// machine's own and its other vCPUs among them, or by a CPU limit on its process. None where
+    /// the host does not count it: on macOS, and on a Linux kernel that keeps no schedstat.
+    pub cpu_waited_ns: Option<u64>,
     /// The memory the process held on the host as it ended, in bytes: the guest's as far as the
     /// guest has touched it, its page cache among it, and libkrun's own.
     pub memory: u64,

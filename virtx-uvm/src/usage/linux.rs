@@ -1,13 +1,13 @@
-//! A Linux host's readings of a machine's process, from `/proc/self`: each vCPU's run time from
-//! its thread's `schedstat`, and the memory held, the resident set and its peak, which
-//! `clear_refs` resets.
+//! A Linux host's readings of a machine's process, from `/proc/self`: each vCPU's run time and
+//! the time it waited for a CPU, from its thread's `schedstat`, and the memory held, the resident
+//! set and its peak, which `clear_refs` resets.
 
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
 use super::measure::Memory;
 #[cfg(target_os = "linux")]
-use super::measure::is_vcpu;
+use super::measure::{Ran, is_vcpu};
 
 /// The guest's vCPUs, by their threads' directories under `/proc/self/task`, and the nanoseconds
 /// in a clock tick of a thread's `stat`.
@@ -40,22 +40,30 @@ impl Vcpus {
         }
     }
 
-    /// The time the vCPUs have run, summed, in nanoseconds: of each one's `schedstat`, or of its
-    /// `stat` in clock ticks where the kernel keeps no schedstat. A thread gone counts nothing.
-    pub(super) fn ran_ns(&self) -> u64 {
-        (self.threads.iter())
-            .filter_map(|thread| {
-                let schedstat = std::fs::read_to_string(thread.join("schedstat")).ok();
-                match schedstat.as_deref().and_then(schedstat_ns) {
-                    Some(ns) => Some(ns),
-                    None => std::fs::read_to_string(thread.join("stat"))
-                        .ok()
-                        .as_deref()
-                        .and_then(stat_ticks)
-                        .map(|ticks| ticks.saturating_mul(self.ns_per_tick)),
+    /// What the vCPUs have run, summed: of each one's `schedstat`, the time it ran and the time it
+    /// waited; or, where the kernel keeps no schedstat, of its `stat`, the time it ran in clock
+    /// ticks, and then no time waited for any of them. A thread gone counts nothing.
+    pub(super) fn ran(&self) -> Ran {
+        let mut ran = Ran {
+            ns: 0,
+            waited_ns: Some(0),
+        };
+        for thread in &self.threads {
+            let schedstat = std::fs::read_to_string(thread.join("schedstat")).ok();
+            let (ns, waited_ns) = match schedstat.as_deref().and_then(schedstat_ns) {
+                Some((ns, waited_ns)) => (ns, Some(waited_ns)),
+                None => {
+                    let stat = std::fs::read_to_string(thread.join("stat")).ok();
+                    match stat.as_deref().and_then(stat_ticks) {
+                        Some(ticks) => (ticks.saturating_mul(self.ns_per_tick), None),
+                        None => continue,
+                    }
                 }
-            })
-            .fold(0u64, u64::saturating_add)
+            };
+            ran.ns = ran.ns.saturating_add(ns);
+            ran.waited_ns = (ran.waited_ns.zip(waited_ns)).map(|(sum, ns)| sum.saturating_add(ns));
+        }
+        ran
     }
 }
 
@@ -106,10 +114,11 @@ fn status_kib(status: &str, field: &str) -> Option<u64> {
     })
 }
 
-/// The time a thread has run, in nanoseconds, as `/proc/<pid>/task/<tid>/schedstat` gives it:
-/// its first number.
-fn schedstat_ns(schedstat: &str) -> Option<u64> {
-    schedstat.split_whitespace().next()?.parse().ok()
+/// The time a thread has run and the time it was ready to run but waited for a CPU, in
+/// nanoseconds, as `/proc/<pid>/task/<tid>/schedstat` gives them: its first two numbers.
+fn schedstat_ns(schedstat: &str) -> Option<(u64, u64)> {
+    let mut numbers = schedstat.split_whitespace().map(str::parse::<u64>);
+    Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
 }
 
 /// The clock ticks a thread has run, in user and system mode, as `/proc/<pid>/task/<tid>/stat`
@@ -129,13 +138,15 @@ mod tests {
     use super::*;
 
     /// What `/proc` says of a thread and of the process is read as the kernel writes it: a
-    /// thread's run time, the first number of its schedstat, or its user and system ticks after
-    /// its name, parentheses in the name and all; and memory, the resident set and its peak with
-    /// the huge pages neither counts, each field by its whole name, in bytes.
+    /// thread's run time and its wait, the first two numbers of its schedstat, or its run time as
+    /// its user and system ticks after its name, parentheses in the name and all; and memory, the
+    /// resident set and its peak with the huge pages neither counts, each field by its whole name,
+    /// in bytes.
     #[test]
     fn proc_is_read_as_the_kernel_writes_it() {
-        assert_eq!(schedstat_ns("12345678 900 42\n"), Some(12_345_678));
+        assert_eq!(schedstat_ns("12345678 900 42\n"), Some((12_345_678, 900)));
         assert_eq!(schedstat_ns("x 1 2"), None);
+        assert_eq!(schedstat_ns("12345678"), None);
         let odd = "7 (a (b) c) R 1 7 7 0 -1 0 0 0 0 0 150 25 0 0 20 0 1 0";
         assert_eq!(stat_ticks(odd), Some(175));
         assert_eq!(stat_ticks("7 (short) R 1 2"), None);

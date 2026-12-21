@@ -10,8 +10,9 @@ use tokio::sync::{Semaphore, mpsc};
 
 use super::Sample;
 
-/// How often a machine reads the time its vCPUs ran and the memory it holds: the second the
-/// busiest is told by, the same for every server, so that a sample's peak means one thing.
+/// How often a machine reads the time its vCPUs ran and waited and the memory it holds: the
+/// second the busiest is told by, the same for every server, so that a sample's peak means one
+/// thing.
 pub const TICK: Duration = Duration::from_secs(1);
 
 /// What a sandbox's machine measured, with the sandbox and the root it was made under.
@@ -61,6 +62,12 @@ impl Sample {
     /// The vCPUs busy in the busiest second of the window.
     pub fn vcpus_busy_peak(&self) -> f64 {
         self.cpu_peak_ns as f64 / 1e9
+    }
+
+    /// The vCPUs ready to run over the window but waiting for a host CPU, on average: `0.5` where
+    /// one waited half of it. `None` where the host does not count it.
+    pub fn vcpus_waiting(&self) -> Option<f64> {
+        (self.cpu_waited_ns).map(|ns| ns as f64 / (self.window_ms.max(1) as f64 * 1e6))
     }
 }
 
@@ -130,7 +137,7 @@ mod tests {
     /// A watch has its machines measure over whole ticks, one at the least, and hears each
     /// sample in order, as many waiting as it keeps, counting those let go of past it; watched
     /// again, the last hears, and the first no more. A sample tells the vCPUs busy, on average
-    /// and in its busiest second.
+    /// and in its busiest second, and those waiting for a CPU, where the host counted it.
     #[test]
     fn a_watch_hears_each_sample_as_far_as_it_keeps_and_counts_the_rest() {
         let sample = |at_ms| Sample {
@@ -138,6 +145,7 @@ mod tests {
             window_ms: 10_000,
             cpu_ns: 15_000_000_000,
             cpu_peak_ns: 2_000_000_000,
+            cpu_waited_ns: Some(5_000_000_000),
             memory: 0,
             memory_peak: 0,
             guest: None,
@@ -164,6 +172,12 @@ mod tests {
             (heard.sample.vcpus_busy(), heard.sample.vcpus_busy_peak()),
             (1.5, 2.0)
         );
+        assert_eq!(heard.sample.vcpus_waiting(), Some(0.5));
+        let uncounted = Sample {
+            cpu_waited_ns: None,
+            ..sample(0)
+        };
+        assert_eq!(uncounted.vcpus_waiting(), None);
 
         let mut second = watch(Duration::ZERO, 0);
         assert_eq!(wanted(), Some(TICK));

@@ -71,19 +71,39 @@ pub(super) struct Memory {
     pub(super) peak: u64,
 }
 
+/// What the vCPUs have run, summed over them, in nanoseconds: the time they ran, and the time they
+/// were ready to run but waited for a CPU, where the host counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ran {
+    pub(super) ns: u64,
+    pub(super) waited_ns: Option<u64>,
+}
+
+impl Ran {
+    /// What was run since `earlier`.
+    fn since(self, earlier: Ran) -> Ran {
+        Ran {
+            ns: self.ns.saturating_sub(earlier.ns),
+            waited_ns: (self.waited_ns.zip(earlier.waited_ns))
+                .map(|(now, then)| now.saturating_sub(then)),
+        }
+    }
+}
+
 /// Whether a thread named `name` is one of the guest's vCPUs.
 pub(super) fn is_vcpu(name: &str) -> bool {
     name.trim_end().starts_with("fc_vcpu")
 }
 
 /// What a window has added up so far: when it started, by this host's monotonic clock, the time
-/// the vCPUs ran in it, the most they ran in one second of it, and the most memory held at any
-/// tick of it.
+/// the vCPUs ran in it, the most they ran in one second of it, the time they waited in it where
+/// the host counted it, and the most memory held at any tick of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Window {
     started: Instant,
     cpu_ns: u64,
     cpu_peak_ns: u64,
+    cpu_waited_ns: Option<u64>,
     memory_peak: u64,
 }
 
@@ -93,16 +113,20 @@ impl Window {
             started,
             cpu_ns: 0,
             cpu_peak_ns: 0,
+            cpu_waited_ns: None,
             memory_peak: 0,
         }
     }
 
-    /// The vCPUs ran `ran_ns` in the `elapsed` since the last tick: counted, and as a second's
-    /// worth, the busiest if it is. A tick that took no time, which only a clock that did not
-    /// move gives, is no second's.
-    fn tick(&mut self, ran_ns: u64, elapsed: Duration) {
-        self.cpu_ns = self.cpu_ns.saturating_add(ran_ns);
-        let per_second = (u128::from(ran_ns) * 1_000_000_000).checked_div(elapsed.as_nanos());
+    /// The vCPUs ran `ran` in the `elapsed` since the last tick: counted, the time they waited
+    /// too where the host counted it, and as a second's worth, the busiest if it is. A tick that
+    /// took no time, which only a clock that did not move gives, is no second's.
+    fn tick(&mut self, ran: Ran, elapsed: Duration) {
+        self.cpu_ns = self.cpu_ns.saturating_add(ran.ns);
+        if let Some(waited) = ran.waited_ns {
+            self.cpu_waited_ns = Some(self.cpu_waited_ns.unwrap_or(0).saturating_add(waited));
+        }
+        let per_second = (u128::from(ran.ns) * 1_000_000_000).checked_div(elapsed.as_nanos());
         if let Some(per_second) = per_second {
             let per_second = u64::try_from(per_second).unwrap_or(u64::MAX);
             self.cpu_peak_ns = self.cpu_peak_ns.max(per_second);
@@ -129,6 +153,7 @@ impl Window {
             window_ms: u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
             cpu_ns: self.cpu_ns,
             cpu_peak_ns: self.cpu_peak_ns,
+            cpu_waited_ns: self.cpu_waited_ns,
             memory: memory.resident,
             memory_peak: self.memory_peak.max(memory.peak).max(memory.resident),
             guest,
@@ -159,12 +184,12 @@ pub(crate) fn start(
         .spawn(move || {
             let vcpus = host::Vcpus::find();
             host::reset_peak();
-            let mut last = (Instant::now(), vcpus.ran_ns());
+            let mut last = (Instant::now(), vcpus.ran());
             let mut window = Window::new(last.0);
             loop {
                 std::thread::sleep(super::TICK);
-                let now = (Instant::now(), vcpus.ran_ns());
-                window.tick(now.1.saturating_sub(last.1), now.0 - last.0);
+                let now = (Instant::now(), vcpus.ran());
+                window.tick(now.1.since(last.1), now.0 - last.0);
                 last = now;
                 let memory = host::memory().unwrap_or_default();
                 window.held(memory);
@@ -255,25 +280,29 @@ mod tests {
     }
 
     /// A window counts every tick's run time, its peak the busiest tick's as a second's worth --
-    /// half a second's run in half a second is a whole second's -- and its sample is as long as
-    /// it ran, with the memory held as it ends and a peak the most held at any tick, the host's
-    /// own peak among them, never under what is held as it ends; and the guest's memory as the
-    /// agent said it.
+    /// half a second's run in half a second is a whole second's -- and every tick's wait the host
+    /// counted, none where it counted none; and its sample is as long as it ran, with the memory
+    /// held as it ends and a peak the most held at any tick, the host's own peak among them, never
+    /// under what is held as it ends; and the guest's memory as the agent said it.
     #[test]
     fn a_window_counts_each_tick_and_its_peaks_are_the_busiest_second_and_the_most_held() {
         let started = Instant::now();
         let mut window = Window::new(started);
-        window.tick(200_000_000, Duration::from_secs(1));
+        let ran = |ns, waited_ns| Ran { ns, waited_ns };
+        window.tick(ran(200_000_000, Some(30_000_000)), Duration::from_secs(1));
         window.held(Memory {
             resident: 4096,
             peak: 4096,
         });
-        window.tick(500_000_000, Duration::from_millis(500));
+        window.tick(
+            ran(500_000_000, Some(70_000_000)),
+            Duration::from_millis(500),
+        );
         window.held(Memory {
             resident: 1024,
             peak: 3072,
         });
-        window.tick(7, Duration::ZERO);
+        window.tick(ran(7, None), Duration::ZERO);
         let guest = GuestMemory {
             total: 4096,
             used: 512,
@@ -292,6 +321,7 @@ mod tests {
                 window_ms: 10_000,
                 cpu_ns: 700_000_007,
                 cpu_peak_ns: 1_000_000_000,
+                cpu_waited_ns: Some(100_000_000),
                 memory: 2048,
                 memory_peak: 4096,
                 guest: Some(guest),
@@ -299,15 +329,39 @@ mod tests {
         );
         let fresh = Window::new(ended).sample(ended, 0, memory, None);
         assert_eq!(fresh.memory_peak, 2048, "never under what is held");
+        assert_eq!(fresh.cpu_waited_ns, None, "no wait counted");
+        let mut uncounted = Window::new(started);
+        uncounted.tick(ran(1, None), Duration::from_secs(1));
+        assert_eq!(uncounted.cpu_waited_ns, None, "on a host that counts none");
     }
 
-    /// A thread is a vCPU where libkrun named it one, and this process's host gives it the time
-    /// such a thread has run, most of what the thread says it ran, and the memory the process
-    /// holds, its peak no less.
+    /// What was run between two readings is their difference, the time waited none where either
+    /// reading counted none, and nothing where the sum went down, as a thread gone makes it.
+    #[test]
+    fn what_ran_between_two_readings_is_their_difference() {
+        let ran = |ns, waited_ns| Ran { ns, waited_ns };
+        assert_eq!(
+            ran(900, Some(50)).since(ran(400, Some(20))),
+            ran(500, Some(30))
+        );
+        assert_eq!(ran(900, Some(50)).since(ran(400, None)), ran(500, None));
+        assert_eq!(ran(900, None).since(ran(400, Some(20))), ran(500, None));
+        assert_eq!(
+            ran(300, Some(10)).since(ran(400, Some(20))),
+            ran(0, Some(0)),
+            "a thread gone"
+        );
+    }
+
+    /// A thread is a vCPU where libkrun named it one, and this process's host gives the time such
+    /// threads have run, most of what they say they ran, and on a Linux kernel that keeps
+    /// schedstat the time they waited for a CPU, a good part of what two of them on one CPU kept
+    /// from each other, where macOS counts none; and the memory the process holds, its peak no
+    /// less.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn the_host_gives_a_vcpu_s_run_time_and_the_memory_held() {
-        use std::sync::mpsc;
+    fn the_host_gives_vcpus_run_time_their_wait_and_the_memory_held() {
+        use std::sync::{Barrier, mpsc};
 
         /// The time the calling thread has run, by its own clock.
         fn ran() -> Duration {
@@ -320,23 +374,73 @@ mod tests {
             Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
         }
 
+        /// One of the CPUs this thread may run on, as a set of it alone.
+        #[cfg(target_os = "linux")]
+        fn one_cpu() -> libc::cpu_set_t {
+            // SAFETY: cpu_set_t is a bit array, for which zero is a value; sched_getaffinity
+            // writes at most the size it is given of it; CPU_ISSET and CPU_SET are given a CPU
+            // under CPU_SETSIZE.
+            unsafe {
+                let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+                let read = libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut allowed);
+                assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
+                let cpu = (0..libc::CPU_SETSIZE as usize)
+                    .find(|&cpu| libc::CPU_ISSET(cpu, &allowed))
+                    .unwrap();
+                let mut one: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(cpu, &mut one);
+                one
+            }
+        }
+
         assert!(is_vcpu("fc_vcpu 11\n") && !is_vcpu("vmm worker"));
+        #[cfg(target_os = "linux")]
+        let cpu = one_cpu();
         let (spun, has_spun) = mpsc::channel();
-        let (done, wait) = mpsc::channel::<()>();
-        let vcpu = std::thread::Builder::new()
-            .name("fc_vcpu 0".into())
-            .spawn(move || {
-                while ran() < Duration::from_millis(300) {}
-                spun.send(()).unwrap();
-                let _ = wait.recv();
+        let both = Arc::new(Barrier::new(2));
+        let counted = Arc::new(Barrier::new(3));
+        let vcpus: Vec<_> = (0..2)
+            .map(|n| {
+                let (spun, both, counted) = (spun.clone(), both.clone(), counted.clone());
+                std::thread::Builder::new()
+                    .name(format!("fc_vcpu {n}"))
+                    .spawn(move || {
+                        #[cfg(target_os = "linux")]
+                        // SAFETY: sched_setaffinity reads the set it is given.
+                        let pinned = match unsafe {
+                            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &cpu)
+                        } {
+                            0 => Ok(()),
+                            _ => Err(std::io::Error::last_os_error()),
+                        };
+                        #[cfg(target_os = "macos")]
+                        let pinned = std::io::Result::Ok(());
+                        both.wait();
+                        while ran() < Duration::from_millis(300) {}
+                        spun.send(()).unwrap();
+                        counted.wait();
+                        pinned
+                    })
+                    .unwrap()
             })
-            .unwrap();
+            .collect();
         has_spun.recv().unwrap();
-        let ran_ns = host::Vcpus::find().ran_ns();
-        done.send(()).unwrap();
-        vcpu.join().unwrap();
-        // 200 ms, not 300: a kernel without schedstat counts in clock ticks.
-        assert!(ran_ns >= 200_000_000, "{ran_ns} ns");
+        has_spun.recv().unwrap();
+        let vcpus_ran = host::Vcpus::find().ran();
+        counted.wait();
+        for vcpu in vcpus {
+            vcpu.join().unwrap().expect("a vCPU on the one CPU");
+        }
+        // Most of the 600 ms the two ran by their own clocks.
+        assert!(vcpus_ran.ns >= 400_000_000, "{vcpus_ran:?}");
+        // On one CPU each waited while the other ran, about 600 ms in all: a quarter will do.
+        #[cfg(target_os = "linux")]
+        assert!(
+            vcpus_ran.waited_ns.is_some_and(|ns| ns >= 150_000_000),
+            "{vcpus_ran:?}"
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(vcpus_ran.waited_ns, None);
 
         let memory = host::memory().unwrap();
         assert!(

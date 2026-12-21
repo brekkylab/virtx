@@ -1,11 +1,12 @@
 //! A macOS host's readings of a machine's process, from libproc: each vCPU's run time from its
 //! thread's info, which counts the time Hypervisor.framework ran the guest on it, and the memory
-//! held, the process's physical footprint, which Activity Monitor shows.
+//! held, the process's physical footprint, which Activity Monitor shows. A thread's info has no
+//! time it waited for a CPU, so a macOS host counts none.
 
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::measure::{Memory, is_vcpu};
+use super::measure::{Memory, Ran, is_vcpu};
 
 /// `PROC_PIDLISTTHREADS` of `<sys/proc_info.h>`, which libc does not have: the process's
 /// threads, each by the handle `PROC_PIDTHREADINFO` takes.
@@ -25,13 +26,17 @@ impl Vcpus {
         Vcpus(if vcpus.is_empty() { threads } else { vcpus })
     }
 
-    /// The time the vCPUs have run, summed, in nanoseconds: each one's user and system time. A
+    /// What the vCPUs have run, summed: each one's user and system time, and no time waited. A
     /// thread gone counts nothing.
-    pub(super) fn ran_ns(&self) -> u64 {
-        (self.0.iter())
+    pub(super) fn ran(&self) -> Ran {
+        let ns = (self.0.iter())
             .filter_map(|&thread| info(thread))
             .map(|info| info.pth_user_time.saturating_add(info.pth_system_time))
-            .fold(0u64, u64::saturating_add)
+            .fold(0u64, u64::saturating_add);
+        Ran {
+            ns,
+            waited_ns: None,
+        }
     }
 }
 

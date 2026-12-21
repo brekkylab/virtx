@@ -197,17 +197,17 @@ const AAAA: u16 = 28;
 /// not a query carrying one question whose name parses.
 pub(super) fn query_name(packet: &[u8]) -> Option<String> {
     let questions = u16::from_be_bytes([*packet.get(4)?, *packet.get(5)?]);
-    if questions == 0 {
+    if questions != 1 {
         return None;
     }
     let mut labels: Vec<String> = Vec::new();
     let mut i = 12;
     loop {
         let len = *packet.get(i)? as usize;
-        // A pointer, or a label too long for a bare name: not a question we read.
         if len == 0 {
             break;
         }
+        // A pointer, or a label too long for a bare name: not a question we read.
         if len & 0xc0 != 0 {
             return None;
         }
@@ -408,6 +408,16 @@ mod tests {
         ];
         assert_eq!(query_name(&query).as_deref(), Some("example.com"));
         assert!(answer_addrs(&query).is_empty());
+
+        // The same query asking a second question, of one.one.one.one: none is read of it.
+        let two = [
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // header
+            7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, //
+            0x00, 0x01, 0x00, 0x01, // A, IN
+            3, b'o', b'n', b'e', 3, b'o', b'n', b'e', 3, b'o', b'n', b'e', 3, b'o', b'n', b'e', 0,
+            0x00, 0x01, 0x00, 0x01, // A, IN
+        ];
+        assert_eq!(query_name(&two), None);
 
         // The same with one answer, example.com A 93.184.215.14, the name a pointer to offset 12.
         let answer = [

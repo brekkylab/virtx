@@ -425,7 +425,6 @@ export interface SandboxPort {
 /** A sandbox's port to make it with: a number for a port in the sandbox that says nothing more, or one that says its side, `'sandbox'` unless it says otherwise, and what it is for, up to 128 characters. */
 export type PortSpec = number | { port: number; on?: PortSide; label?: string }
 
-/** Whatever is left out the server picks. */
 /** What an egress rule matches: one host by name, a domain and every name under it, an IP address, or every address in a CIDR block, such as `10.0.0.0/8`. */
 export type EgressTarget = { host: string } | { domain: string } | { ip: string } | { cidr: string }
 
@@ -440,6 +439,7 @@ export interface EgressPolicy {
   rules: EgressRule[]
 }
 
+/** Whatever is left out the server picks. */
 export interface SandboxCreateOptions {
   /** A name to find it again by, with `findSandbox`, rather than keeping its id: letters, digits, `.`, `_` and `-`, not starting with `.` or `-`, at most 128, or it is refused with `400`; one another sandbox has is refused with `409`. */
   name?: string

@@ -1696,7 +1696,8 @@ async fn sandbox_resize(
             return Err(forbidden("past the largest its grant may resize it to"));
         }
     }
-    Ok(json(&home.sandbox(&id)?.resize(&args).await?))
+    let resized = home.sandbox(&id)?.resize(&args).await?;
+    Ok(json(&virtx_uvm::resize_answer(&resized)))
 }
 
 async fn sandbox_remove(

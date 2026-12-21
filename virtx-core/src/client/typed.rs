@@ -27,7 +27,7 @@ use crate::{
     },
     sandbox::{
         self, Sandbox, SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJob,
-        SandboxJobEntry, SandboxResizeArgs, SandboxResources, SandboxSignalArgs, SandboxStdinArgs,
+        SandboxJobEntry, SandboxResizeArgs, SandboxSignalArgs, SandboxStdinArgs,
     },
     volume::{
         self, MountSource, VolumeCreateArgs, VolumeListOutputItem, VolumeMountCreateArgs,
@@ -550,13 +550,14 @@ impl Client {
     }
 
     /// Resize the sandbox `id` as `args` says: its vCPUs and memory from its VM's next boot on,
-    /// and its disk grown, never shrunk, to as large as its VM next boots with. Answers its size
-    /// as it is to be, and whether its VM is up now, the size it booted with until it boots again.
+    /// and its disk grown, never shrunk, to as large as its VM next boots with. Answers the
+    /// sandbox, its size as it is to be and its `state` now: one `up` is the size it booted with
+    /// until it boots again.
     pub async fn resize_sandbox(
         &self,
         id: impl AsRef<str>,
         args: &SandboxResizeArgs,
-    ) -> Result<SandboxResources, Error> {
+    ) -> Result<Sandbox, Error> {
         sandbox::client::resize(self, id.as_ref(), args).await
     }
 

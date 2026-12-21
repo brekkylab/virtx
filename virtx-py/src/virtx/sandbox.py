@@ -140,21 +140,6 @@ class SandboxVolume:
         return {"volume": volume, "path": self.path, "readonly": self.readonly}
 
 
-@dataclass(frozen=True)
-class SandboxResources:
-    """A sandbox's size as ``Sandbox.resize`` answers it: what its VM boots with from its next
-    boot on, and whether its VM is ``up`` now, the size it booted with until it boots again."""
-
-    vcpus: int
-    memory_mib: int
-    disk_gib: int
-    up: bool
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> SandboxResources:
-        return cls(value["vcpus"], value["memory_mib"], value["disk_gib"], value["up"])
-
-
 def create_args(
     image: str | ImageName,
     *,
@@ -188,6 +173,20 @@ def create_args(
     return {key: value for key, value in request.items() if value is not None}
 
 
+class SandboxState(str, Enum):
+    """Where a sandbox's VM is."""
+
+    UP = "up"
+    """Its VM runs."""
+
+    PARKED = "parked"
+    """Its VM was stopped while nothing used the sandbox, and boots again for the next job or
+    request to its files."""
+
+    EXITED = "exited"
+    """Its VM ended on its own, or with the sandbox: nothing boots it again."""
+
+
 @dataclass(frozen=True)
 class Sandbox(Files):
     """One sandbox the server holds, and the client that reaches it: what runs processes in it
@@ -205,6 +204,29 @@ class Sandbox(Files):
     """The digest of the image it booted, as ``algorithm:hex``."""
 
     running: bool
+    """Whether it takes processes: ``False`` once its VM has exited, as ``state`` is
+    ``EXITED``."""
+
+    state: SandboxState
+    """Where its VM is, as it was answered: from an older server that says only ``running``,
+    ``UP`` or ``EXITED`` by it."""
+
+    tag: str | None = None
+    """The tag it was made by, spelled as it was asked for, as the tag was then, which may point
+    at another image since; ``None`` for one made by digest, and from an older server."""
+
+    vcpus: int | None = None
+    """How many vCPUs its VM boots with, from its next boot on; ``None`` from an older server."""
+
+    memory_mib: int | None = None
+    """Memory its VM boots with, in MiB, from its next boot on; ``None`` from an older server."""
+
+    disk_gib: int | None = None
+    """How much it may write over its image, in GiB, as large as its VM next boots with;
+    ``None`` from an older server."""
+
+    created_at: datetime | None = None
+    """When the server made it, in UTC; ``None`` from an older server."""
 
     ports: list[SandboxPort] = field(default_factory=list)
     """Its ports, on either side."""
@@ -224,9 +246,15 @@ class Sandbox(Files):
             value.get("name"),
             value["image"],
             value["running"],
-            [SandboxPort.from_dict(port) for port in value.get("ports", ())],
-            list(value.get("abins", ())),
-            value.get("error"),
+            SandboxState(value["state"]),
+            tag=value.get("tag"),
+            vcpus=value.get("vcpus"),
+            memory_mib=value.get("memory_mib"),
+            disk_gib=value.get("disk_gib"),
+            created_at=_time(value.get("created_at")),
+            ports=[SandboxPort.from_dict(port) for port in value.get("ports", ())],
+            abins=list(value.get("abins", ())),
+            error=value.get("error"),
         )
 
     @property
@@ -275,14 +303,15 @@ class Sandbox(Files):
         vcpus: int | None = None,
         memory_mib: int | None = None,
         disk_gib: int | None = None,
-    ) -> SandboxResources:
+    ) -> Sandbox:
         """Resize it: its ``vcpus`` and ``memory_mib`` from its VM's next boot on, and its disk
         grown, never shrunk, to ``disk_gib`` as its VM next boots. A VM up and unused is stopped
         for its vCPUs or memory to change, and one in use is refused ``409``; its disk alone
-        stops nothing. What is left out stays as it is."""
+        stops nothing. What is left out stays as it is. Answers it as it is to be, with its
+        ``state`` now: one ``UP`` is the size it booted with until it boots again."""
         request = args(id=self.id, vcpus=vcpus, memory_mib=memory_mib, disk_gib=disk_gib)
         output = await self.client._call("virtx_client_resize_sandbox", request)
-        return SandboxResources.from_dict(output)
+        return Sandbox.from_dict(self.client, output)
 
     async def remove(self) -> None:
         """Stop it, end its jobs, and forget it, with everything it wrote outside its named volumes."""

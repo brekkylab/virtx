@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -436,13 +436,24 @@ impl Machine {
     /// [`Started`](CtrlResp::Started) from [`recv`](Machine::recv), each `exec` in turn,
     /// with its pid there: the id its output and its end come back under. Its stdin a pipe to
     /// write with [`write_stdin`](Machine::write_stdin) if `stdin`, empty if not.
-    pub fn exec(&self, cmd: Vec<String>, stdin: bool) -> Result<()> {
+    pub fn exec(
+        &self,
+        cmd: Vec<String>,
+        stdin: bool,
+        env: BTreeMap<String, String>,
+        cwd: Option<String>,
+    ) -> Result<()> {
         if cmd.is_empty() {
             return Err(Error::NoCommand);
         }
         wire::send(
             &mut *self.ctrlin.lock().unwrap(),
-            &CtrlReq::Exec { cmd, stdin },
+            &CtrlReq::Exec {
+                cmd,
+                stdin,
+                env,
+                cwd,
+            },
         )
         .map_err(|e| Error::io("sending the command", e))
     }

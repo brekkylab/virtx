@@ -558,6 +558,41 @@ fn a_sandbox_is_found_by_its_name_which_no_other_has_until_it_is_removed() {
 }
 
 #[test]
+fn a_process_runs_with_the_variables_and_in_the_directory_it_is_given() {
+    let client = common::client();
+    common::alpine(&client);
+    let sandbox = client
+        .create_sandbox(&SandboxCreateArgs::new(ALPINE))
+        .wait()
+        .unwrap();
+    let args = SandboxExecArgs::new(["sh", "-c", r#"echo "$GREETING"; pwd"#])
+        .env("GREETING", "hi")
+        .cwd("/work");
+    let said = [
+        SandboxJobEntry::Stdout("hi".into()),
+        SandboxJobEntry::Stdout("/work".into()),
+        SandboxJobEntry::End(SandboxJobEnd::exited(0)),
+    ];
+
+    let job = sandbox.exec(&args).wait().unwrap();
+    let read: Vec<_> = common::entries(job.log(None))
+        .into_iter()
+        .map(|entry| entry.entry)
+        .collect();
+    assert_eq!(read, said);
+
+    let mut items = sandbox.exec_with_log(&args);
+    let mut read = Vec::new();
+    while let Some(item) = items.wait_next() {
+        if let SandboxExecItem::Log(entry) = item.unwrap() {
+            read.push(entry.entry);
+        }
+    }
+    assert_eq!(read, said);
+    sandbox.remove().wait().unwrap();
+}
+
+#[test]
 fn a_process_is_read_with_its_log_its_job_first() {
     for client in [common::client(), common::tcp_client()] {
         common::alpine(&client);

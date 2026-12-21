@@ -594,6 +594,14 @@ export interface SandboxExecOptions {
   stdin?: boolean
   /** Kill it after this long. */
   timeoutMs?: number
+  /**
+   * Variables set for it on top of the sandbox's environment, each name to its value, the names
+   * sent as they are. A name that is empty or holds `=` or NUL, and a value that holds NUL, are
+   * refused.
+   */
+  env?: Record<string, string>
+  /** Its working directory, made first where it is not there. The sandbox's default without it; an empty one, or one that holds NUL, is refused. */
+  cwd?: string
 }
 
 /**

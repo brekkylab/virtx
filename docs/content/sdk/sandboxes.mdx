@@ -222,22 +222,23 @@ impl Sandbox {
 
 ## `exec`
 
-**Job.** Runs `cmd`, an argv, and returns the [job](/docs/sdk/jobs/). With `stdin`, its stdin stays open for `write_stdin`; with `timeout_ms`, it is killed when the time runs out.
+**Job.** Runs `cmd`, an argv, and returns the [job](/docs/sdk/jobs/). With `stdin`, its stdin stays open for `write_stdin`; with `timeout_ms`, it is killed when the time runs out. `env` sets variables for it on top of the sandbox's environment, and `cwd` is the directory it runs in, made first if it is not there.
 Iterated before it is awaited, the job is started and its log read as one request if the server supports it. In Rust, `exec_with_log(args)` yields the job, then its log.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
 ```python
-def exec(cmd: Iterable[str], *, stdin: bool = False,
-         timeout_ms: int | None = None) -> StartedJob[SandboxJob, SandboxJobEntry]
+def exec(cmd: Iterable[str], *, stdin: bool = False, timeout_ms: int | None = None,
+         env: Mapping[str, str] | None = None,
+         cwd: str | None = None) -> StartedJob[SandboxJob, SandboxJobEntry]
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
 ```ts
-exec(cmd: string[], options?: { stdin?: boolean; timeoutMs?: number }): StartedJob<SandboxJob, SandboxJobEntry>
+exec(cmd: string[], options?: { stdin?: boolean; timeoutMs?: number; env?: Record<string, string>; cwd?: string }): StartedJob<SandboxJob, SandboxJobEntry>
 ```
 
 </TabItem>

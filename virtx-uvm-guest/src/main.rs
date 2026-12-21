@@ -19,7 +19,7 @@
 //! every command inherits, what `/alib` holds for this image ([`alib_env`]): only from in here
 //! is the image's root seen.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -863,7 +863,12 @@ fn serve() -> io::Result<()> {
     let stdins = Stdins::default();
     while let Some(message) = wire::recv(&mut input)? {
         match message {
-            CtrlReq::Exec { cmd, stdin } => exec(&out, &stdins, cmd, stdin),
+            CtrlReq::Exec {
+                cmd,
+                stdin,
+                env,
+                cwd,
+            } => exec(&out, &stdins, cmd, stdin, env, cwd),
             // Handed to its writer, never written here: a process not reading holds up no other.
             // Answered `Closed` at once for a process with no stdin here. An `eof` not queued
             // leaves the stdin open.
@@ -957,14 +962,31 @@ fn find_in(dev: &Path, ports: &Path, name: &str, wait: Duration) -> io::Result<P
 
 /// Start `cmd` in a process group of its own, its stdin a pipe if `stdin`, answer the host with
 /// its pid -- before anything it writes, which goes after -- and send how it ended once it has.
-fn exec(out: &Out, stdins: &Stdins, cmd: Vec<String>, stdin: bool) {
+fn exec(
+    out: &Out,
+    stdins: &Stdins,
+    cmd: Vec<String>,
+    stdin: bool,
+    env: BTreeMap<String, String>,
+    cwd: Option<String>,
+) {
     let mut command = Command::new(&cmd[0]);
     command
         .args(&cmd[1..])
+        .envs(env)
         .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    // Made first, so a caller names one without a command before to make it; a directory that
+    // cannot be made is why the process did not start, not its command.
+    if let Some(cwd) = &cwd {
+        if let Err(e) = fs::create_dir_all(cwd) {
+            send(out, &CtrlResp::Started(Err(format!("{cwd}: {e}"))));
+            return;
+        }
+        command.current_dir(cwd);
+    }
     let cgroup = in_jobs(&mut command);
     let started = command.spawn();
     // Its process is in it, or never will be: the descriptor that put it there is done.

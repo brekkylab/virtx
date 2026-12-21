@@ -1754,8 +1754,7 @@ async fn sandbox_exec(
         return Err(invalid("cmd: an exec names a command"));
     }
     let sandbox = home.sandbox(&id)?;
-    let timeout = args.timeout_ms.map(Duration::from_millis);
-    let job = sandbox.exec(args.cmd, args.stdin, timeout).await?;
+    let job = sandbox.exec(args).await?;
     let answered = job.get();
     let location = format!("/sandboxes/{id}/jobs/{}", answered.id);
     if !accepts_event_stream(&headers) {

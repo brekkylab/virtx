@@ -237,6 +237,21 @@ describe('against virtx-stdio', () => {
     await sandbox.remove()
   })
 
+  test('a process runs with the variables and in the directory it is given', async () => {
+    await alpine(client)
+    const sandbox = await client.createSandbox(ALPINE)
+    // Each variable's name goes as it is, a camelCase one too.
+    const env = { GREETING: 'hi', camelName: 'kept' }
+    const script = 'echo "$GREETING $camelName"; pwd'
+    const job = await sandbox.exec(['sh', '-c', script], { env, cwd: '/work' })
+    const log = await Array.fromAsync(job.log())
+    assert.deepEqual(
+      log.filter((entry) => 'stdout' in entry).map((entry) => entry.stdout),
+      ['hi kept', '/work'],
+    )
+    await sandbox.remove()
+  })
+
   test('a process whose sandbox is removed ends with the reason', async () => {
     await alpine(client)
     const sandbox = await client.createSandbox(ALPINE)

@@ -217,15 +217,31 @@ class Sandbox(Files):
         return {"sandbox": self.id}
 
     def exec(
-        self, cmd: Iterable[str], *, stdin: bool = False, timeout_ms: int | None = None
+        self,
+        cmd: Iterable[str],
+        *,
+        stdin: bool = False,
+        timeout_ms: int | None = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
     ) -> StartedJob[SandboxJob, SandboxJobEntry]:
         """Run ``cmd`` in it, its stdin open for ``SandboxJob.write_stdin`` if ``stdin``, killed
-        after ``timeout_ms`` if one is given. Awaited, the job; iterated, its output and how it
-        ended, as ``SandboxJob.log``'s; ``complete``, its exit code, as
+        after ``timeout_ms`` if one is given, with the variables ``env`` sets on top of the
+        sandbox's environment, in ``cwd`` if one is given, made first where it is not there. A
+        variable's name that is empty or holds ``=`` or NUL, a value that holds NUL, and a
+        ``cwd`` that is empty or holds NUL are refused. Awaited, the job; iterated, its output and
+        how it ended, as ``SandboxJob.log``'s; ``complete``, its exit code, as
         ``SandboxJob.complete``'s. Sent when first awaited, iterated or completed, whatever else
         is awaited before: iterated first, the job is started and its log read as one request,
         where the server answers so; awaited first, its log is a second request."""
-        request = args(sandbox=self.id, cmd=list(cmd), stdin=stdin or None, timeout_ms=timeout_ms)
+        request = args(
+            sandbox=self.id,
+            cmd=list(cmd),
+            stdin=stdin or None,
+            timeout_ms=timeout_ms,
+            env=dict(env) if env else None,
+            cwd=cwd,
+        )
 
         async def start() -> SandboxJob:
             output = await self.client._call("virtx_client_exec_sandbox", request)

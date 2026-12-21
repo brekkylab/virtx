@@ -58,7 +58,7 @@ createSandbox(image: string | ImageName, options?: {
   diskGib?: number
   gpu?: boolean
   gpuMemoryMib?: number
-  volumes?: { volume?: string | Volume; path: string; readonly?: boolean }[]
+  volumes?: VolumeMount[]
   abins?: string[]
 }): Promise<Sandbox>
 ```

@@ -58,7 +58,7 @@ pub use sandbox::runs;
 pub use sandbox::{
     Activity, ClientConnection, ClientPortTaker, DEFAULT_DISK_GIB, DEFAULT_MEMORY_MIB,
     DEFAULT_VCPUS, Error as SandboxError, Job as SandboxJob, KEEP_ENDED, Kept as KeptSandboxes,
-    LOG_LIMIT, Sandbox, Unknown as UnknownSandbox, park_after, signal_number,
+    LOG_LIMIT, Sandbox, Unknown as UnknownSandbox, park_after, resize_answer, signal_number,
 };
 pub use volume::{
     Dirent, DirentKind, Error as VolumeError, GDRIVE_ORIGINS_ENV, Gdrive, GdriveConfig,

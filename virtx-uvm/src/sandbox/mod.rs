@@ -25,5 +25,5 @@ pub use error::Error;
 pub use job::Job;
 pub use sandbox::{
     Activity, DEFAULT_DISK_GIB, DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, KEEP_ENDED, Kept, LOG_LIMIT,
-    Sandbox, Unknown, park_after, signal_number,
+    Sandbox, Unknown, park_after, resize_answer, signal_number,
 };

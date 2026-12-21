@@ -412,10 +412,31 @@ mod tests {
     /// An ID token that names `issuer` as its `iss`, as one that provider issued does; its header
     /// is `{}` (`e30`) and its signature none, which nothing here checks.
     fn naming(issuer: &str) -> String {
+        claiming(json!({ "iss": issuer }))
+    }
+
+    /// An ID token whose claims are `claims`, with the same header and signature as `naming`'s.
+    fn claiming(claims: serde_json::Value) -> String {
         use base64::Engine as _;
-        let claims = json!({ "iss": issuer }).to_string();
-        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
         format!("e30.{claims}.x")
+    }
+
+    #[test]
+    fn who_is_the_email_else_the_sub_else_a_question_mark() {
+        for (token, named) in [
+            (
+                claiming(json!({ "email": "a@example.com", "sub": "u1" })),
+                "a@example.com",
+            ),
+            (claiming(json!({ "sub": "u1" })), "u1"),
+            // An `email` that is not a string is passed over.
+            (claiming(json!({ "email": 7, "sub": "u1" })), "u1"),
+            (claiming(json!({ "name": "A" })), "?"),
+            ("not-a-token".to_owned(), "?"),
+        ] {
+            assert_eq!(who(&token), named, "{token}");
+        }
     }
 
     #[test]

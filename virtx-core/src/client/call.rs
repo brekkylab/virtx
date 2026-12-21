@@ -114,6 +114,10 @@ struct Exec {
     #[serde(default)]
     stdin: bool,
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 /// What names a sandbox's jobs, or one of them, and what each request to one takes beside:
@@ -374,11 +378,15 @@ impl Client {
                     cmd,
                     stdin,
                     timeout_ms,
+                    env,
+                    cwd,
                 } = read(args)?;
                 let args = SandboxExecArgs {
                     cmd,
                     stdin,
                     timeout_ms,
+                    env,
+                    cwd,
                 };
                 json(self.exec_sandbox(sandbox, &args).await)
             }
@@ -463,11 +471,15 @@ impl Client {
                     cmd,
                     stdin,
                     timeout_ms,
+                    env,
+                    cwd,
                 } = read(args)?;
                 let args = SandboxExecArgs {
                     cmd,
                     stdin,
                     timeout_ms,
+                    env,
+                    cwd,
                 };
                 values(self.exec_sandbox_with_log(&sandbox, &args))
             }

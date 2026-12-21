@@ -44,6 +44,7 @@ sandbox = await client.create_sandbox("jq:latest", volumes=[SandboxVolume(volume
 |---|---|
 | files it shares with the host or later sandboxes | a volume, made with `create_volume`, in `volumes` as `SandboxVolume(volume, path, readonly)`, the `Volume` or its name |
 | files it must not change | the same, with `readonly=True` |
+| Docker's storage, or an overlay mount of its own | an anonymous volume at its path, `SandboxVolume(None, "/var/lib/docker")` in `volumes`: empty at first, removed with the sandbox |
 | room to install more than 2 GiB over its image | `disk_gib=8`, or as much as it needs |
 | what it installs kept for the next sandbox | an image with it installed, built with `build_image`, as the image each sandbox is made of |
 | a server in it reached from here | `ports=[8000]`, then `await PortForwarder.open(sandbox, 8000)`, reached at its `local`; a connection closed at once usually means nothing listens there yet; `forwarder.last_error` and a warning of the `virtx` logger say what the server answered, and `last_error` is `None` again once a connection gets a byte back |
@@ -70,7 +71,7 @@ code = await sandbox.exec(["sh", "-c", "jq --version"], timeout_ms=10_000).compl
 
 Look at the volume, with its `read_file` or `read_dir`, or at the log's lines, rather than at the exit code alone: a command that printed "done" but wrote outside every volume has written nothing that outlives the sandbox. If a file is missing, the usual causes are a path outside the volumes, a read-only volume, or a step the image needed and lacked.
 
-Remove the sandbox with `sandbox.remove()` when the task is done, in a `finally`: it stays until removed, and what it wrote outside its volumes goes with it.
+Remove the sandbox with `sandbox.remove()` when the task is done, in a `finally`: it stays until removed, and what it wrote outside its named volumes goes with it.
 
 ## Where to read more
 

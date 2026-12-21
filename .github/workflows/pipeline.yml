@@ -26,6 +26,7 @@
 #   build (web)                           version       @brekkylab/virtx-web, for wasm32
 #   packages (each platform)              its build     the packages' smoke (`packages.yml`)
 #   packages (web)                        its build     @brekkylab/virtx-web's smoke, in Chromium
+#   container (linux-x86_64)              its build     the HTTP server in a container, on KVM
 #
 # macOS has no lint or tests of its own: no runner here can boot a machine on it, and the
 # machines virtx is written on are Macs.
@@ -863,6 +864,43 @@ jobs:
       version: ${{ needs.version.outputs.version }}
       platform: ${{ matrix.platform }}
       runner: ${{ matrix.runner }}
+
+  # The Linux x86_64 HTTP server's archive in the image `virtx-server-tcp/Dockerfile` builds,
+  # run as the self-hosting tutorial runs it, given the runner's /dev/kvm and its group alone:
+  # a sandbox boots, and is refused without either (scripts/packages/smoke/container.py).
+  container:
+    name: container (linux-x86_64)
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: packages-linux-x64-gnu
+          path: dist/release
+
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+
+      # /dev/kvm as a host's udev rules leave it, in the group `kvm` alone, which the server's
+      # user is given.
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0660", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - name: Smoke, server in a container
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          py="$RUNNER_TEMP/venv/bin/python"
+          "$py" -m pip install --no-index --find-links dist/release virtx
+          "$py" -m pip install pyjwt==2.15.1 cryptography==51.0.1
+          "$py" scripts/packages/smoke/container.py dist/release
 
   # `@brekkylab/virtx-web` installed from its tarball, as npm installs it from the registry
   # (it depends on nothing), served over HTTP and loaded in a page of headless Chromium.

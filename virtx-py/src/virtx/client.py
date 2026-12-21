@@ -132,7 +132,9 @@ class Client:
         that fetch alone, on the event loop."""
         lib = library()
         if program is None:
-            program = lib.wait(lib.virtx_ensure_virtx())
+            # `Library.wait` returns `Any`, which narrows nothing; the fetched path is a str.
+            fetched: str = lib.wait(lib.virtx_ensure_virtx())
+            program = fetched
         argv = [arg.encode() for arg in args]
         array = (ctypes.c_char_p * len(argv))(*argv)
         raw = ctypes.c_void_p()
@@ -444,10 +446,10 @@ class Client:
         ``image`` as ``create_sandbox`` makes one with the rest, but a name, which each is given
         as it is made. ``max`` is how large one its access let in may resize theirs, as
         ``{"vcpus": n, "memory_mib": n, "disk_gib": n}``; ``access`` who beside the project's
-        members may make one, each a ``JwtAccess``, with which its volumes are mounted
-        read-only; ``origins`` the web pages they may do so from, and reach it from; and
-        ``limits`` how many of theirs may live at once. The image and the volumes have to be on
-        the server already."""
+        members may make one, each a ``JwtAccess``, with which its named volumes are
+        mounted read-only; ``origins`` the web pages they may do so from, and reach it from; and
+        ``limits`` how many of theirs may live at once. The image and the named volumes have to
+        be on the server already."""
         sandbox = create_args(
             image,
             network=network,

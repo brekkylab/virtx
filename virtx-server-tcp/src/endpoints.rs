@@ -1695,7 +1695,8 @@ async fn sandbox_resize(
             return Err(forbidden("past the largest its grant may resize it to"));
         }
     }
-    Ok(json(&home.sandbox(&id)?.resize(&args).await?))
+    let resized = home.sandbox(&id)?.resize(&args).await?;
+    Ok(json(&virtx_uvm::resize_answer(&resized)))
 }
 
 async fn sandbox_remove(
@@ -1753,8 +1754,7 @@ async fn sandbox_exec(
         return Err(invalid("cmd: an exec names a command"));
     }
     let sandbox = home.sandbox(&id)?;
-    let timeout = args.timeout_ms.map(Duration::from_millis);
-    let job = sandbox.exec(args.cmd, args.stdin, timeout).await?;
+    let job = sandbox.exec(args).await?;
     let answered = job.get();
     let location = format!("/sandboxes/{id}/jobs/{}", answered.id);
     if !accepts_event_stream(&headers) {
@@ -1885,9 +1885,9 @@ async fn package_put(
             }
         }
     }
-    for asked in &args.sandbox.volumes {
-        bring_up(&home, &asked.volume).await?;
-        home.volumes.open(&asked.volume)?;
+    for named in (args.sandbox.volumes.iter()).filter_map(|asked| asked.volume.as_ref()) {
+        bring_up(&home, named).await?;
+        home.volumes.open(named)?;
     }
     let (packages, images, vm, project) = (
         home.packages.clone(),

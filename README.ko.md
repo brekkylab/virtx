@@ -227,7 +227,7 @@ let client = Client::connect(
   - **호스트:** <img src="https://cdn.simpleicons.org/linux/000000/ffffff" width="16"/> Linux · <img src="https://cdn.simpleicons.org/apple/000000/ffffff" width="16"/> macOS · <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/windows11/windows11-original.svg" width="16"/> Windows
 - **에이전트를 앱으로 배포:** virtx로 앱을 만들어 사용자에게 배포하면, 사용자마다 자기만의 샌드박스를 받고, 따로 운영할 백엔드도 필요 없습니다. 자세한 내용은 [앱 만들기](https://virtx.sh/docs/tutorials/app-client/)를 참고하세요.
 - **설정은 최소한으로:** 패키지만 설치하면 바로 실행할 수 있고, Docker도 따로 띄워 둘 데몬도 필요 없습니다.
-- **어떤 에이전트 프레임워크와도:** 샌드박스는 여느 도구와 같아서 어떤 프레임워크나 코딩 에이전트에서든 쓸 수 있습니다. 오픈소스 에이전트 SDK인 [Ailoy](https://github.com/brekkylab/ailoy)도 그중 하나입니다.
+- **어떤 에이전트 프레임워크와도:** 샌드박스는 여느 도구와 같아서 어떤 프레임워크나 코딩 에이전트에서든 쓸 수 있습니다. 오픈소스 에이전트 SDK인 [Ailoy](https://ailoy.co/agent-sdk/)도 그중 하나입니다.
 
 ## 요구 사항
 

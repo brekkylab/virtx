@@ -1886,9 +1886,9 @@ async fn package_put(
             }
         }
     }
-    for asked in &args.sandbox.volumes {
-        bring_up(&home, &asked.volume).await?;
-        home.volumes.open(&asked.volume)?;
+    for named in (args.sandbox.volumes.iter()).filter_map(|asked| asked.volume.as_ref()) {
+        bring_up(&home, named).await?;
+        home.volumes.open(named)?;
     }
     let (packages, images, vm, project) = (
         home.packages.clone(),

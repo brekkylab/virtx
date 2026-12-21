@@ -56,6 +56,7 @@ describe('against virtx-stdio', () => {
       diskGib: 4,
       abins: ['index'],
       ports: [8000, { port: 5173, label: 'dev server' }],
+      volumes: [{ path: '/scratch' }],
     })
     assert.deepEqual([sandbox.state, sandbox.running], ['up', true])
     assert.deepEqual(sandbox.abins, ['index'])

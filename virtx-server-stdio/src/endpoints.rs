@@ -984,8 +984,8 @@ async fn package_put(
     if !here {
         return Err(not_found("no image here is the package's: pull it first"));
     }
-    for asked in &args.sandbox.volumes {
-        home.volumes.open(&asked.volume)?;
+    for named in (args.sandbox.volumes.iter()).filter_map(|asked| asked.volume.as_ref()) {
+        home.volumes.open(named)?;
     }
     let project = home.project;
     let (package, made) = steady.put(&name, args, &home.vm, || {

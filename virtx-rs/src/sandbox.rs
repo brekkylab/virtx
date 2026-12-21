@@ -82,7 +82,7 @@ impl Sandbox {
         self.client.resize_sandbox(&self.info.id, args)
     }
 
-    /// Stop it, end its jobs, and forget it, with everything it wrote outside its volumes.
+    /// Stop it, end its jobs, and forget it, with everything it wrote outside its named volumes.
     pub fn remove(&self) -> Call<()> {
         self.client.remove_sandbox(&self.info.id)
     }

@@ -808,7 +808,8 @@ mod tests {
         let served = Served::spawn("packages").await;
         let demo = Some("demo");
         let mounting = r#"{"sandbox": {"image": {"type": "tag", "tag": "app:1"},
-            "volumes": [{"volume": "data", "path": "/data"}]}, "origins": ["https://app.example"]}"#;
+            "volumes": [{"volume": "data", "path": "/data"}, {"path": "/scratch"}]},
+            "origins": ["https://app.example"]}"#;
         let (status, body) = served.send("PUT", "packages/app", demo, mounting).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         served.file_image("app:1").await;
@@ -864,6 +865,17 @@ mod tests {
         let named = r#"{"sandbox": {"image": {"type": "tag", "tag": "app:1"}, "name": "dev"}}"#;
         let (status, body) = served.send("PUT", "packages/named", demo, named).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // An anonymous volume that cannot be, asked of a sandbox and of a package's sandbox.
+        let read_only = r#"{"image": {"type": "tag", "tag": "app:1"},
+            "volumes": [{"path": "/scratch", "readonly": true}]}"#;
+        let (status, body) = served.send("POST", "sandboxes/", demo, read_only).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("an anonymous volume at /scratch"), "{body}");
+        let kernel_s = r#"{"sandbox": {"image": {"type": "tag", "tag": "app:1"},
+            "volumes": [{"path": "/proc/sys"}]}}"#;
+        let (status, body) = served.send("PUT", "packages/kernel", demo, kernel_s).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("/proc, /sys or /dev"), "{body}");
 
         let (status, _) = served.send("DELETE", "volumes/data", demo, "").await;
         assert_eq!(status, StatusCode::NO_CONTENT);

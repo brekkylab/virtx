@@ -487,7 +487,7 @@ impl Client {
     }
 
     /// Keep `args` as the package `name`, made or replaced in whole; see [`PackagePutArgs::new`].
-    /// Its image and volumes have to be on the server already.
+    /// Its image and named volumes have to be on the server already.
     pub async fn put_package(
         &self,
         name: impl AsRef<str>,
@@ -562,7 +562,7 @@ impl Client {
     }
 
     /// Stop the sandbox `id`, end its jobs, and forget it, with everything it wrote outside
-    /// its volumes.
+    /// its named volumes.
     pub async fn remove_sandbox(&self, id: impl AsRef<str>) -> Result<(), Error> {
         sandbox::client::remove(self, id.as_ref()).await
     }

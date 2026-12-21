@@ -200,8 +200,8 @@ pub struct SandboxCreateArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_memory_mib: Option<u32>,
 
-    /// The volumes mounted into it, in order, so a later path may be inside an earlier one.
-    /// Two at one path are refused.
+    /// The volumes mounted into it, named and anonymous, in order, so a later path may be inside
+    /// an earlier one. Two at one path are refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<SandboxVolume>,
 
@@ -222,10 +222,12 @@ impl SandboxCreateArgs {
     ///     .name("dev")
     ///     .port(8000)
     ///     .readonly_volume("data", "/data")
+    ///     .anonymous_volume("/var/lib/docker")
     ///     .abin("index");
     ///
     /// assert_eq!(args.name.as_deref(), Some("dev"));
     /// assert!(args.volumes[0].readonly);
+    /// assert_eq!(args.volumes[1].volume, None);
     /// assert_eq!(args.abins, ["index"]);
     /// ```
     pub fn new(image: impl Into<ImageName>) -> Self {
@@ -293,7 +295,7 @@ impl SandboxCreateArgs {
     /// Mount the volume `name` at `path` in it, after those given before.
     pub fn volume(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
         self.volumes.push(SandboxVolume {
-            volume: name.into(),
+            volume: Some(name.into()),
             path: path.into(),
             readonly: false,
         });
@@ -305,6 +307,17 @@ impl SandboxCreateArgs {
         let mut args = self.volume(name, path);
         args.volumes.last_mut().unwrap().readonly = true;
         args
+    }
+
+    /// Mount an anonymous volume at `path` in it, after those given before: a directory of its
+    /// own disk outside its root's overlay, as [`SandboxVolume::volume`] says.
+    pub fn anonymous_volume(mut self, path: impl Into<String>) -> Self {
+        self.volumes.push(SandboxVolume {
+            volume: None,
+            path: path.into(),
+            readonly: false,
+        });
+        self
     }
 
     /// Give it virtx's program `name` at `/abin`, beside those given before.
@@ -519,17 +532,23 @@ impl<'de> Deserialize<'de> for PortSpec {
     }
 }
 
-/// A volume mounted into a sandbox.
+/// A volume mounted into a sandbox: one kept under a name, or an anonymous one.
 /// Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxVolume {
-    /// Which volume, by name.
-    pub volume: String,
+    /// Which volume, by name. Without one it is an anonymous volume: a directory of the
+    /// sandbox's own disk, outside its root's overlay, where what an overlay cannot hold can
+    /// be, as another overlay's layers and a container engine's storage. It starts empty over
+    /// whatever the image has at `path`, counts against `disk_gib`, and goes with the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
 
-    /// Where it appears to processes: absolute.
+    /// Where it appears to processes: absolute. An anonymous volume's is refused at or under
+    /// `/proc`, `/sys` and `/dev`.
     pub path: String,
 
-    /// Mount it read-only, so a process's write in it fails.
+    /// Mount it read-only, so a process's write in it fails. Refused of an anonymous volume,
+    /// which nothing else could write.
     #[serde(default)]
     pub readonly: bool,
 }
@@ -631,7 +650,8 @@ mod tests {
             .gpu(true)
             .gpu_memory_mib(256)
             .volume("a", "/a")
-            .readonly_volume("b", "/a/b");
+            .readonly_volume("b", "/a/b")
+            .anonymous_volume("/c");
         let mut expected = SandboxCreateArgs::new("img:latest");
         expected.name = Some("work".into());
         expected.network = false;
@@ -643,17 +663,45 @@ mod tests {
         expected.gpu_memory_mib = Some(256);
         expected.volumes = vec![
             SandboxVolume {
-                volume: "a".into(),
+                volume: Some("a".into()),
                 path: "/a".into(),
                 readonly: false,
             },
             SandboxVolume {
-                volume: "b".into(),
+                volume: Some("b".into()),
                 path: "/a/b".into(),
                 readonly: true,
             },
+            SandboxVolume {
+                volume: None,
+                path: "/c".into(),
+                readonly: false,
+            },
         ];
         assert_eq!(args, expected);
+    }
+
+    /// An entry of `volumes` without `volume` is an anonymous volume, written without one, and
+    /// one with it is the volume named, as it was before a volume could be anonymous.
+    #[test]
+    fn a_volume_without_a_name_is_anonymous_and_written_without_one() {
+        let args = SandboxCreateArgs::new("img:latest")
+            .volume("data", "/data")
+            .anonymous_volume("/var/lib/docker");
+        let written = serde_json::to_value(&args).unwrap();
+        assert_eq!(
+            written["volumes"],
+            json!([
+                {"volume": "data", "path": "/data", "readonly": false},
+                {"path": "/var/lib/docker", "readonly": false},
+            ])
+        );
+        let read: SandboxCreateArgs = serde_json::from_value(json!({
+            "image": {"type": "tag", "tag": "img:latest"},
+            "volumes": [{"volume": "data", "path": "/data"}, {"path": "/var/lib/docker"}],
+        }))
+        .unwrap();
+        assert_eq!(read, args);
     }
 
     #[test]

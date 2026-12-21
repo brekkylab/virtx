@@ -93,7 +93,7 @@ pub(crate) async fn resize(
 }
 
 /// Stop the sandbox `id`, end its jobs, and forget it, with everything it wrote outside
-/// its volumes.
+/// its named volumes.
 pub(crate) async fn remove(client: &Client, id: &str) -> Result<(), Error> {
     Ok(client.wire().delete(&sandbox(id), client.headers()).await?)
 }

@@ -629,9 +629,9 @@ struct VirtxFuture *virtx_client_list_sandbox(struct VirtxClient *client);
 // "vcpus": n, "memory_mib": n, "disk_gib": n, "gpu": bool, "gpu_memory_mib": n,
 // "volumes": [{"volume": "...", "path": "/...", "readonly": bool}], "abins": ["..."]}`,
 // the image as `{"type": "tag", "tag": "name:tag"}` or
-// `{"type": "digest", "digest": "algorithm:hex"}` and all but it optional. Answers with the
-// sandbox as `virtx_client_list_sandbox` answers each. Its ports, on either side, are
-// forwarded with `virtx_port_forwarder_open`.
+// `{"type": "digest", "digest": "algorithm:hex"}` and all but it optional. A volume without
+// `"volume"` is an anonymous one. Answers with the sandbox as `virtx_client_list_sandbox`
+// answers each. Its ports, on either side, are forwarded with `virtx_port_forwarder_open`.
 //
 // # Safety
 //

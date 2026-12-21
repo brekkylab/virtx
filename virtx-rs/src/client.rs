@@ -697,7 +697,7 @@ impl Client {
     }
 
     /// Keep `args` as the package `name`, made or replaced in whole; see [`PackagePutArgs::new`].
-    /// Its image and volumes have to be on the server already.
+    /// Its image and named volumes have to be on the server already.
     pub fn put_package(&self, name: impl AsRef<str>, args: &PackagePutArgs) -> Call<Package> {
         let args = json!({ "name": name.as_ref(), "args": args });
         let client = self.clone();
@@ -810,7 +810,7 @@ impl Client {
     }
 
     /// Stop the sandbox `id`, end its jobs, and forget it, with everything it wrote outside
-    /// its volumes.
+    /// its named volumes.
     pub(crate) fn remove_sandbox(&self, id: impl AsRef<str>) -> Call<()> {
         let args = json!({ "id": id.as_ref() });
         self.call(self.api.virtx_client_remove_sandbox, args)

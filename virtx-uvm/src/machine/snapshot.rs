@@ -81,7 +81,9 @@ pub(super) fn shape(
     machine.spec.ram_mib.hash(&mut hash);
     // Whether it has a network device, which its ports on either side give it too.
     info.network.is_some().hash(&mut hash);
-    info.shares.hash(&mut hash);
+    // Its shares, each a device. An anonymous volume is none: a directory of its upper disk.
+    let shares = (info.mounts.iter()).filter(|mount| matches!(mount, wire::Mount::Share { .. }));
+    shares.collect::<Vec<_>>().hash(&mut hash);
     machine.rootfs.hash(&mut hash);
     // The agent's, which every command inherits: an image's own though another has its layers.
     env.hash(&mut hash);
@@ -395,6 +397,61 @@ mod tests {
         sweep_to(&home, Some("ours"), 0);
         assert!(!old.exists());
         assert!(in_use.exists());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A machine's shares are part of its shape, and its anonymous volumes are not: one with
+    /// them is restored from the snapshot of one without.
+    #[test]
+    fn a_shape_is_of_a_machine_s_shares_and_not_its_anonymous_volumes() {
+        let home = scratch("shape");
+        let upper = home.join("upper.ext4");
+        fs::write(&upper, b"").unwrap();
+        let machine = MachineConfig {
+            rootfs: PathBuf::from("/store/rootfs/sha256/abc.vmdk"),
+            config: Default::default(),
+            upper,
+            spec: crate::machine::MachineSpec {
+                vcpus: 2,
+                ram_mib: 2048,
+                gpu: false,
+                gpu_memory_mib: None,
+                network: false,
+                outward: None,
+                egress_policy: None,
+            },
+            volumes: Vec::new(),
+            abin: None,
+            ports: Vec::new(),
+            client_ports: None,
+            sandbox_disk: None,
+            snapshots: Some(home.join("snapshots")),
+        };
+        let of = |mounts: &[&wire::Mount]| {
+            let info = wire::MachineInfo {
+                lower_device: "/dev/vda".into(),
+                lower_fstype: "erofs".into(),
+                upper_device: "/dev/vdb".into(),
+                upper_fstype: "ext4".into(),
+                mounts: mounts.iter().copied().cloned().collect(),
+                network: None,
+                workdir: "/".into(),
+                seed: Vec::new(),
+                now: None,
+            };
+            shape(&machine, &info, &[], Some("host")).unwrap()
+        };
+        let share = wire::Mount::Share {
+            tag: "mount0".into(),
+            at: "/data".into(),
+        };
+        let disk = wire::Mount::Disk {
+            dir: "0".repeat(64),
+            at: "/var/lib/docker".into(),
+        };
+        assert_eq!(of(&[&disk]), of(&[]));
+        assert_eq!(of(&[&disk, &share, &disk]), of(&[&share]));
+        assert_ne!(of(&[&share]), of(&[]));
         fs::remove_dir_all(&home).unwrap();
     }
 }

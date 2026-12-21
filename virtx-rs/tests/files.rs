@@ -217,6 +217,27 @@ fn a_sandbox_s_files_are_its_own_and_go_with_it() {
     assert_eq!(gone.status(), Some(404), "{gone}");
 }
 
+/// An anonymous volume, an entry of `volumes` with a path alone, is the sandbox's own disk
+/// outside its root's overlay: a process mounts an overlay under it, and what is there is among
+/// the sandbox's files.
+#[test]
+fn a_sandbox_s_anonymous_volume_takes_an_overlay_and_is_among_its_files() {
+    let client = common::client();
+    common::alpine(&client);
+    let args = SandboxCreateArgs::new(ALPINE).anonymous_volume("/var/lib/docker");
+    let sandbox = client.create_sandbox(&args).wait().unwrap();
+    let overlay = "cd /var/lib/docker && mkdir lower upper work merged \
+        && mount -t overlay overlay -o lowerdir=lower,upperdir=upper,workdir=work merged \
+        && echo through > merged/file && cat upper/file";
+    assert_eq!(
+        common::run(&sandbox, &["sh", "-c", overlay]),
+        (vec!["through".into()], 0)
+    );
+    let read = sandbox.read_text("var/lib/docker/merged/file").wait();
+    assert_eq!(read.unwrap(), "through\n");
+    sandbox.remove().wait().unwrap();
+}
+
 #[test]
 fn a_sandbox_s_files_are_what_its_processes_see() {
     let client = common::client();

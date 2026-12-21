@@ -18,13 +18,14 @@ See [Setting up sandboxes](/docs/tutorials/setting-sandboxes/) for the options `
 | [`exec`](#exec) | **Job.** Runs `cmd`, an argv, and returns the [job](/docs/sdk/jobs/). |
 | [`jobs`](#jobs) | Its jobs, or the job `id` in it. |
 | [`resize`](#resize) | Changes its vCPUs and memory from its VM's next boot, and grows its disk. |
-| [`remove`](#remove) | Stops it, ends its jobs, and forgets it, with everything it wrote outside its volumes. |
+| [`remove`](#remove) | Stops it, ends its jobs, and forgets it, with everything it wrote outside its named volumes. |
 
 ## `create_sandbox`
 
 Makes a sandbox of `image`, with the options given. `image` has to be on the server already, pulled or built: this does not pull it, and a tag the server has no image by is refused with `404`.
 A `name` is letters, digits, `.`, `_` and `-`, at most 128; one another sandbox has is refused with `409`. `disk_gib` is at most 1024.
 An `egress_policy` holds its flows to the internet at its VM's gateway, default-deny: a name resolves, and an address is reached, only where an allow rule covers it and no deny rule does. See the [protocol](/docs/reference/protocol/#sandboxes) for what each rule matches.
+An entry of `volumes` with no volume is an [anonymous volume](/docs/tutorials/mounting-volumes/#give-a-sandbox-an-anonymous-volume): `SandboxVolume(None, path)` in Python, `{ path }` in Node.js, `.anonymous_volume(path)` in Rust.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -61,7 +62,7 @@ createSandbox(image: string | ImageName, options?: {
   diskGib?: number
   gpu?: boolean
   gpuMemoryMib?: number
-  volumes?: { volume: string | Volume; path: string; readonly?: boolean }[]
+  volumes?: { volume?: string | Volume; path: string; readonly?: boolean }[]
   abins?: string[]
   egressPolicy?: { rules: { effect: 'allow' | 'deny'; target: { host: string } | { domain: string } | { ip: string } | { cidr: string } }[] }
 }): Promise<Sandbox>
@@ -308,7 +309,7 @@ pub fn resize(&self, args: &SandboxResizeArgs) -> Call<SandboxResources>
 
 ## `remove`
 
-Stops it, ends its jobs, and forgets it, with everything it wrote outside its volumes.
+Stops it, ends its jobs, and forgets it, with everything it wrote outside its named volumes.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">

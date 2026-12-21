@@ -252,18 +252,21 @@ pub struct MachineSpec {
     pub egress_policy: Option<virtx_core::EgressPolicy>,
 }
 
-/// A volume shown in the guest. Pointed at rather than carried, so its mounts' credentials stay
-/// in its `mounts.json` and out of the config.
+/// A volume shown in the guest: one kept on this host, pointed at rather than carried, so its
+/// mounts' credentials stay in its `mounts.json` and out of the config; or an anonymous one,
+/// kept on the machine's upper disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeMount {
-    /// Its own directory, as [`Volume::path`](crate::Volume::path) answers it.
-    pub path: PathBuf,
+    /// Its own directory, as [`Volume::path`](crate::Volume::path) answers it. `None` is an
+    /// anonymous volume: a directory of the upper disk outside the overlay, named there by
+    /// [`at`](Self::at), so each boot over the disk finds what the last left in it.
+    pub path: Option<PathBuf>,
 
     /// Where it appears in the guest: absolute, and made there if it is not.
     pub at: String,
 
     /// Whether the host refuses the guest's writes to its files. Its stores take none either
-    /// way.
+    /// way. An anonymous volume, which nothing but the guest writes, is refused with it.
     pub read_only: bool,
 }
 
@@ -1038,11 +1041,18 @@ mod tests {
                 outward: None,
                 egress_policy: None,
             },
-            volumes: vec![VolumeMount {
-                path: PathBuf::from("/store/volume/data"),
-                at: "/data".to_string(),
-                read_only: true,
-            }],
+            volumes: vec![
+                VolumeMount {
+                    path: Some(PathBuf::from("/store/volume/data")),
+                    at: "/data".to_string(),
+                    read_only: true,
+                },
+                VolumeMount {
+                    path: None,
+                    at: "/var/lib/docker".to_string(),
+                    read_only: false,
+                },
+            ],
             abin: Some(PathBuf::from("/sandbox/abin/work")),
             ports: vec![3000],
             client_ports: Some(ClientRelay {

@@ -54,7 +54,7 @@ async def test_a_sandbox_runs_a_command_whose_log_ends_with_its_code(client: Cli
     sandbox = await client.create_sandbox(
         ALPINE,
         disk_gib=4,
-        volumes=[SandboxVolume(volume, "/data", readonly=True)],
+        volumes=[SandboxVolume(volume, "/data", readonly=True), SandboxVolume(None, "/scratch")],
         ports=[8000, PortSpec(5173, label="dev server")],
         abins=["index"],
     )
@@ -66,6 +66,7 @@ async def test_a_sandbox_runs_a_command_whose_log_ends_with_its_code(client: Cli
         "path": "/data",
         "readonly": False,
     }
+    assert SandboxVolume(None, "/scratch").to_dict() == {"path": "/scratch", "readonly": False}
     got = await client.get_sandbox(sandbox.id)
     assert got.id == sandbox.id and got.abins == ["index"]
     # Over stdio each port's loopback address, made or asked for again.

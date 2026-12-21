@@ -75,7 +75,7 @@ volume.mount("notion", source).await?;
 
 let mut args = SandboxCreateArgs::new("alpine:latest").network(false);
 args.volumes.push(SandboxVolume {
-    volume: volume.name().to_owned(),
+    volume: Some(volume.name().to_owned()),
     path: "/context".into(),
     readonly: true,
 });

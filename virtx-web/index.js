@@ -700,7 +700,7 @@ class Sandbox extends Files {
     return this.client._call('virtx_client_resize_sandbox', { ...options, id: this.id })
   }
 
-  // Stops it, ends its jobs and forgets it, with everything it wrote outside its volumes.
+  // Stops it, ends its jobs and forgets it, with everything it wrote outside its named volumes.
   async remove() {
     await this.client._call('virtx_client_remove_sandbox', { id: this.id })
   }

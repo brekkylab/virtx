@@ -8,7 +8,7 @@ import portForwarding from "../../images/port-forwarding.svg";
 
 Traffic crosses a sandbox in two directions, set separately:
 
-- **Network** is the way out: connections the guest opens, such as `apk add` or an API call.
+- **Network** is the way out: connections the guest opens, such as `apk add` or an API call, to anywhere or, with [an egress policy](#only-where-it-needs-to-go), only where you allow.
 - **Ports** connect the sandbox and your machine, the one the client runs on, each on one side: [a port in the sandbox](#a-port-in-the-sandbox) is a service listening in the guest, such as a web server or a database, and [a port on local](#a-port-on-local) is a service on your machine the guest connects to, such as a browser's debugging port.
 
 Both are set when the sandbox is created.
@@ -44,6 +44,91 @@ let sandbox = client
 
 </TabItem>
 </Tabs>
+
+### Only where it needs to go
+
+An `egress_policy` holds the network to the destinations you name, for code that needs a package index or an API and nothing else.
+With one, the network is **default-deny**: a connection goes only where an `allow` rule matches it and no `deny` rule does.
+It is held at the sandbox's gateway, outside the guest, so a process cannot get around it by ignoring a proxy setting or bringing its own resolver.
+
+Each rule allows or denies one target:
+
+| Target | Matches |
+| --- | --- |
+| `host` | That name alone, such as `api.github.com`. |
+| `domain` | That name and every name under it: `pypi.org` covers `pypi.org` and `upload.pypi.org`. |
+| `ip` | One address, such as `1.1.1.1`. |
+| `cidr` | Every address in a block, such as `203.0.113.0/24`. |
+
+A name resolves only where an allowed `host` or `domain` covers it, and the sandbox then reaches the addresses it resolved to.
+Any other name does not resolve, as one that does not exist.
+An address the guest connects to by number is reached only where an allowed `ip` or `cidr` covers it.
+
+In the example below, the sandbox installs from PyPI, which needs `pypi.org` for the index and `files.pythonhosted.org` for the files, and reaches nothing else:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+from virtx import EgressPolicy
+
+policy = EgressPolicy().allow("domain", "pypi.org").allow("domain", "files.pythonhosted.org")
+sandbox = await client.create_sandbox("python:3.12-slim", egress_policy=policy)
+
+await sandbox.exec(["pip", "install", "requests"]).complete(print=True)  # 0
+fetch = "import urllib.request; urllib.request.urlopen('https://example.com')"
+await sandbox.exec(["python", "-c", fetch]).complete(print=True)  # 1: the name does not resolve
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="node">
+
+```js
+const egressPolicy = {
+  rules: [
+    { effect: 'allow', target: { domain: 'pypi.org' } },
+    { effect: 'allow', target: { domain: 'files.pythonhosted.org' } },
+  ],
+}
+const sandbox = await client.createSandbox('python:3.12-slim', { egressPolicy })
+
+await sandbox.exec(['pip', 'install', 'requests']).complete({ print: true }) // 0
+const fetch = "import urllib.request; urllib.request.urlopen('https://example.com')"
+await sandbox.exec(['python', '-c', fetch]).complete({ print: true }) // 1: the name does not resolve
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+use virtx::{EgressPolicy, EgressTarget};
+
+let policy = EgressPolicy::new()
+    .allow(EgressTarget::Domain("pypi.org".into()))
+    .allow(EgressTarget::Domain("files.pythonhosted.org".into()));
+let sandbox = client
+    .create_sandbox(&SandboxCreateArgs::new("python:3.12-slim").egress_policy(policy))
+    .await?;
+
+let install = ["pip", "install", "requests"];
+sandbox.exec(&SandboxExecArgs::new(install)).complete(true).await?; // 0
+let fetch = ["python", "-c", "import urllib.request; urllib.request.urlopen('https://example.com')"];
+sandbox.exec(&SandboxExecArgs::new(fetch)).complete(true).await?; // 1: the name does not resolve
+```
+
+</TabItem>
+</Tabs>
+
+A `deny` rule carves a part out of an `allow`, and wins wherever the two overlap: `.allow("domain", "pypi.org").deny("host", "upload.pypi.org")` reaches the index but cannot publish to it.
+A policy with no rules denies everything, as `network=False` does, but keeps the network on, and a sandbox with `network=False` takes no policy.
+Leave `egress_policy` out for the network as before, open to every public address.
+
+The policy is the sandbox's for as long as it lives: it holds again each time its machine boots, and is set only when the sandbox is created.
+Some of what it allows reaches further than its rules say:
+
+- **An address, not a name, is let through.** An address an allowed name resolved to stays reachable, on any port, for an hour or its DNS record's lifetime, whichever is longer, and whatever name shares it, such as another site behind the same CDN, reaches it too.
+- **A `deny` on a name stops it resolving, not a connection.** A connection to an address another rule allows still goes, whatever name it was meant for.
+- **Names resolve over UDP alone.** A lookup over TCP is refused, so a name whose answer does not fit in a UDP datagram does not resolve.
 
 ## Ports
 
@@ -315,7 +400,28 @@ println!("{:?}", found.info().ports[0].label); // Some("dev server")
    **Fix:** Create the sandbox with the port in `ports`, as `PortSpec(port, on="local")`.
 
 
-4. **A connection closes at once, and the forwarder's last error is set**
+4. **`400`, `invalid`, `egress_policy: a policy is of a network, and this sandbox has none`**
+
+   **Cause:** An `egress_policy` beside `network=False`.
+
+   **Fix:** Leave `network` on, or leave the policy out: with no network, the sandbox reaches nothing anyway.
+
+
+5. **`400`, `invalid`, `egress_policy: …`, naming a rule**
+
+   **Cause:** A rule whose target does not read, such as an empty `host` or `domain`, or a `cidr` that is not an address, `/`, and a prefix length.
+
+   **Fix:** Give each rule a name, an address, or a block such as `10.0.0.0/8`.
+
+
+6. **A name does not resolve, or a connection does not go, under an egress policy**
+
+   **Cause:** No `allow` rule covers it, or a `deny` rule does. A program often reaches more names than its own: `pip` gets its files from `files.pythonhosted.org`, not `pypi.org`.
+
+   **Fix:** Find the names it reaches, for example from its error or its verbose output, and allow each.
+
+
+7. **A connection closes at once, and the forwarder's last error is set**
 
    **Cause:** Nothing listens on the port in the sandbox yet, or, for a port on local, nothing listens at the forwarder's local end.
 

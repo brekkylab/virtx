@@ -12,23 +12,22 @@ KVM on x86_64 alone. A snapshot is a host's own: its vCPU state names the host's
 It can go once libkrun saves and restores a machine itself, with the devices virtx attaches.
 ---
  src/arch/src/x86_64/linux/msr.rs              |   5 +
- src/devices/src/virtio/console/device.rs      |  72 ++--
+ src/devices/src/virtio/console/device.rs      |  75 +++-
  src/devices/src/virtio/console/port.rs        |   5 +
- src/devices/src/virtio/device.rs              |  92 +++++
- src/devices/src/virtio/fs/device.rs           |  24 ++
- src/devices/src/virtio/fs/server.rs           |  13 +-
- src/devices/src/virtio/fs/worker.rs           |  30 +-
+ src/devices/src/virtio/device.rs              |  96 +++++
+ src/devices/src/virtio/fs/device.rs           |  52 ++-
+ src/devices/src/virtio/fs/server.rs           |  12 +-
  src/devices/src/virtio/mmio.rs                |  15 +
  src/devices/src/virtio/mod.rs                 |   1 +
  src/devices/src/virtio/snapshot.rs            |  70 ++++
- src/libkrun/src/api/vmm_builder.rs            |  33 ++
- src/libkrun/src/vmm/builder.rs                | 111 +++++-
+ src/libkrun/src/api/vmm_builder.rs            |  38 ++
+ src/libkrun/src/vmm/builder.rs                | 133 ++++--
  .../src/vmm/device_manager/kvm/mmio.rs        |   8 +-
  src/libkrun/src/vmm/linux/vstate.rs           | 127 +++++-
- src/libkrun/src/vmm/mod.rs                    |  49 ++-
+ src/libkrun/src/vmm/mod.rs                    |  46 ++-
  src/libkrun/src/vmm/resources.rs              |   5 +
- src/libkrun/src/vmm/snapshot.rs               | 373 ++++++++++++++++++
- 17 files changed, 953 insertions(+), 80 deletions(-)
+ src/libkrun/src/vmm/snapshot.rs               | 380 ++++++++++++++++++
+ 16 files changed, 974 insertions(+), 94 deletions(-)
  create mode 100644 src/devices/src/virtio/snapshot.rs
  create mode 100644 src/libkrun/src/vmm/snapshot.rs
 
@@ -49,7 +48,7 @@ index 8207e6b7..49b635d6 100644
  
  /// Specifies whether a particular MSR should be included in vcpu serialization.
 diff --git a/src/devices/src/virtio/console/device.rs b/src/devices/src/virtio/console/device.rs
-index 10ab92a5..976baeb2 100644
+index 10ab92a5..ca2df035 100644
 --- a/src/devices/src/virtio/console/device.rs
 +++ b/src/devices/src/virtio/console/device.rs
 @@ -163,7 +163,7 @@ impl Console {
@@ -121,13 +120,16 @@ index 10ab92a5..976baeb2 100644
  }
  
  impl VirtioDevice for Console {
-@@ -356,6 +363,27 @@ impl VirtioDevice for Console {
+@@ -356,6 +363,30 @@ impl VirtioDevice for Console {
          self.device_state.is_activated()
      }
  
 +    /// Which ports the guest has opened, a byte each.
 +    fn snapshot(&self) -> Vec<u8> {
-+        self.ports.iter().map(|port| port.is_active() as u8).collect()
++        self.ports
++            .iter()
++            .map(|port| port.is_active() as u8)
++            .collect()
 +    }
 +
 +    fn restore(&mut self, saved: &[u8]) -> Result<(), String> {
@@ -166,10 +168,10 @@ index caae5bc7..d34bbc98 100644
          self.terminal.as_deref()
      }
 diff --git a/src/devices/src/virtio/device.rs b/src/devices/src/virtio/device.rs
-index 96a76b75..1e09196f 100644
+index 8f99eb5d..e3a93267 100644
 --- a/src/devices/src/virtio/device.rs
 +++ b/src/devices/src/virtio/device.rs
-@@ -94,6 +94,8 @@ pub(crate) struct VirtioTransportState {
+@@ -111,6 +111,8 @@ pub(crate) struct VirtioTransportState {
      queue_evts: Vec<Arc<EventFd>>,
      pub(crate) queue_config: Vec<QueueConfig>,
      bus_master_gate: Option<Arc<AtomicBool>>,
@@ -178,7 +180,7 @@ index 96a76b75..1e09196f 100644
  }
  
  impl VirtioTransportState {
-@@ -121,6 +123,7 @@ impl VirtioTransportState {
+@@ -138,6 +140,7 @@ impl VirtioTransportState {
              queue_evts,
              queue_config,
              bus_master_gate: None,
@@ -186,7 +188,7 @@ index 96a76b75..1e09196f 100644
          })
      }
  
-@@ -210,6 +213,10 @@ impl VirtioTransportState {
+@@ -235,6 +238,10 @@ impl VirtioTransportState {
          let Some(queues) = self.queues.take() else {
              return;
          };
@@ -197,7 +199,7 @@ index 96a76b75..1e09196f 100644
  
          let mut device_queues: Vec<DeviceQueue> = queues
              .into_iter()
-@@ -228,6 +235,75 @@ impl VirtioTransportState {
+@@ -253,6 +260,79 @@ impl VirtioTransportState {
              .expect("Failed to activate device");
      }
  
@@ -219,7 +221,11 @@ index 96a76b75..1e09196f 100644
 +            } else {
 +                Vec::new()
 +            },
-+            device: if activated { device.snapshot() } else { Vec::new() },
++            device: if activated {
++                device.snapshot()
++            } else {
++                Vec::new()
++            },
 +        }
 +    }
 +
@@ -273,8 +279,8 @@ index 96a76b75..1e09196f 100644
      pub(crate) fn set_device_status(
          &mut self,
          status: u32,
-@@ -411,6 +487,22 @@ pub trait VirtioDevice: AsAny + Send {
-     fn shm_region(&self) -> Option<&VirtioShmRegion> {
+@@ -478,6 +558,22 @@ pub trait VirtioDevice: AsAny + Send {
+     fn sync_queue(&self, _queue_idx: u32) -> Option<Arc<dyn BusWriteAction>> {
          None
      }
 +
@@ -297,66 +303,118 @@ index 96a76b75..1e09196f 100644
  
  pub trait VmmExitObserver: Send {
 diff --git a/src/devices/src/virtio/fs/device.rs b/src/devices/src/virtio/fs/device.rs
-index 24cbf044..558d35f0 100644
+index 0d085cbc..a6bb1ac2 100644
 --- a/src/devices/src/virtio/fs/device.rs
 +++ b/src/devices/src/virtio/fs/device.rs
-@@ -63,6 +63,8 @@ pub struct Fs {
+@@ -144,6 +144,8 @@ pub struct Fs {
      worker_thread: Option<JoinHandle<()>>,
      worker_stopfd: EventFd,
-     exit_code: Arc<AtomicI32>,
+     exit_code: Option<Arc<AtomicI32>>,
 +    /// What the guest's `FUSE_INIT` chose, shared with the worker's server.
-+    options: Arc<std::sync::atomic::AtomicU64>,
++    options: Arc<AtomicU64>,
      #[cfg(target_os = "macos")]
      map_sender: Option<Sender<WorkerMessage>>,
- }
-@@ -105,6 +107,7 @@ impl Fs {
+     sync_queues: Vec<Arc<FsSyncQueue>>,
+@@ -188,6 +190,7 @@ impl Fs {
              worker_thread: None,
              worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
-             exit_code,
-+            options: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+             exit_code: None,
++            options: Arc::new(AtomicU64::new(0)),
              #[cfg(target_os = "macos")]
              map_sender: None,
+             sync_queues: Vec::new(),
+@@ -425,39 +428,39 @@ impl VirtioDevice for Fs {
+ 
+         let inode_alloc = Arc::new(InodeAllocator::new());
+         let virtual_entries = self.virtual_entries.clone();
++        let options = self.options.clone();
+         let server = match (&self.external, &self.passthrough_cfg) {
+-            (Some(fs), _) => FsServer::External(Server::new(External(fs.clone()))),
++            (Some(fs), _) => FsServer::External(Server::new(External(fs.clone()), options)),
+             (None, Some(cfg)) if self.read_only => {
+                 let inner =
+                     PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
+                         error!("virtio_fs: failed to create passthrough fs: {e}");
+                         ActivateError::BadActivate
+                     })?;
+-                FsServer::ReadOnly(Server::new(AugmentFs::new(
+-                    inner,
+-                    &inode_alloc,
+-                    virtual_entries,
+-                    self.exit_code.clone(),
+-                )))
++                FsServer::ReadOnly(Server::new(
++                    AugmentFs::new(inner, &inode_alloc, virtual_entries, self.exit_code.clone()),
++                    options,
++                ))
+             }
+             (None, Some(cfg)) => {
+                 let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
+                     error!("virtio_fs: failed to create passthrough fs: {e}");
+                     ActivateError::BadActivate
+                 })?;
+-                FsServer::ReadWrite(Server::new(AugmentFs::new(
+-                    inner,
++                FsServer::ReadWrite(Server::new(
++                    AugmentFs::new(inner, &inode_alloc, virtual_entries, self.exit_code.clone()),
++                    options,
++                ))
++            }
++            (None, None) => FsServer::Null(Server::new(
++                AugmentFs::new(
++                    NullFs,
+                     &inode_alloc,
+                     virtual_entries,
+                     self.exit_code.clone(),
+-                )))
+-            }
+-            (None, None) => FsServer::Null(Server::new(AugmentFs::new(
+-                NullFs,
+-                &inode_alloc,
+-                virtual_entries,
+-                self.exit_code.clone(),
+-            ))),
++                ),
++                options,
++            )),
          };
-@@ -317,6 +320,7 @@ impl VirtioDevice for Fs {
-             self.external.clone(),
-             self.worker_stopfd.try_clone().unwrap(),
-             self.exit_code.clone(),
-+            self.options.clone(),
-             #[cfg(target_os = "macos")]
-             self.map_sender.clone(),
-         )
-@@ -338,6 +342,26 @@ impl VirtioDevice for Fs {
-         self.shm_region.as_ref()
+         let server = Arc::new(server);
+         if self.sync_enabled() {
+@@ -509,6 +512,21 @@ impl VirtioDevice for Fs {
+         self.shm_region.as_ref().map(|shm| &shm.region)
      }
  
 +    /// The options the guest's `FUSE_INIT` chose. What a passthrough server holds open for the
 +    /// guest is not saved: a snapshot is taken before the guest has looked anything up in it.
 +    fn snapshot(&self) -> Vec<u8> {
-+        self.options
-+            .load(std::sync::atomic::Ordering::Relaxed)
-+            .to_le_bytes()
-+            .to_vec()
++        self.options.load(Ordering::Relaxed).to_le_bytes().to_vec()
 +    }
 +
 +    fn restore(&mut self, saved: &[u8]) -> Result<(), String> {
 +        let options: [u8; 8] = saved
 +            .try_into()
 +            .map_err(|_| format!("{} bytes of fs options", saved.len()))?;
-+        self.options.store(
-+            u64::from_le_bytes(options),
-+            std::sync::atomic::Ordering::Relaxed,
-+        );
++        self.options
++            .store(u64::from_le_bytes(options), Ordering::Relaxed);
 +        Ok(())
 +    }
 +
      fn reset(&mut self) -> bool {
-         if let Some(worker) = self.worker_thread.take() {
-             let _ = self.worker_stopfd.write(1);
+         if let Some(runtime) = &self.sync_runtime {
+             runtime.active.store(false, Ordering::Release);
 diff --git a/src/devices/src/virtio/fs/server.rs b/src/devices/src/virtio/fs/server.rs
-index d4d77b6c..8dcdb35f 100644
+index bdf272ba..5f035c21 100644
 --- a/src/devices/src/virtio/fs/server.rs
 +++ b/src/devices/src/virtio/fs/server.rs
-@@ -70,15 +70,18 @@ impl io::Write for ZCWriter<'_> {
+@@ -12,6 +12,7 @@ use std::ffi::{CStr, CString};
+ use std::fs::File;
+ use std::io::{self, Read, Write};
+ use std::mem::size_of;
++use std::sync::Arc;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use vm_memory::ByteValued;
+@@ -74,15 +75,14 @@ impl io::Write for ZCWriter<'_> {
  
  pub struct Server<F: FileSystem + Sync> {
      fs: F,
@@ -365,78 +423,24 @@ index d4d77b6c..8dcdb35f 100644
  }
  
  impl<F: FileSystem + Sync> Server<F> {
-     pub fn new(fs: F) -> Server<F> {
+-    pub fn new(fs: F) -> Server<F> {
 -        Server {
 -            fs,
 -            options: AtomicU64::new(FsOptions::empty().bits()),
 -        }
-+        Self::with_options(fs, Arc::new(AtomicU64::new(FsOptions::empty().bits())))
-+    }
-+
 +    /// A server whose negotiated options are `options`, which its device keeps too: what the
 +    /// guest's `FUSE_INIT` chose, for a snapshot to save and a restore to set again.
-+    pub fn with_options(fs: F, options: Arc<AtomicU64>) -> Server<F> {
++    pub fn new(fs: F, options: Arc<AtomicU64>) -> Server<F> {
 +        Server { fs, options }
      }
  
      #[allow(clippy::cognitive_complexity)]
-diff --git a/src/devices/src/virtio/fs/worker.rs b/src/devices/src/virtio/fs/worker.rs
-index ba15fcaa..cb7dcdd9 100644
---- a/src/devices/src/virtio/fs/worker.rs
-+++ b/src/devices/src/virtio/fs/worker.rs
-@@ -116,32 +116,30 @@ impl FsWorker {
-         external: Option<Arc<dyn ExternalFs>>,
-         stop_fd: EventFd,
-         exit_code: Arc<AtomicI32>,
-+        options: Arc<std::sync::atomic::AtomicU64>,
-         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
-     ) -> Result<Self, io::Error> {
-         let inode_alloc = Arc::new(InodeAllocator::new());
-         let server = match (external, passthrough_cfg) {
--            (Some(fs), _) => FsServer::External(Server::new(External(fs))),
-+            (Some(fs), _) => FsServer::External(Server::with_options(External(fs), options)),
-             (None, Some(cfg)) if read_only => {
-                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
--                FsServer::ReadOnly(Server::new(AugmentFs::new(
--                    inner,
--                    &inode_alloc,
--                    virtual_entries,
--                )))
-+                FsServer::ReadOnly(Server::with_options(
-+                    AugmentFs::new(inner, &inode_alloc, virtual_entries),
-+                    options,
-+                ))
-             }
-             (None, Some(cfg)) => {
-                 let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
--                FsServer::ReadWrite(Server::new(AugmentFs::new(
--                    inner,
--                    &inode_alloc,
--                    virtual_entries,
--                )))
-+                FsServer::ReadWrite(Server::with_options(
-+                    AugmentFs::new(inner, &inode_alloc, virtual_entries),
-+                    options,
-+                ))
-             }
--            (None, None) => FsServer::Null(Server::new(AugmentFs::new(
--                NullFs,
--                &inode_alloc,
--                virtual_entries,
--            ))),
-+            (None, None) => FsServer::Null(Server::with_options(
-+                AugmentFs::new(NullFs, &inode_alloc, virtual_entries),
-+                options,
-+            )),
-         };
-         Ok(Self {
-             queues,
 diff --git a/src/devices/src/virtio/mmio.rs b/src/devices/src/virtio/mmio.rs
-index 73357e09..c3555f00 100644
+index 3a8933b1..be530faa 100644
 --- a/src/devices/src/virtio/mmio.rs
 +++ b/src/devices/src/virtio/mmio.rs
-@@ -225,6 +225,21 @@ impl MmioTransport {
-         self.state.queue_evts()
+@@ -233,6 +233,21 @@ impl MmioTransport {
+             .is_some_and(|config| config.synchronous)
      }
  
 +    /// The transport and its device, at a quiescent point.
@@ -458,17 +462,17 @@ index 73357e09..c3555f00 100644
          self.state.device_status & (set | clr) == set
      }
 diff --git a/src/devices/src/virtio/mod.rs b/src/devices/src/virtio/mod.rs
-index f6e2ce90..6166781a 100644
+index 33c81909..12cc8d52 100644
 --- a/src/devices/src/virtio/mod.rs
 +++ b/src/devices/src/virtio/mod.rs
-@@ -32,6 +32,7 @@ mod mmio;
- pub mod net;
- mod pci;
- mod queue;
-+pub mod snapshot;
- #[cfg(not(feature = "tee"))]
+@@ -36,6 +36,7 @@ mod queue;
  pub mod rng;
  #[cfg(target_os = "linux")]
+ pub mod rtc;
++pub mod snapshot;
+ #[cfg(feature = "vhost-user")]
+ pub mod vhost_user;
+ pub mod vsock;
 diff --git a/src/devices/src/virtio/snapshot.rs b/src/devices/src/virtio/snapshot.rs
 new file mode 100644
 index 00000000..53fde319
@@ -546,10 +550,10 @@ index 00000000..53fde319
 +    pub device: Vec<u8>,
 +}
 diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
-index 56637315..7218fb4f 100644
+index 50f73613..b3eb0904 100644
 --- a/src/libkrun/src/api/vmm_builder.rs
 +++ b/src/libkrun/src/api/vmm_builder.rs
-@@ -41,6 +41,8 @@ pub struct VmmBuilder<'a> {
+@@ -64,6 +64,8 @@ pub struct VmmBuilder<'vmm> {
      acpi: bool,
      smbios_oem_strings: Vec<String>,
      shutdown_support: bool,
@@ -557,8 +561,8 @@ index 56637315..7218fb4f 100644
 +    restore: Option<std::path::PathBuf>,
  }
  
- #[cfg_attr(feature = "ffi", ffier::export(invariant('a)))]
-@@ -218,6 +220,15 @@ impl<'a> VmmBuilder<'a> {
+ #[cfg_attr(feature = "ffi", ffier::export(invariant('vmm)))]
+@@ -278,6 +280,15 @@ impl<'vmm> VmmBuilder<'vmm> {
          self
      }
  
@@ -566,40 +570,45 @@ index 56637315..7218fb4f 100644
 +    /// than boot it. It is configured as the one snapshotted was -- vCPUs, memory and devices,
 +    /// attached in the same order -- and its payload is not loaded. KVM x86_64 only.
 +    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-+    pub fn restore(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
++    pub fn restore(&mut self, dir: impl Into<std::path::PathBuf>) -> &mut Self {
 +        self.restore = Some(dir.into());
 +        self
 +    }
 +
-     pub fn build(self) -> Result<Vmm<'a>, VmmError> {
+     pub fn build(self) -> Result<Vmm<'vmm>, ConfigurationError> {
          build_vm(self).inspect_err(|e| log::error!("{e}"))
      }
-@@ -315,6 +326,24 @@ impl VmmHandle {
-         Err(VmmError::FeatureDisabled())
+@@ -403,6 +414,29 @@ impl VmmHandle {
+         ))
      }
  
 +    /// Pause the VM and write it to `dir`, for [`VmmBuilder::restore`] to restore in another
 +    /// process on this host; waits until it is written. The VM stays paused. The devices must
 +    /// be quiescent: nothing the guest gave them is in flight. KVM x86_64 only.
 +    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-+    pub fn snapshot(&self, dir: &std::path::Path) -> Result<(), VmmError> {
-+        if !self.pause_supported {
-+            return Err(VmmError::FeatureDisabled());
-+        }
++    pub fn snapshot(&self, dir: &std::path::Path) -> Result<(), VmControlError> {
 +        let (reply, answer) = crossbeam_channel::bounded(1);
-+        self.vm_ctl_tx
-+            .send(VmCtl::Snapshot(dir.to_path_buf(), reply))
-+            .map_err(|e| VmmError::Internal(format!("snapshot: {e}")))?;
++        {
++            let _connection = self.lock_connection()?;
++            self.check_pause_supported()?;
++            self.vm_ctl_tx
++                .send(VmCtl::Snapshot(dir.to_path_buf(), reply))
++                .map_err(|e| {
++                    VmControlError::Internal(
++                        format!("cannot queue the snapshot request: {e}").into(),
++                    )
++                })?;
++        }
 +        answer
 +            .recv()
-+            .map_err(|e| VmmError::Internal(format!("snapshot: {e}")))?
-+            .map_err(VmmError::Internal)
++            .map_err(|_| VmControlError::Disconnected)?
++            .map_err(|e| VmControlError::Internal(e.into()))
 +    }
 +
      /// Signal the guest to perform an orderly ACPI shutdown.
      ///
      /// This requires [`VmmBuilder::shutdown_support`] to have been enabled
-@@ -526,6 +555,10 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
+@@ -704,6 +738,10 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError>
      #[cfg(not(target_os = "linux"))]
      let _ = builder_cfg.transparent_huge_pages;
      vm_resources.acpi_enabled = builder_cfg.acpi;
@@ -611,7 +620,7 @@ index 56637315..7218fb4f 100644
          vm_resources.smbios_oem_strings = Some(builder_cfg.smbios_oem_strings);
      }
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index 8af054f4..6791710b 100644
+index 911ed7e8..98179de6 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
 @@ -120,6 +120,8 @@ use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
@@ -623,7 +632,7 @@ index 8af054f4..6791710b 100644
      #[cfg(target_os = "macos")]
      /// Failed to create HVF in-kernel IrqChip.
      CreateHvfIrqChip(hvf::Error),
-@@ -400,6 +402,7 @@ impl Display for StartMicrovmError {
+@@ -407,6 +409,7 @@ impl Display for StartMicrovmError {
              MissingMemSizeConfig => {
                  write!(f, "Cannot start microvm without guest mem_size config.")
              }
@@ -631,7 +640,7 @@ index 8af054f4..6791710b 100644
              NetDeviceNotConfigured => {
                  write!(f, "The net device configuration is missing the tap device.")
              }
-@@ -805,6 +808,23 @@ pub fn build_microvm(
+@@ -812,6 +815,23 @@ pub fn build_microvm(
  ) -> std::result::Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
      let payload = choose_payload(vm_resources)?;
  
@@ -655,7 +664,7 @@ index 8af054f4..6791710b 100644
      #[cfg(all(
          target_arch = "x86_64",
          any(target_os = "linux", target_os = "windows")
-@@ -893,7 +913,13 @@ pub fn build_microvm(
+@@ -909,7 +929,13 @@ pub fn build_microvm(
          vm_resources.transparent_huge_pages,
          #[cfg(feature = "tee")]
          fw_range_for_mem,
@@ -669,18 +678,17 @@ index 8af054f4..6791710b 100644
  
      let vcpu_config = vm_resources.vcpu_config();
  
-@@ -1283,7 +1309,9 @@ pub fn build_microvm(
+@@ -1303,7 +1329,8 @@ pub fn build_microvm(
              Some(intc.clone()),
          )?;
  
 -        let kernel_boot = vm_resources.firmware_config.is_none() && !cfg!(feature = "tee");
-+        let kernel_boot = vm_resources.firmware_config.is_none()
-+            && !cfg!(feature = "tee")
-+            && restoring.is_none();
++        let kernel_boot =
++            vm_resources.firmware_config.is_none() && !cfg!(feature = "tee") && restoring.is_none();
  
          vcpus = create_vcpus_x86_64(
              &vm,
-@@ -1298,6 +1326,24 @@ pub fn build_microvm(
+@@ -1318,6 +1345,24 @@ pub fn build_microvm(
              _sender,
          )
          .map_err(StartMicrovmError::Internal)?;
@@ -705,9 +713,9 @@ index 8af054f4..6791710b 100644
      }
  
      #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-@@ -1532,6 +1578,26 @@ pub fn build_microvm(
+@@ -1552,6 +1597,25 @@ pub fn build_microvm(
          )
-         .map_err(|e| StartMicrovmError::AttachDevice(format!("{e:?}")))?;
+         .map_err(StartMicrovmError::AttachDevice)?;
  
 +    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
 +    if let Some((_, snapshot)) = &restoring {
@@ -719,8 +727,7 @@ index 8af054f4..6791710b 100644
 +                snapshot.transports.len()
 +            )));
 +        }
-+        for (index, (transport, saved)) in transports.iter().zip(&snapshot.transports).enumerate()
-+        {
++        for (index, (transport, saved)) in transports.iter().zip(&snapshot.transports).enumerate() {
 +            transport
 +                .lock()
 +                .unwrap()
@@ -732,7 +739,7 @@ index 8af054f4..6791710b 100644
      if let Some(s) = &vm_resources.kernel_cmdline.epilog {
          vmm.kernel_cmdline.insert_str(s).unwrap();
      }
-@@ -1562,7 +1628,9 @@ pub fn build_microvm(
+@@ -1582,7 +1646,9 @@ pub fn build_microvm(
      // populating boot_params for the Linux kernel (cmd_line_ptr already points here
      // via configure_system).
      #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
@@ -743,23 +750,40 @@ index 8af054f4..6791710b 100644
      #[cfg(all(target_arch = "x86_64", feature = "tdx"))]
      if vm_resources.tee_firmware_config.is_some() {
          load_cmdline(&vmm)?;
-@@ -1606,6 +1674,7 @@ pub fn build_microvm(
+@@ -1626,18 +1692,20 @@ pub fn build_microvm(
      #[cfg(not(all(target_os = "linux", target_arch = "riscv64")))]
      let _riscv_isa_info: Option<()> = None;
  
+-    vmm.configure_system(
+-        vcpus.as_slice(),
+-        &intc,
+-        &payload_config.initrd_config,
+-        &vm_resources.smbios_oem_strings,
+-        vm_resources.acpi_enabled,
+-        &virtio_mmio_devices,
+-        payload_config.pvh,
+-        #[cfg(target_arch = "riscv64")]
+-        &riscv_isa_info,
+-    )
+-    .map_err(StartMicrovmError::Internal)?;
 +    if restoring.is_none() {
-     vmm.configure_system(
-         vcpus.as_slice(),
-         &intc,
-@@ -1618,6 +1687,7 @@ pub fn build_microvm(
-         &riscv_isa_info,
-     )
-     .map_err(StartMicrovmError::Internal)?;
++        vmm.configure_system(
++            vcpus.as_slice(),
++            &intc,
++            &payload_config.initrd_config,
++            &vm_resources.smbios_oem_strings,
++            vm_resources.acpi_enabled,
++            &virtio_mmio_devices,
++            payload_config.pvh,
++            #[cfg(target_arch = "riscv64")]
++            &riscv_isa_info,
++        )
++        .map_err(StartMicrovmError::Internal)?;
 +    }
  
      #[cfg(feature = "tee")]
      {
-@@ -2137,6 +2207,7 @@ pub fn create_guest_memory(
+@@ -2164,6 +2232,7 @@ pub fn create_guest_memory(
      #[cfg(target_os = "macos")] ram_in_blocks: bool,
      #[cfg(target_os = "linux")] transparent_huge_pages: bool,
      #[cfg(feature = "tee")] firmware_range: Option<(u64, usize)>,
@@ -767,7 +791,7 @@ index 8af054f4..6791710b 100644
  ) -> std::result::Result<
      (GuestMemoryMmap, ArchMemoryInfo, ShmManager, PayloadConfig),
      StartMicrovmError,
-@@ -2319,25 +2390,37 @@ pub fn create_guest_memory(
+@@ -2339,25 +2408,37 @@ pub fn create_guest_memory(
      let ram_in_blocks =
          ram_in_blocks && map_ram_in_blocks(&guest_mem, &arch_mem_info, map_guest_ram_in_blocks);
  
@@ -818,7 +842,7 @@ index 8af054f4..6791710b 100644
      {
          guest_mem
 diff --git a/src/libkrun/src/vmm/device_manager/kvm/mmio.rs b/src/libkrun/src/vmm/device_manager/kvm/mmio.rs
-index 30d1c435..7a6a4ca8 100644
+index fd4d12f2..b0456f66 100644
 --- a/src/libkrun/src/vmm/device_manager/kvm/mmio.rs
 +++ b/src/libkrun/src/vmm/device_manager/kvm/mmio.rs
 @@ -90,6 +90,9 @@ pub struct MMIODeviceManager {
@@ -839,7 +863,7 @@ index 30d1c435..7a6a4ca8 100644
          }
      }
  
-@@ -146,8 +150,10 @@ impl MMIODeviceManager {
+@@ -149,8 +153,10 @@ impl MMIODeviceManager {
  
          mmio_device.set_irq_line(irq);
  
@@ -1091,7 +1115,7 @@ index c0064595..ada5b39f 100644
      #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
      RestoreCounter {
 diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
-index faf7ba62..65fba139 100644
+index 775d7178..5c953812 100644
 --- a/src/libkrun/src/vmm/mod.rs
 +++ b/src/libkrun/src/vmm/mod.rs
 @@ -18,6 +18,8 @@ pub mod resources;
@@ -1103,20 +1127,17 @@ index faf7ba62..65fba139 100644
  /// Wrappers over structures used to configure the VMM.
  pub mod vmm_config;
  
-@@ -227,6 +229,12 @@ enum VcpuRunState {
+@@ -231,6 +233,9 @@ enum VcpuRunState {
  pub enum VmCtl {
      Pause,
      Resume,
 +    /// Pause the VM, write it to the directory, and answer; the VM stays paused.
 +    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-+    Snapshot(
-+        std::path::PathBuf,
-+        Sender<std::result::Result<(), String>>,
-+    ),
++    Snapshot(std::path::PathBuf, Sender<std::result::Result<(), String>>),
  }
  
  impl Vmm {
-@@ -412,6 +420,40 @@ impl Vmm {
+@@ -416,6 +421,40 @@ impl Vmm {
          Ok(())
      }
  
@@ -1157,7 +1178,7 @@ index faf7ba62..65fba139 100644
      #[cfg(target_os = "linux")]
      fn request_vcpus<T>(&self, event: impl Fn(Sender<T>) -> VcpuEvent) -> Result<Vec<T>> {
          let mut responses = Vec::with_capacity(self.vcpus_handles.len());
-@@ -613,9 +655,14 @@ impl Subscriber for Vmm {
+@@ -617,9 +656,14 @@ impl Subscriber for Vmm {
          #[cfg(any(target_os = "macos", target_os = "linux"))]
          if source == self.vm_ctl_rx.as_raw_fd() && event_set == EventSet::IN {
              while let Ok(Some(req)) = self.vm_ctl_rx.try_recv() {
@@ -1198,10 +1219,10 @@ index bf1b5f75..605a4961 100644
  
 diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
 new file mode 100644
-index 00000000..89cc7e88
+index 00000000..41da26ce
 --- /dev/null
 +++ b/src/libkrun/src/vmm/snapshot.rs
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,380 @@
 +//! A paused machine written to a directory, and read back to restore it in a fresh process on
 +//! the same host: KVM x86_64 only.
 +//!
@@ -1271,7 +1292,10 @@ index 00000000..89cc7e88
 +        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
 +        let mut input = Reader(&bytes);
 +        if input.bytes()? != MAGIC {
-+            return Err(format!("{} is not a snapshot this libkrun reads", path.display()));
++            return Err(format!(
++                "{} is not a snapshot this libkrun reads",
++                path.display()
++            ));
 +        }
 +        let vcpus = (0..input.u64()?)
 +            .map(|_| VcpuState::read(&mut input))
@@ -1566,7 +1590,11 @@ index 00000000..89cc7e88
 +        let bytes = self.bytes()?;
 +        let size = std::mem::size_of::<T>();
 +        if bytes.len() % size != 0 {
-+            return Err(format!("{} bytes of {}", bytes.len(), std::any::type_name::<T>()));
++            return Err(format!(
++                "{} bytes of {}",
++                bytes.len(),
++                std::any::type_name::<T>()
++            ));
 +        }
 +        Ok(bytes
 +            .chunks_exact(size)

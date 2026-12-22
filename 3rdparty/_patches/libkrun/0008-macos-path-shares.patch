@@ -26,14 +26,22 @@ with volfs are addressed as before. It touches only `src/devices/src/virtio/fs/m
 
 When upstream's macOS passthrough opens files on a share without volfs.
 ---
- .../src/virtio/fs/macos/passthrough.rs        | 106 ++++++++++++++++--
- 1 file changed, 97 insertions(+), 9 deletions(-)
+ .../src/virtio/fs/macos/passthrough.rs        | 110 ++++++++++++++++--
+ 1 file changed, 101 insertions(+), 9 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
-index 90a7465b..a7823f3c 100644
+index c2c98363..17940372 100644
 --- a/src/devices/src/virtio/fs/macos/passthrough.rs
 +++ b/src/devices/src/virtio/fs/macos/passthrough.rs
-@@ -61,6 +61,9 @@ struct InodeData {
+@@ -9,6 +9,7 @@ use std::ffi::{CStr, CString};
+ use std::fs::File;
+ use std::io;
+ use std::mem::{MaybeUninit, offset_of, size_of};
++use std::os::unix::ffi::OsStrExt;
+ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+ use std::os::unix::net::UnixListener;
+ use std::path::{Path, PathBuf};
+@@ -61,6 +62,9 @@ struct InodeData {
      // Each guest process that maps a file keeps its own handle open, so the read-only handles of
      // an inode share one host file instead of holding one descriptor each.
      read_only_file: Mutex<Weak<RwLock<File>>>,
@@ -43,7 +51,7 @@ index 90a7465b..a7823f3c 100644
  }
  
  enum InodeHandle {
-@@ -170,6 +173,10 @@ fn einval() -> io::Error {
+@@ -304,6 +308,10 @@ fn einval() -> io::Error {
      linux_error(io::Error::from_raw_os_error(libc::EINVAL))
  }
  
@@ -54,7 +62,7 @@ index 90a7465b..a7823f3c 100644
  fn item_to_value(item: &[u8], radix: u32) -> Option<u32> {
      match std::str::from_utf8(item) {
          Ok(val) => match u32::from_str_radix(val, radix) {
-@@ -659,6 +666,12 @@ pub struct PassthroughFs {
+@@ -802,6 +810,12 @@ pub struct PassthroughFs {
      // `cfg.writeback` is true and `init` was called with `FsOptions::WRITEBACK_CACHE`.
      writeback: AtomicBool,
      announce_submounts: AtomicBool,
@@ -67,7 +75,7 @@ index 90a7465b..a7823f3c 100644
      cfg: Config,
  }
  
-@@ -701,10 +714,38 @@ impl PassthroughFs {
+@@ -844,10 +858,41 @@ impl PassthroughFs {
  
              writeback: AtomicBool::new(false),
              announce_submounts: AtomicBool::new(false),
@@ -92,7 +100,10 @@ index 90a7465b..a7823f3c 100644
 +            current = *parent;
 +        }
 +
-+        let mut path = self.cfg.root_dir.trim_end_matches('/').as_bytes().to_vec();
++        let mut path = self.cfg.root_dir.as_os_str().as_bytes().to_vec();
++        while path.last() == Some(&b'/') {
++            path.pop();
++        }
 +        for name in names.iter().rev() {
 +            path.push(b'/');
 +            path.extend_from_slice(name);
@@ -106,7 +117,7 @@ index 90a7465b..a7823f3c 100644
      fn inode_to_handle(&self, inode: Inode, supports_fd: bool) -> io::Result<InodeHandle> {
          debug!("inode_to_handle: inode={inode}");
          let data = self
-@@ -715,8 +756,11 @@ impl PassthroughFs {
+@@ -858,8 +903,11 @@ impl PassthroughFs {
              .cloned()
              .ok_or_else(ebadf)?;
  
@@ -120,7 +131,7 @@ index 90a7465b..a7823f3c 100644
          debug!("inode_to_handle: path={}", cstr.to_string_lossy());
  
          if supports_fd {
-@@ -743,13 +787,22 @@ impl PassthroughFs {
+@@ -886,13 +934,22 @@ impl PassthroughFs {
              .cloned()
              .ok_or_else(ebadf)?;
  
@@ -150,7 +161,7 @@ index 90a7465b..a7823f3c 100644
          debug!("name_to_path: path={}", cstr.to_string_lossy());
          Ok(cstr)
      }
-@@ -1397,6 +1450,22 @@ impl FileSystem for PassthroughFs {
+@@ -1541,6 +1598,22 @@ impl FileSystem for PassthroughFs {
          };
          let st = fstat(&ctx, self.cfg.ownership(), f.as_raw_fd(), true)?;
  
@@ -165,7 +176,7 @@ index 90a7465b..a7823f3c 100644
 +        if !volfs {
 +            info!(
 +                "virtio-fs: {} does not answer volfs paths; serving it by path",
-+                self.cfg.root_dir
++                self.cfg.root_dir.display()
 +            );
 +        }
 +        self.volfs.store(volfs, Ordering::Relaxed);
@@ -173,7 +184,7 @@ index 90a7465b..a7823f3c 100644
          // Safe because this doesn't modify any memory and there is no need to check the return
          // value because this system call always succeeds. We need to clear the umask here because
          // we want the client to be able to set all the bits in the mode.
-@@ -1418,6 +1487,7 @@ impl FileSystem for PassthroughFs {
+@@ -1562,6 +1635,7 @@ impl FileSystem for PassthroughFs {
                  refcount: AtomicU64::new(2),
                  unlinked_fd: AtomicI64::new(-1),
                  read_only_file: Mutex::new(Weak::new()),
@@ -181,7 +192,7 @@ index 90a7465b..a7823f3c 100644
              }),
          );
  
-@@ -1498,9 +1568,19 @@ impl FileSystem for PassthroughFs {
+@@ -1642,9 +1716,19 @@ impl FileSystem for PassthroughFs {
          };
          let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
  
@@ -201,7 +212,7 @@ index 90a7465b..a7823f3c 100644
              data.inode
          } else {
              // There is a possible race here where 2 threads end up adding the same file
-@@ -1520,6 +1600,7 @@ impl FileSystem for PassthroughFs {
+@@ -1664,6 +1748,7 @@ impl FileSystem for PassthroughFs {
                      refcount: AtomicU64::new(1),
                      unlinked_fd: AtomicI64::new(-1),
                      read_only_file: Mutex::new(Weak::new()),
@@ -209,7 +220,7 @@ index 90a7465b..a7823f3c 100644
                  }),
              );
  
-@@ -2160,8 +2241,15 @@ impl FileSystem for PassthroughFs {
+@@ -2343,8 +2428,15 @@ impl FileSystem for PassthroughFs {
                  }
              }
  

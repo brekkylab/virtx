@@ -49,18 +49,18 @@ a virtual machine and nothing else. The machine tests on such a runner take 59s 
 
 When upstream has an option that populates guest memory on WHP, or virtx's Windows tests no longer run nested.
 ---
- src/libkrun/src/api/vmm_builder.rs    | 14 ++++++
+ src/libkrun/src/api/vmm_builder.rs    | 15 +++++++
  src/libkrun/src/vmm/builder.rs        |  4 +-
  src/libkrun/src/vmm/resources.rs      |  3 ++
  src/libkrun/src/vmm/windows/vstate.rs |  9 +++-
- src/whp/src/lib.rs                    | 65 ++++++++++++++++++++++-----
- 5 files changed, 81 insertions(+), 14 deletions(-)
+ src/whp/src/lib.rs                    | 59 +++++++++++++++++++++++----
+ 5 files changed, 79 insertions(+), 11 deletions(-)
 
 diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
-index 09721794..56637315 100644
+index a416f740..50f73613 100644
 --- a/src/libkrun/src/api/vmm_builder.rs
 +++ b/src/libkrun/src/api/vmm_builder.rs
-@@ -35,6 +35,7 @@ pub struct VmmBuilder<'a> {
+@@ -58,6 +58,7 @@ pub struct VmmBuilder<'vmm> {
      nested_virt: bool,
      reset_exit_code: Option<u8>,
      invariant_tsc: bool,
@@ -68,7 +68,7 @@ index 09721794..56637315 100644
      split_irqchip: bool,
      transparent_huge_pages: bool,
      acpi: bool,
-@@ -155,6 +156,18 @@ impl<'a> VmmBuilder<'a> {
+@@ -197,6 +198,19 @@ impl<'vmm> VmmBuilder<'vmm> {
          Ok(self)
      }
  
@@ -79,15 +79,16 @@ index 09721794..56637315 100644
 +    /// cloud -- it is the better part of a boot. The cost is that all of that memory is
 +    /// then resident on the host from the start, used or not, so it is off by default.
 +    /// Elsewhere it does nothing.
-+    pub fn prefault_memory(mut self, enabled: bool) -> Self {
++    #[cfg_attr(feature = "ffi", ffier(returns_self))]
++    pub fn prefault_memory(&mut self, enabled: bool) -> &mut Self {
 +        self.prefault_memory = enabled;
 +        self
 +    }
 +
-     pub fn split_irqchip(mut self, enabled: bool) -> Result<Self, VmmError> {
+     #[cfg_attr(feature = "ffi", ffier(returns_self))]
+     pub fn split_irqchip(&mut self, enabled: bool) -> Result<&mut Self, ConfigurationError> {
          if enabled && !cfg!(target_arch = "x86_64") {
-             return Err(VmmError::InvalidParam());
-@@ -504,6 +517,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
+@@ -681,6 +695,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError>
      vm_resources.nested_enabled = builder_cfg.nested_virt;
      vm_resources.reset_exit_code = builder_cfg.reset_exit_code;
      vm_resources.invariant_tsc = builder_cfg.invariant_tsc;
@@ -96,18 +97,18 @@ index 09721794..56637315 100644
      #[cfg(target_os = "linux")]
      {
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index e8c393f5..4862a96b 100644
+index 36ad1e3b..3e618746 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
-@@ -945,6 +945,7 @@ pub fn build_microvm(
-         &guest_memory,
+@@ -965,6 +965,7 @@ pub fn build_microvm(
+         &hypervisor_memory,
          vcpu_config.vcpu_count,
          vm_resources.invariant_tsc,
 +        vm_resources.prefault_memory,
      )?;
  
      #[cfg(feature = "tee")]
-@@ -2353,11 +2354,12 @@ pub(crate) fn setup_vm(
+@@ -2380,11 +2381,12 @@ pub(crate) fn setup_vm(
      guest_memory: &GuestMemoryMmap,
      vcpu_count: u8,
      invariant_tsc: bool,
@@ -143,7 +144,7 @@ index 049e67cc..bf1b5f75 100644
              #[cfg(target_os = "linux")]
              transparent_huge_pages: false,
 diff --git a/src/libkrun/src/vmm/windows/vstate.rs b/src/libkrun/src/vmm/windows/vstate.rs
-index 572cbce7..cdf9ec56 100644
+index 08a65ccb..c398dd34 100644
 --- a/src/libkrun/src/vmm/windows/vstate.rs
 +++ b/src/libkrun/src/vmm/windows/vstate.rs
 @@ -145,7 +145,9 @@ impl Vm {
@@ -170,10 +171,10 @@ index 572cbce7..cdf9ec56 100644
          Ok(())
      }
 diff --git a/src/whp/src/lib.rs b/src/whp/src/lib.rs
-index 8ae32bb3..b8559111 100644
+index e49d4984..b8559111 100644
 --- a/src/whp/src/lib.rs
 +++ b/src/whp/src/lib.rs
-@@ -11,28 +11,30 @@ use std::sync::Arc;
+@@ -11,19 +11,21 @@ use std::sync::Arc;
  use log::{debug, error};
  use windows_sys::Win32::Foundation::S_OK;
  use windows_sys::Win32::System::Hypervisor::{
@@ -204,18 +205,6 @@ index 8ae32bb3..b8559111 100644
      WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks, WHvRequestInterrupt,
      WHvRunVirtualProcessor, WHvRunVpExitReasonCanceled, WHvRunVpExitReasonInvalidVpRegisterValue,
      WHvRunVpExitReasonMemoryAccess, WHvRunVpExitReasonUnrecoverableException,
-     WHvRunVpExitReasonUnsupportedFeature, WHvRunVpExitReasonX64ApicEoi, WHvRunVpExitReasonX64Cpuid,
-     WHvRunVpExitReasonX64Halt, WHvRunVpExitReasonX64InterruptWindow,
-     WHvRunVpExitReasonX64IoPortAccess, WHvRunVpExitReasonX64MsrAccess, WHvSetPartitionProperty,
--    WHvSetVirtualProcessorRegisters, WHvSetupPartition, WHvUnmapGpaRange, WHvX64LocalApicEmulationModeXApic,
--    WHvX64RegisterDeliverabilityNotifications, WHvX64RegisterRax, WHvX64RegisterRbx,
--    WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRip,
-+    WHvSetVirtualProcessorRegisters, WHvSetupPartition, WHvUnmapGpaRange,
-+    WHvX64LocalApicEmulationModeXApic, WHvX64RegisterDeliverabilityNotifications,
-+    WHvX64RegisterRax, WHvX64RegisterRbx, WHvX64RegisterRcx, WHvX64RegisterRdx, WHvX64RegisterRip,
- };
- use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
- 
 @@ -46,6 +48,7 @@ pub enum Error {
      DeletePartition(i32),
      MapGpaRange(i32),

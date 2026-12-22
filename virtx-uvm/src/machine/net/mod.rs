@@ -129,13 +129,13 @@ pub(crate) fn device(
     let device = match end {
         #[cfg(unix)]
         DeviceEnd::Fd(fd) => {
-            NetDevice::new_unixstream_fd("net0", fd, &LAN.guest_mac, FEATURES, NetFlags::empty())
+            NetDevice::new_unixstream_fd("net0", fd, LAN.guest_mac, FEATURES, NetFlags::empty())
         }
         #[cfg(windows)]
         DeviceEnd::Path(path) => NetDevice::new_unixstream_path(
             "net0",
             &path,
-            &LAN.guest_mac,
+            LAN.guest_mac,
             FEATURES,
             NetFlags::empty(),
         ),

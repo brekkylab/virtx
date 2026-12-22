@@ -12,6 +12,8 @@ mod files;
 mod fstree;
 mod image;
 mod lock;
+#[cfg(windows)]
+mod lx;
 mod machine;
 pub mod outward;
 mod package;

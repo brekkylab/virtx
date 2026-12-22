@@ -11,7 +11,7 @@ body:
     id: what-happened
     attributes:
       label: What happened
-      description: The output or the traceback, verbatim.
+      description: The output or the traceback, verbatim, in a code block.
     validations:
       required: true
 
@@ -27,6 +27,7 @@ body:
     attributes:
       label: Reproduction
       description: The smallest script or command that shows it.
+      render: text
     validations:
       required: true
 
@@ -36,6 +37,7 @@ body:
       label: Language
       description: The one you used virtx from.
       options:
+        - Select one
         - Python (virtx)
         - Node.js (@brekkylab/virtx)
         - Rust (the virtx crate)
@@ -56,15 +58,16 @@ body:
     id: server
     attributes:
       label: Server
-      description: "`virtx-stdio` spawned by the client, or `virtx-server-tcp`, and its version. A spawned `virtx-stdio` is of the client's version unless you set another; for `virtx-server-tcp`, give the release you downloaded."
+      description: "`virtx-stdio` spawned by the client, `virtx-server-tcp` or virtx cloud, and the version of either of the first two. A spawned `virtx-stdio` is of the client's version unless you set another; for `virtx-server-tcp`, give the release you downloaded."
       placeholder: e.g. virtx-stdio 0.3.0
 
   - type: dropdown
     id: os
     attributes:
       label: Operating system
-      description: The one on the machine that runs the sandboxes.
+      description: The one on the machine that runs the sandboxes. With virtx cloud, the one your code runs on.
       options:
+        - Select one
         - macOS
         - Linux
         - Windows
@@ -75,5 +78,5 @@ body:
     id: os-version
     attributes:
       label: OS version and architecture
-      description: Say also whether Docker or the Windows Hypervisor Platform is in use.
+      description: On Windows, say whether the Windows Hypervisor Platform is turned on. If the server runs in a container, such as a Docker one, say so.
       placeholder: e.g. macOS 15.5 arm64, Ubuntu 24.04 x86_64, Windows 11 x86_64

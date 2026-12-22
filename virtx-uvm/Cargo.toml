@@ -88,6 +88,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # The host's resolvers, which Windows keeps per adapter rather than in a file.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+    # `NtSetEaFile`, which has the guest see a program as executable.
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_NetworkManagement_IpHelper",

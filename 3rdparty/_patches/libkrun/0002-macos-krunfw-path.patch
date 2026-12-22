@@ -43,10 +43,10 @@ When upstream opens libkrunfw by a path relative to its loader on macOS, or take
  1 file changed, 11 insertions(+), 1 deletion(-)
 
 diff --git a/src/libkrun/src/api/payload.rs b/src/libkrun/src/api/payload.rs
-index c9045f31..598f8c2d 100644
+index 82fba00e..3b55a43b 100644
 --- a/src/libkrun/src/api/payload.rs
 +++ b/src/libkrun/src/api/payload.rs
-@@ -281,8 +281,18 @@ const KRUNFW_NAME: &str = "libkrunfw.so.6";
+@@ -286,8 +286,18 @@ const KRUNFW_NAME: &str = "libkrunfw.so.6";
  const KRUNFW_NAME: &str = "libkrunfw-sev.so.6";
  #[cfg(all(target_os = "linux", feature = "tdx"))]
  const KRUNFW_NAME: &str = "libkrunfw-tdx.so.6";

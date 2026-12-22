@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khj809 <onsealeatang@gmail.com>
+Date: Tue, 22 Dec 2026 11:58:50 +0900
+Subject: on-exit: the embedder is called as the VMM stops, before it exits the process
+
+## Why virtx needs it
+
+A machine's process tells the host what the embedder's code said of the guest's flows from a thread of its own, and libkrun ends the process with `_exit` as the guest powers off, which drops what that thread has not written yet.
+virtx waits for it, briefly, as the machine stops (`told_on_stop` in virtx-uvm/src/machine/boot.rs).
+
+## What it changes
+
+`VmmBuilder::on_exit` takes a function the VMM calls as it stops, after the devices' own exit observers.
+Until 2.0.0 a device of the embedder's own could add such an observer as it was attached; `AttachDevice` is sealed there, so none can.
+
+## When it can go
+
+When upstream lets the embedder run something before the process exits, or returns from the run rather than exiting.
+---
+ src/libkrun/src/api/vmm_builder.rs | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index b3eb0904..c67a688f 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -14,6 +14,7 @@ use crate::vmm::resources::VmResources;
+ use crate::vmm::vmm_config::machine_config::{VmConfig, VmConfigError};
+ use crate::vmm::{FC_EXIT_CODE_GENERIC_ERROR, Vmm as InnerVmm};
+ use crossbeam_channel::unbounded;
++use devices::virtio::VmmExitObserver;
+ use polly::event_manager::EventManager;
+ #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+ use utils::eventfd::EventFd;
+@@ -64,6 +65,7 @@ pub struct VmmBuilder<'vmm> {
+     acpi: bool,
+     smbios_oem_strings: Vec<String>,
+     shutdown_support: bool,
++    exit_observers: Vec<Arc<Mutex<dyn VmmExitObserver>>>,
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+     restore: Option<std::path::PathBuf>,
+ }
+@@ -280,6 +282,14 @@ impl<'vmm> VmmBuilder<'vmm> {
+         self
+     }
+ 
++    /// Call `f` as the VMM stops, before it exits the process: the exit runs no destructor and
++    /// no `atexit` handler. Called after the devices have finished, in the order added.
++    #[cfg_attr(feature = "ffi", ffier(skip))]
++    pub fn on_exit(&mut self, f: impl Fn() + Send + 'static) -> &mut Self {
++        self.exit_observers.push(Arc::new(Mutex::new(f)));
++        self
++    }
++
+     /// Restore the machine from the snapshot [`VmmHandle::snapshot`] wrote to `dir`, rather
+     /// than boot it. It is configured as the one snapshotted was -- vCPUs, memory and devices,
+     /// attached in the same order -- and its payload is not loaded. KVM x86_64 only.
+@@ -782,6 +792,11 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError>
+         device_manager,
+     )
+     .map_err(configuration_error)?;
++    inner
++        .lock()
++        .unwrap()
++        .exit_observers
++        .extend(builder_cfg.exit_observers);
+ 
+     let needs_worker = {
+         #[cfg(any(feature = "amd-sev", feature = "tdx"))]

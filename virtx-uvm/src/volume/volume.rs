@@ -210,8 +210,8 @@ pub struct Hold(#[allow(dead_code)] Locked);
 enum Place {
     /// In the volume's own files.
     Local,
-    /// Under a mount: `rest` is the path within it, `/`-rooted, so `/` is the mount point.
-    Mounted { rest: PathBuf, store: Arc<Remote> },
+    /// Under a source: `rest` is the path within it, `/`-rooted, so `/` is the source's own path.
+    InSource { rest: PathBuf, store: Arc<Remote> },
 }
 
 impl Volume {
@@ -301,9 +301,8 @@ impl Volume {
                 "a source cannot be at the volume's root".into(),
             ));
         }
-        let clash = self.sources.iter().find(|mount| {
-            relative(&mount.path)
-                .is_ok_and(|other| at.starts_with(&other) || other.starts_with(&at))
+        let clash = self.sources.iter().find(|kept| {
+            relative(&kept.path).is_ok_and(|other| at.starts_with(&other) || other.starts_with(&at))
         });
         // At the very path, it is the source there; inside or over it, a path no source can be at.
         if let Some(clash) =
@@ -335,7 +334,7 @@ impl Volume {
         let at = relative(path)?;
         let before = self.sources.len();
         self.sources
-            .retain(|mount| relative(&mount.path).map_or(true, |other| other != at));
+            .retain(|source| relative(&source.path).map_or(true, |other| other != at));
         if self.sources.len() == before {
             return Err(Error::NoSource {
                 volume: self.name.clone(),
@@ -351,7 +350,7 @@ impl Volume {
         let at = relative(path)?;
         let stat = match self.place(&at)? {
             Place::Local => existing(&self.root, &at).and_then(|meta| described(&meta)),
-            Place::Mounted { rest, store } => store.stat(&rest).await,
+            Place::InSource { rest, store } => store.stat(&rest).await,
         };
         stat.map_err(|e| self.failed(e, path))
     }
@@ -359,7 +358,7 @@ impl Volume {
     /// The entries of `path`, each with its metadata.
     pub async fn read_dir(&self, path: &str) -> Result<Vec<Dirent>> {
         let at = relative(path)?;
-        if let Place::Mounted { rest, store } = self.place(&at)? {
+        if let Place::InSource { rest, store } = self.place(&at)? {
             return listed_in(&store, &rest)
                 .await
                 .map_err(|e| self.failed(e, path));
@@ -387,7 +386,7 @@ impl Volume {
     pub async fn read(&self, path: &str, offset: u64, length: Option<u64>) -> Result<Vec<u8>> {
         let at = relative(path)?;
         let length = length.unwrap_or(MAX_READ).min(MAX_READ);
-        if let Place::Mounted { rest, store } = self.place(&at)? {
+        if let Place::InSource { rest, store } = self.place(&at)? {
             return read_from(&store, &rest, offset, length)
                 .await
                 .map_err(|e| self.failed(e, path));
@@ -446,7 +445,7 @@ impl Volume {
 
     pub fn remove_file(&self, path: &str, recursive: bool) -> Result<()> {
         let at = not_root(relative(path)?, path)?;
-        self.unmounted(&at, path)?;
+        self.holds_no_source(&at, path)?;
         let remove = || -> io::Result<()> {
             self.local(&at)?;
             let meta = existing(&self.root, &at)?;
@@ -462,8 +461,8 @@ impl Volume {
     pub fn rename(&self, from: &str, to: &str, overwrite: bool) -> Result<()> {
         let from_at = not_root(relative(from)?, from)?;
         let to_at = not_root(relative(to)?, to)?;
-        self.unmounted(&from_at, from)?;
-        self.unmounted(&to_at, to)?;
+        self.holds_no_source(&from_at, from)?;
+        self.holds_no_source(&to_at, to)?;
         let rename = || -> io::Result<()> {
             self.local(&from_at)?;
             self.local(&to_at)?;
@@ -477,7 +476,7 @@ impl Volume {
     }
 
     /// Copy `from` to `to`, a directory with everything in it but links. `from` may be under a
-    /// mount; `to` may not.
+    /// source; `to` may not.
     pub async fn copy(&self, from: &str, to: &str, overwrite: bool) -> Result<()> {
         let from_at = relative(from)?;
         let to_at = not_root(relative(to)?, to)?;
@@ -486,7 +485,7 @@ impl Volume {
                 "{to} is inside {from}, so a copy would copy itself"
             )));
         }
-        self.unmounted(&to_at, to)?;
+        self.holds_no_source(&to_at, to)?;
         let spelled = format!("{from} -> {to}");
         let failed = |e| self.failed(e, &spelled);
         self.local(&to_at).map_err(failed)?;
@@ -500,7 +499,7 @@ impl Volume {
             }
         };
         match self.place(&from_at)? {
-            Place::Mounted { rest, store } => {
+            Place::InSource { rest, store } => {
                 let kind = store.stat(&rest).await.map_err(failed)?.kind;
                 clear().map_err(failed)?;
                 copy_out(&store, &rest, kind, &self.root, &to_at)
@@ -508,7 +507,7 @@ impl Volume {
                     .map_err(failed)?;
             }
             Place::Local => {
-                self.unmounted(&from_at, from)?;
+                self.holds_no_source(&from_at, from)?;
                 let meta = existing(&self.root, &from_at).map_err(failed)?;
                 clear().map_err(failed)?;
                 copy_tree(&self.root, &from_at, &to_at, meta.is_dir()).map_err(failed)?;
@@ -519,16 +518,16 @@ impl Volume {
 
     /// Where `at` falls among the sources.
     fn place(&self, at: &Path) -> Result<Place> {
-        for mount in &self.sources {
-            let mounted = relative(&mount.path)?;
-            if let Ok(rest) = at.strip_prefix(&mounted) {
-                // The source is in the key, so a mount made again at the same path, here or
-                // by another server, is a new store.
-                let source = serde_json::to_string(&mount.source)
+        for source in &self.sources {
+            let source_at = relative(&source.path)?;
+            if let Ok(rest) = at.strip_prefix(&source_at) {
+                // What it is of is in the key, so a source added again at the same path, here
+                // or by another server, is a new store.
+                let of = serde_json::to_string(&source.source)
                     .map_err(|e| Error::Source(e.to_string()))?;
-                let key = format!("{}\n{}\n{source}", self.name, mount.path);
-                return Ok(Place::Mounted {
-                    store: Remote::shared(key, &mount.source)?,
+                let key = format!("{}\n{}\n{of}", self.name, source.path);
+                return Ok(Place::InSource {
+                    store: Remote::shared(key, &source.source)?,
                     rest: Path::new("/").join(rest),
                 });
             }
@@ -537,7 +536,7 @@ impl Volume {
     }
 
     /// Whether these files answer for `path` as a machine that mounts the volume sees it: a name
-    /// they take, in the volume's own files rather than a mount, with no symbolic link on the
+    /// they take, in the volume's own files rather than a source, with no symbolic link on the
     /// way to it or at it, and nothing there but a file or a directory, or nothing. A machine
     /// follows a link these files leave out, and takes a name they refuse; for such a path, ask
     /// the machine. Nothing on the way is answered here too: neither has it.
@@ -564,11 +563,11 @@ impl Volume {
 
     /// Refused unless `at` is in the volume's own files: a source takes no changes.
     fn local(&self, at: &Path) -> io::Result<()> {
-        let mounted = self
+        let in_source = self
             .sources
             .iter()
-            .any(|mount| relative(&mount.path).is_ok_and(|m| at.starts_with(m)));
-        match mounted {
+            .any(|source| relative(&source.path).is_ok_and(|m| at.starts_with(m)));
+        match in_source {
             true => Err(io::Error::new(
                 io::ErrorKind::ReadOnlyFilesystem,
                 "a source takes no changes",
@@ -578,15 +577,15 @@ impl Volume {
     }
 
     /// Refused when `at` is or holds a source, which a change to it would leave behind.
-    fn unmounted(&self, at: &Path, path: &str) -> Result<()> {
+    fn holds_no_source(&self, at: &Path, path: &str) -> Result<()> {
         let below = self
             .sources
             .iter()
-            .find(|mount| relative(&mount.path).is_ok_and(|m| m.starts_with(at)));
+            .find(|source| relative(&source.path).is_ok_and(|m| m.starts_with(at)));
         match below {
-            Some(mount) => Err(Error::Refused(format!(
+            Some(source) => Err(Error::Refused(format!(
                 "{path} is or holds the source at {}; remove it first",
-                mount.path
+                source.path
             ))),
             None => Ok(()),
         }
@@ -963,7 +962,7 @@ mod tests {
 
     /// What the volume's files answer for, as a machine mounting it sees the path: a file, a
     /// directory, or nothing, there or on the way; not a path through a link or at one, a name
-    /// they refuse, nor a path in a mount of the volume's own.
+    /// they refuse, nor a path in a source of the volume's own.
     #[cfg(unix)]
     #[test]
     fn the_files_answer_for_what_they_see_as_a_machine_does() {
@@ -995,7 +994,7 @@ mod tests {
 
     #[test]
     fn a_source_at_a_path_a_source_is_at_is_one_there_and_inside_one_is_refused() {
-        let scratch = Scratch::new("mounts");
+        let scratch = Scratch::new("sources");
         let mut volume = scratch.0.create("v").unwrap();
         let notion = || RemoteSource::Notion {
             api_key: "k".into(),

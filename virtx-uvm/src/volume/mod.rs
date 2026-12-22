@@ -1,6 +1,6 @@
-//! Volumes, and the remote stores mounted in them.
+//! Volumes, and the remote stores that are their sources.
 //!
-//! * [`Volume`]: storage kept by name, with its files and the stores mounted at paths in it.
+//! * [`Volume`]: storage kept by name, with its files and the sources at paths in it.
 //! * [`Remote`]: one of those stores -- [`Notion`], [`Gdrive`] or [`Onedrive`] -- each
 //!   read-only and addressed by path.
 

@@ -1,4 +1,4 @@
-//! The stores a volume's mounts are made of: one of a fixed few, each read-only and each
+//! The stores a volume's sources are made of: one of a fixed few, each read-only and each
 //! addressed by path, `/` its root.
 
 use std::collections::HashMap;

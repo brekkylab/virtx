@@ -1,5 +1,5 @@
 //! A [`Volume`]'s files as [`http_over_x::webdav`] serves them: each path the volume's own,
-//! mounts and all, and a path's spelling the volume's.
+//! sources and all, and a path's spelling the volume's.
 
 use std::io;
 use std::sync::Arc;
@@ -89,7 +89,7 @@ pub(super) fn meta(stat: &Stat) -> Meta {
 }
 
 /// A volume's failure as an [`io::Error`] of the kind WebDAV answers it by: a parent that is no
-/// directory is `NotFound`, which a `PUT` or `MKCOL` turns into `409`, and a change a mount
+/// directory is `NotFound`, which a `PUT` or `MKCOL` turns into `409`, and a change a source
 /// will not take is `PermissionDenied`, `403`.
 pub(super) fn failed(e: Error) -> io::Error {
     let kind = match &e {

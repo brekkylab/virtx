@@ -28,7 +28,7 @@
 //! # Volumes
 //!
 //! A [`MachineVolume`] of a volume kept on this host is one share for the volume's own files, and
-//! one more for each remote store mounted in it, at its path under the volume's. They go on
+//! one more for each source in it, at its path under the volume's. They go on
 //! after both disks, since a share takes no name from the order, and the agent mounts each by
 //! its tag once the overlay is the root -- in the order given, so a store's lands over the
 //! directory the volume's own share holds for it. A store is served from this process,

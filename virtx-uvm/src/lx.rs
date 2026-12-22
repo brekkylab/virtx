@@ -27,6 +27,9 @@ const MODE: &str = "$LXMOD";
 const XATTRS: &str = "$KRUNXATTR";
 const CAPABILITY: &str = "$KRUNCAP";
 
+/// What this module's records are logged under.
+pub(crate) const LOG_TARGET: &str = module_path!();
+
 const OWNER_AND_MODE_STREAM: &str = "user.containers.override_stat";
 const CAPABILITY_XATTR: &str = "security.capability";
 /// What a Linux xattr's name starts with: another stream is the host's, as a download's
@@ -130,20 +133,26 @@ fn carry_over_one(path: &Path) -> io::Result<()> {
     {
         return Ok(());
     }
-    if !packed.is_empty() {
-        others.push((XATTRS, pack(&packed)?));
-    }
+    let kept = [owner_and_mode, others].concat();
     // In one call, so that a file has all of them or none.
-    let all = [owner_and_mode.as_slice(), &others].concat();
-    match set(&file, &all) {
-        // More than NTFS holds in extended attributes, as it does not in streams: the owner and
-        // the mode at least.
-        Err(e) if !others.is_empty() && !owner_and_mode.is_empty() => {
-            set(&file, &owner_and_mode)?;
+    let whole = pack(&packed).and_then(|xattrs| {
+        let xattrs = (!packed.is_empty()).then_some((XATTRS, xattrs));
+        set(
+            &file,
+            &kept.iter().cloned().chain(xattrs).collect::<Vec<_>>(),
+        )
+    });
+    match whole {
+        // More than NTFS holds in extended attributes, as it does not in streams: the rest at
+        // least.
+        Err(e) if !packed.is_empty() => {
+            if !kept.is_empty() {
+                set(&file, &kept)?;
+            }
             log::warn!("{} is left without its xattrs: {e}", path.display());
             Ok(())
         }
-        set => set,
+        whole => whole,
     }
 }
 
@@ -349,7 +358,7 @@ mod tests {
     fn what_streams_held_is_carried_over_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
-        for name in ["whole", "part", "plain", "new", "big"] {
+        for name in ["whole", "part", "plain", "new", "big", "one", "bare"] {
             fs::write(at(name), "contents").unwrap();
         }
         fs::create_dir(at("sub")).unwrap();
@@ -368,6 +377,11 @@ mod tests {
         stream(&at("big"), OWNER_AND_MODE_STREAM, b"1000:1000:0100755");
         stream(&at("big"), "user.a", &[1; 40 << 10]);
         stream(&at("big"), "user.b", &[2; 40 << 10]);
+        stream(&at("one"), OWNER_AND_MODE_STREAM, b"1000:1000:0100755");
+        stream(&at("one"), CAPABILITY_XATTR, b"capability");
+        stream(&at("one"), "user.a", &[1; 64 << 10]);
+        stream(&at("bare"), "user.a", &[1; 40 << 10]);
+        stream(&at("bare"), "user.b", &[2; 40 << 10]);
 
         // Twice, as after a file it failed on.
         for _ in 0..2 {
@@ -378,6 +392,8 @@ mod tests {
             assert_eq!(sorted(&at("plain")), [""; 0]);
             assert_eq!(sorted(&at("new")), [UID]);
             assert_eq!(sorted(&at("big")), [GID, MODE, UID]);
+            assert_eq!(sorted(&at("one")), [CAPABILITY, GID, MODE, UID]);
+            assert_eq!(sorted(&at("bare")), [""; 0]);
         }
         assert_eq!(fs::read(at("whole")).unwrap(), b"contents");
     }

@@ -408,6 +408,13 @@ impl Machine {
                 Some(CtrlResp::Log {
                     target, message, ..
                 }) => {
+                    // Of a volume's files, which this process's stderr has with its other
+                    // accounts: the rest is read only where the machine does not start.
+                    #[cfg(windows)]
+                    if target == crate::lx::LOG_TARGET {
+                        use std::io::Write as _;
+                        let _ = writeln!(io::stderr(), "{message}");
+                    }
                     if tail.len() == TAIL {
                         tail.pop_front();
                     }

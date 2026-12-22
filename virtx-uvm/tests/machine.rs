@@ -3370,6 +3370,65 @@ async fn a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode(home: Home)
     close(reader).await;
 }
 
+/// A volume an earlier virtx made on Windows, whose files' owners, modes and xattrs are in streams
+/// of theirs, is mounted with them, by two machines at once, and keeps what the guest changes.
+#[cfg(windows)]
+async fn a_volume_whose_attributes_are_in_streams_is_mounted_with_them(home: Home) {
+    let volume = home.volumes.create("data").unwrap();
+    let files = volume.files();
+    std::fs::create_dir(files.join("dir")).unwrap();
+    std::fs::write(files.join("dir/tool"), "#!/bin/sh\necho ran\n").unwrap();
+    std::fs::write(files.join("secret"), "secret").unwrap();
+    for (stream, value) in [
+        ("dir:user.containers.override_stat", "1000:1000:040750"),
+        (
+            "dir/tool:user.containers.override_stat",
+            "1000:1000:0100755",
+        ),
+        ("dir/tool:user.note", "noted"),
+        ("secret:user.containers.override_stat", "0:0:0100600"),
+    ] {
+        std::fs::write(files.join(stream), value).unwrap();
+    }
+    let args = SandboxCreateArgs {
+        volumes: vec![SandboxVolume {
+            volume: Some("data".to_owned()),
+            path: "/data".to_owned(),
+            readonly: false,
+        }],
+        ..SandboxCreateArgs::new(DEBIAN)
+    };
+    let (one, other) = tokio::join!(home.sandbox(&args, None), home.sandbox(&args, None));
+    // `getxattr(2)`, which the image has no program for.
+    let seen = "cd /data && stat -c '%n %u:%g %a' dir dir/tool secret && dir/tool \
+        && perl -e '($p, $k, $b) = (\"dir/tool\", \"user.note\", \"\\0\" x 64); \
+           $n = syscall(191, $p, $k, $b, 64); \
+           print substr($b, 0, $n), \"\\n\"'";
+    for sandbox in [&one, &other] {
+        let (lines, code) = run(sandbox, &["sh", "-c", seen], None).await.unwrap();
+        assert_eq!(
+            lines,
+            [
+                "dir 1000:1000 750",
+                "dir/tool 1000:1000 755",
+                "secret 0:0 600",
+                "ran",
+                "noted"
+            ]
+        );
+        assert_eq!(code, 0);
+    }
+    let change = ["chmod", "640", "/data/secret"];
+    assert_eq!(run(&one, &change, None).await.unwrap().1, 0);
+    close(one).await;
+    close(other).await;
+    let after = home.sandbox(&args, None).await;
+    let stat = ["stat", "-c", "%a", "/data/secret"];
+    let changed = (vec!["640".to_owned()], 0);
+    assert_eq!(run(&after, &stat, None).await.unwrap(), changed);
+    close(after).await;
+}
+
 /// A machine with more virtio-mmio devices than the 16 legacy interrupt lines hold boots, and
 /// each answers: five volumes over the seven devices this sandbox has without them, the last
 /// two of the twelve on lines past 15.
@@ -4475,7 +4534,7 @@ fn main() -> ExitCode {
             a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs
         ]);
     }
-    // A Windows host keeps a volume's file's owner and mode in a stream of the file, and a macOS
+    // A Windows host keeps a volume's file's owner and mode in its extended attributes, and a macOS
     // host in an xattr. On a Linux host they are the host file's own: a server that does not run
     // as 1000:1000 needs CAP_CHOWN for the guest's `chown`, which GitHub's runners do not give
     // it, and the host's kernel clears the setuid bit when one without CAP_FSETID writes the file.
@@ -4484,6 +4543,10 @@ fn main() -> ExitCode {
             a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode
         ]);
     }
+    #[cfg(windows)]
+    beside.extend(tests![
+        a_volume_whose_attributes_are_in_streams_is_mounted_with_them
+    ]);
     let filter = filter(env::args().skip(1));
     let chosen = |tests: Vec<(&'static str, Test)>| {
         let chosen = tests

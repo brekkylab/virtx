@@ -291,6 +291,8 @@ pub(super) fn boot(
         };
 
         holds.push(volume.hold()?);
+        #[cfg(windows)]
+        volume.carry_over_attributes()?;
         let tag = format!("{MOUNT_TAG}{}", shares.len());
         let files = volume.files();
         let shared = format!("volume {} at {at}", volume.name());
@@ -917,73 +919,12 @@ fn executable(dir: &std::path::Path, deep: bool) {
         if !path.is_file() {
             continue;
         }
-        if let Err(e) = root_executable(&path) {
+        if let Err(e) = crate::lx::set_owner_and_mode(&path, 0, 0, 0o100_755) {
             log::warn!(
                 "{} will not be executable in the guest: {e}",
                 path.display()
             );
         }
-    }
-}
-
-/// Have the file at `path` be root's, `0755`, in the guest: `$LXUID`, `$LXGID` and `$LXMOD`, as
-/// WSL keeps them.
-#[cfg(windows)]
-fn root_executable(path: &std::path::Path) -> io::Result<()> {
-    use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
-    use windows_sys::Wdk::Storage::FileSystem::NtSetEaFile;
-    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
-    use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_EA;
-    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-
-    /// A `FILE_FULL_EA_INFORMATION` with a six-letter name and a `u32`.
-    #[repr(C)]
-    struct Attribute {
-        next: u32,
-        flags: u8,
-        name_length: u8,
-        value_length: u16,
-        name: [u8; 7],
-        // Unaligned, right after the name's NUL.
-        value: [u8; 4],
-        padding: u8,
-    }
-    const SIZE: u32 = size_of::<Attribute>() as u32;
-    let attribute = |name: &[u8; 7], value: u32, next| Attribute {
-        next,
-        flags: 0,
-        name_length: 6,
-        value_length: 4,
-        name: *name,
-        value: value.to_le_bytes(),
-        padding: 0,
-    };
-    let attributes = [
-        attribute(b"$LXUID\0", 0, SIZE),
-        attribute(b"$LXGID\0", 0, SIZE),
-        attribute(b"$LXMOD\0", 0o100_755, 0),
-    ];
-
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_WRITE_EA)
-        .open(path)?;
-    let mut answered = IO_STATUS_BLOCK::default();
-    // SAFETY: `file` is open for the call, which reads `attributes` and writes `answered`, both
-    // of which outlive it.
-    let status = unsafe {
-        NtSetEaFile(
-            file.as_raw_handle(),
-            &mut answered,
-            attributes.as_ptr().cast(),
-            size_of_val(&attributes) as u32,
-        )
-    };
-    match status {
-        0.. => Ok(()),
-        // SAFETY: it takes any status.
-        _ => Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(status) } as i32,
-        )),
     }
 }
 

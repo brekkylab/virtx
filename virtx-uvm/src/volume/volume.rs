@@ -9,6 +9,8 @@
 //!   volume/<name>/mounts.json   its mounts, credentials and all: readable by this user alone
 //!   volume/<name>/lock          what a machine that mounts it, or a removal of it, holds
 //!   volume/<name>/writing       what a conditional write over the files API holds as it lands
+//!   volume/<name>/attributes    on Windows, that its files' owners, modes and xattrs are where
+//!                               libkrun 2.0.0 reads them, and held as they are brought there
 //! ```
 //!
 //! A machine a volume is mounted into writes the same directory, and may put a symbolic link
@@ -292,6 +294,29 @@ impl Volume {
             Err(fs::TryLockError::WouldBlock) => Err(Error::InUse(self.name.clone())),
             Err(fs::TryLockError::Error(e)) => Err(Error::io(format!("locking {}", self.name), e)),
         }
+    }
+
+    /// Bring its files' owners, modes and xattrs to where libkrun's virtio-fs reads them, before a
+    /// machine shares them: once, while any other machine about to share them waits. One it fails
+    /// on is logged and tried again by the next machine.
+    #[cfg(windows)]
+    pub(crate) fn carry_over_attributes(&self) -> Result<()> {
+        let at = self.dir.join("attributes");
+        let carry_over = || {
+            let mut done = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&at)?;
+            done.lock()?;
+            let _held = Locked::new(done.try_clone()?);
+            if done.metadata()?.len() == 0 && crate::lx::carry_over(&self.files())? == 0 {
+                done.write_all(b"extended\n")?;
+            }
+            Ok(())
+        };
+        carry_over().map_err(|e| Error::io(format!("carrying over {}", at.display()), e))
     }
 
     /// Show `source` at `path`, a directory made for it that must not be there yet.

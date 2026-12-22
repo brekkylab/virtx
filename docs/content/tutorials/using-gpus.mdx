@@ -3,14 +3,17 @@ title: "Using GPUs"
 description: "Give a sandbox the host's GPU through Vulkan, with the loader and driver that come with every sandbox."
 ---
 
-import { Tabs, TabItem } from "@astrojs/starlight/components";
+import { Aside, Tabs, TabItem } from "@astrojs/starlight/components";
 
 A sandbox can use the host's GPU through Vulkan, on Linux, macOS and Windows hosts.
 
 - **The host** needs a Vulkan loader.
 - **The sandbox** already includes a Vulkan loader and the venus driver, which passes Vulkan calls to the host's GPU. Your image doesn't need either.
 
-GPUs are not available on VirtX cloud yet. Use a local server or your own server.
+<Aside title="VirtX cloud">
+GPU sandboxes on VirtX cloud are in early access: until your organization has GPU access, the cloud refuses them.
+To ask for it, write to [contact@brekkylab.com](mailto:contact@brekkylab.com). Until then, use a local server or your own server.
+</Aside>
 
 ## Create a GPU sandbox
 

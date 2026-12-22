@@ -16,8 +16,8 @@
 //!                           or with its client's -- see `net`
 //! virtio-fs  abin           virtx's own programs, read-only, at /abin -- when it was given some
 //! virtio-fs  alib           what they run and load, read-only, at /alib -- when there is any
-//! virtio-fs  mnt0, mnt1     one per share of a volume, mounted by tag once the overlay is
-//!                           the root
+//! virtio-fs  mnt0, mnt1     one per share of a volume kept on this host, mounted by tag once
+//!                           the overlay is the root
 //! ```
 //!
 //! **Attach order is what fixes the two disk names**, and the guest is told which is which
@@ -27,11 +27,17 @@
 //!
 //! # Volumes
 //!
-//! A [`VolumeMount`] is one share for the volume's own files, and one more for each remote
-//! store mounted in it, at its path under the volume's. They go on after both disks, since a
-//! share takes no name from the order, and the agent mounts each by its tag once the overlay
-//! is the root -- in the order given, so a store's lands over the directory the volume's
-//! own share holds for it. A store is served from this process, read-only.
+//! A [`VolumeMount`] of a volume kept on this host is one share for the volume's own files, and
+//! one more for each remote store mounted in it, at its path under the volume's. They go on
+//! after both disks, since a share takes no name from the order, and the agent mounts each by
+//! its tag once the overlay is the root -- in the order given, so a store's lands over the
+//! directory the volume's own share holds for it. A store is served from this process,
+//! read-only.
+//!
+//! An anonymous one is no device: the agent mounts a directory of the upper disk, outside the
+//! overlay, in its place in that order ([`wire::Mount::Disk`]). What is under it is on the
+//! disk's ext4 itself, where an overlay can be mounted, which the overlay that is the root
+//! refuses to be under.
 //!
 //! # The boot root
 //!
@@ -81,6 +87,7 @@ use krun::{
 };
 use oci_spec::image::Config;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 #[cfg(feature = "gpu")]
 use super::gpu;
@@ -108,6 +115,9 @@ const ROOT_DIRS: [&str; 6] = ["dev", "proc", "sys", "newroot", "lower", "upper"]
 /// What each share is attached under, with its place in the list after it. A tag is only a
 /// name the two ends agree on, and one nothing else uses is all this needs.
 const MOUNT_TAG: &str = "mnt";
+
+/// What an anonymous volume is named by where a volume is, having no name of its own.
+const ANONYMOUS: &str = "(anonymous)";
 
 /// How long the guest may cache a volume's file's attributes: libkrun's default.
 #[cfg(target_os = "linux")]
@@ -219,7 +229,7 @@ pub(super) fn boot(
         lower_fstype: LOWER_FSTYPE.to_owned(),
         upper_device: UPPER_DEVICE.to_owned(),
         upper_fstype: UPPER_FSTYPE.to_owned(),
-        shares: Vec::new(),
+        mounts: Vec::new(),
         network: (machine.spec.network
             || !machine.ports.is_empty()
             || machine.client_ports.is_some())
@@ -231,13 +241,17 @@ pub(super) fn boot(
     };
 
     // The virtio-fs devices the guest is shown, which the agent mounts by their tags in this
-    // order: each volume's files and the stores under them, with each volume held. Refused
-    // where one could not be shown where it was asked.
+    // order: each volume's files and the stores under them, with each volume held, and each
+    // anonymous volume in its place among them. Refused where one could not be shown where it
+    // was asked.
     let mut shares = Vec::new();
     for (dir, at, tag) in [(&abin, ABIN_DIR, ABIN_TAG), (&alib, ALIB_DIR, ALIB_TAG)] {
         let Some(dir) = dir else { continue };
         let host = utf8(dir, at)?;
-        info.shares.push((tag.to_owned(), at.to_owned()));
+        info.mounts.push(wire::Mount::Share {
+            tag: tag.to_owned(),
+            at: at.to_owned(),
+        });
         shares.push(
             FsDevice::new_read_only(tag, host)
                 .map_err(|e| Error::vmm(format!("sharing {at}"), e))?,
@@ -245,10 +259,14 @@ pub(super) fn boot(
     }
     let mut holds = Vec::with_capacity(machine.volumes.len());
     for (i, asked) in machine.volumes.iter().enumerate() {
-        let volume = crate::Volume::open(&asked.path)?;
+        let volume = match &asked.path {
+            Some(path) => Some(crate::Volume::open(path)?),
+            None => None,
+        };
         let refused = |why| {
+            let name = volume.as_ref().map_or(ANONYMOUS, |volume| volume.name());
             Err(Error::MountPoint {
-                volume: volume.name().to_owned(),
+                volume: name.to_owned(),
                 at: asked.at.clone(),
                 why,
             })
@@ -264,13 +282,26 @@ pub(super) fn boot(
         {
             return refused("another volume is mounted there");
         }
+        let Some(volume) = volume else {
+            if asked.read_only {
+                return refused("an anonymous volume is not read-only");
+            }
+            info.mounts.push(wire::Mount::Disk {
+                dir: format!("{:x}", Sha256::digest(&at)),
+                at,
+            });
+            continue;
+        };
 
         holds.push(volume.hold()?);
         let tag = format!("{MOUNT_TAG}{}", shares.len());
         let files = volume.files();
         let shared = format!("volume {} at {at}", volume.name());
         let host = utf8(&files, &shared)?;
-        info.shares.push((tag.clone(), at.clone()));
+        info.mounts.push(wire::Mount::Share {
+            tag: tag.clone(),
+            at: at.clone(),
+        });
         // Read-only at the device, which is the whole of what `read_only` promises.
         let share = match asked.read_only {
             true => FsDevice::new_read_only(&tag, host),
@@ -298,8 +329,10 @@ pub(super) fn boot(
                     source: e,
                 })?;
             let tag = format!("{MOUNT_TAG}{}", shares.len());
-            info.shares
-                .push((tag.clone(), format!("{at}/{}", mount.path)));
+            info.mounts.push(wire::Mount::Share {
+                tag: tag.clone(),
+                at: format!("{at}/{}", mount.path),
+            });
             shares.push(
                 FsDevice::new_external(&tag, Arc::new(served))
                     .map_err(|e| Error::vmm(format!("serving {tag}"), e))?,
@@ -336,10 +369,6 @@ pub(super) fn boot(
     // touches is a fault its hypervisor resolves: 13 ms of a boot under nested KVM, and under
     // WHP, nested, 2.1s of 6.4.
     payload.append_cmdline("swiotlb=noforce");
-    // The kernel's crypto algorithms are not tested as each registers: on one vCPU those tests
-    // are a third of a boot, run against the init for it.
-    #[cfg(target_arch = "aarch64")]
-    payload.append_cmdline("cryptomgr.notests");
 
     let mut overlay = FsOverlay::new();
     for dir in ROOT_DIRS {
@@ -406,10 +435,10 @@ pub(super) fn boot(
         .add_default_console(None, None, None)
         .map_err(|e| Error::vmm("making the guest console", e))?;
     console
-        .add_inout_port(PORT_NAME, Some(to_guest), Some(of_guest))
+        .add_inout_port(PORT_NAME, Some(to_guest), Some(of_guest), None)
         .map_err(|e| Error::vmm("wiring the agent's port", e))?;
     console
-        .add_inout_port(IO_PORT_NAME, Some(ioin), Some(ioout))
+        .add_inout_port(IO_PORT_NAME, Some(ioin), Some(ioout), None)
         .map_err(|e| Error::vmm("wiring the agent's I/O port", e))?;
 
     // Read-only at the device and not merely in the guest's mount flags: what is behind

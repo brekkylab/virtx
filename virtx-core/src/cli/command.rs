@@ -282,7 +282,17 @@ mod tests {
         let login = Cli::try_parse_from(["virtx", "login", "https://virtx.example"]).unwrap();
         assert!(matches!(
             login.command.into_image(),
-            Err(SignInCommand::Login { url: Some(url), .. }) if url == "https://virtx.example"
+            Err(SignInCommand::Login { url: Some(url), force: false, .. })
+                if url == "https://virtx.example"
+        ));
+        let forced = Cli::try_parse_from(["virtx", "login", "--force"]).unwrap();
+        assert!(matches!(
+            forced.command.into_image(),
+            Err(SignInCommand::Login {
+                url: None,
+                force: true,
+                ..
+            })
         ));
     }
 

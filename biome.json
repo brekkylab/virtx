@@ -7,6 +7,10 @@
       "virtx-node/*.d.ts",
       "virtx-node/__test__/*.mjs",
       "virtx-node/__test__/*.ts",
+      "virtx-web/*.js",
+      "virtx-web/*.cjs",
+      "virtx-web/*.d.ts",
+      "virtx-web/__test__/*.mjs",
       "scripts/packages/**/*.mjs"
     ]
   },

@@ -2,6 +2,9 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: grf53 <grf0503@gmail.com>
 Date: Thu, 5 Nov 2026 14:22:19 +0900
 Subject: gpu: map blobs without a dmabuf gate on macOS, and build the GPU device on Windows
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 ## Why virtx needs it
 
@@ -23,7 +26,9 @@ One patch for both hosts, because they share the files. The macOS half:
   resources are sized in 4 KiB guest pages. A 132 KiB blob was rejected outright.
   Lengths are now rounded up, symmetrically in `add_mapping` and
   `remove_mapping`. Upstream offers `VIRTIO_GPU_F_BLOB_ALIGNMENT` (`51367cf`)
-  instead, but a guest only honours it from Linux 7.2, and libkrunfw is 6.12.
+  instead, which the guest kernel reads from Linux 7.2, and libkrunfw's is 7.3;
+  but with the rounding taken out the GPU machine tests still pass and map
+  up to three times slower, so lengths that are not whole host pages still arrive.
 
 The Windows half is mostly the same code, reached: upstream gates the whole
 blob-mapping path on `target_os = "macos"` — `map_sender`, the `WorkerMessage`
@@ -44,6 +49,16 @@ had to be written rather than widened:
 - **`Vmm::vm` on Windows.** Upstream has no use for the field there and drops
   it (`5be8aa18`), but the `Vmm::add_mapping` wrappers reach the WHP partition
   through it.
+- **No render server for venus.** Upstream turns virglrenderer's render server on
+  whenever venus is asked for, which is how upstream virglrenderer serves it.
+  Windows' virglrenderer has no render server and serves venus in process, and
+  with the bit set looks for a server that was never built; there venus leaves
+  it off, as the docs of `GpuCapset::VENUS` and `render_server` now say. Upstream's render server descriptor (`set_render_server_fd`) is an
+  `OwnedFd`, which Windows does not have, and is left out there.
+- **Read-only mappings refused.** `WhpVm::map_memory` maps read, write and
+  execute, so `add_mapping` refuses a mapping the device asks to be read-only
+  rather than hand the guest write access to it. The GPU asks only for writable
+  ones.
 - **`needs_worker`** on x86_64 followed `split_irqchip` alone, so the thread the
   GPU device sends its mappings to never started. Upstream fixed the macOS arm
   of the same expression (`221a028`); this is the x86_64 one.
@@ -63,27 +78,27 @@ had to be written rather than widened:
 
 ## When it can go
 
-The macOS half when upstream maps a blob by its pointer without asking for a dmabuf, and the guest kernel honours VIRTIO_GPU_F_BLOB_ALIGNMENT (Linux 7.2; libkrunfw is 6.12), which replaces the rounding.
-The Windows half when upstream builds blob mapping on WHP.
+The macOS half when upstream maps a blob by its pointer without asking for a dmabuf, and every length a guest maps is whole host pages, as VIRTIO_GPU_F_BLOB_ALIGNMENT asks of it: the rounding goes once the GPU machine tests on macOS map as fast without it.
+The Windows half when upstream builds blob mapping on WHP, and serves venus without a render server where virglrenderer has none.
 ---
- src/devices/src/virtio/gpu/device.rs     |  22 ++--
- src/devices/src/virtio/gpu/virtio_gpu.rs | 157 +++++++++++++++--------
+ src/devices/src/virtio/gpu/device.rs     |  22 +--
+ src/devices/src/virtio/gpu/virtio_gpu.rs | 172 ++++++++++++++++-------
  src/devices/src/virtio/gpu/worker.rs     |  35 +++--
- src/libkrun/src/api/device_builders.rs   |  30 +++--
+ src/libkrun/src/api/device_builders.rs   |  34 +++--
  src/libkrun/src/api/vmm_builder.rs       |   3 +-
  src/libkrun/src/vmm/builder.rs           |   3 +-
  src/libkrun/src/vmm/macos/vstate.rs      |  19 ++-
  src/libkrun/src/vmm/mod.rs               |   8 +-
- src/libkrun/src/vmm/windows/vstate.rs    | 130 ++++++++++++++++++-
+ src/libkrun/src/vmm/windows/vstate.rs    | 141 ++++++++++++++++++-
  src/libkrun/src/vmm/worker.rs            |   4 +-
  src/utils/Cargo.toml                     |   4 +-
  src/utils/src/windows/eventfd.rs         |  19 ++-
  src/utils/src/worker_message.rs          |   4 +-
  src/whp/src/lib.rs                       |  21 ++-
- 14 files changed, 356 insertions(+), 103 deletions(-)
+ 14 files changed, 382 insertions(+), 107 deletions(-)
 
 diff --git a/src/devices/src/virtio/gpu/device.rs b/src/devices/src/virtio/gpu/device.rs
-index 24443473..2a278e8a 100644
+index 1501775d..75bcfe44 100644
 --- a/src/devices/src/virtio/gpu/device.rs
 +++ b/src/devices/src/virtio/gpu/device.rs
 @@ -1,7 +1,7 @@
@@ -104,17 +119,17 @@ index 24443473..2a278e8a 100644
  use utils::worker_message::WorkerMessage;
  
  // Supported features.
-@@ -39,7 +39,7 @@ pub struct Gpu {
-     pub(crate) device_state: DeviceState,
+@@ -40,7 +40,7 @@ pub struct Gpu {
      shm_region: Option<VirtioShmRegion>,
-     virgl_flags: u32,
+     num_capsets: u32,
+     backend_config: Option<GpuBackendConfig>,
 -    #[cfg(target_os = "macos")]
 +    #[cfg(any(target_os = "macos", target_os = "windows"))]
      map_sender: Sender<WorkerMessage>,
      export_table: Option<ExportTable>,
      displays: Box<[DisplayInfo]>,
-@@ -52,7 +52,7 @@ impl Gpu {
-         virgl_flags: u32,
+@@ -53,7 +53,7 @@ impl Gpu {
+         backend_config: GpuBackendConfig,
          displays: Box<[DisplayInfo]>,
          display_backend: DisplayBackend<'static>,
 -        #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
@@ -122,10 +137,10 @@ index 24443473..2a278e8a 100644
      ) -> super::Result<Gpu> {
          Ok(Gpu {
              avail_features: AVAIL_FEATURES,
-@@ -60,14 +60,17 @@ impl Gpu {
-             device_state: DeviceState::Inactive,
+@@ -62,14 +62,17 @@ impl Gpu {
              shm_region: None,
-             virgl_flags,
+             num_capsets: backend_config.capset_mask.count_ones(),
+             backend_config: Some(backend_config),
 -            #[cfg(target_os = "macos")]
 +            #[cfg(any(target_os = "macos", target_os = "windows"))]
              map_sender,
@@ -142,17 +157,17 @@ index 24443473..2a278e8a 100644
          })
      }
  
-@@ -225,7 +228,7 @@ impl VirtioDevice for Gpu {
+@@ -231,7 +234,7 @@ impl VirtioDevice for Gpu {
+             mem.clone(),
              interrupt.clone(),
              shm_region,
-             self.virgl_flags,
 -            #[cfg(target_os = "macos")]
 +            #[cfg(any(target_os = "macos", target_os = "windows"))]
              self.map_sender.clone(),
              self.export_table.take(),
              self.displays.clone(),
-@@ -260,7 +263,7 @@ mod tests {
-             0,
+@@ -266,7 +269,7 @@ mod tests {
+             GpuBackendConfig::default(),
              Box::new([]),
              NoopDisplayBackend::into_display_backend(None),
 -            #[cfg(target_os = "macos")]
@@ -160,7 +175,7 @@ index 24443473..2a278e8a 100644
              crossbeam_channel::unbounded().0,
          )
          .unwrap();
-@@ -270,7 +273,10 @@ mod tests {
+@@ -276,7 +279,10 @@ mod tests {
          );
          let mut data = [0u8; 4];
          gpu.read_config(16, &mut data);
@@ -172,13 +187,21 @@ index 24443473..2a278e8a 100644
      }
  }
 diff --git a/src/devices/src/virtio/gpu/virtio_gpu.rs b/src/devices/src/virtio/gpu/virtio_gpu.rs
-index 27224fd5..c53dc8b5 100644
+index 8ccaa5e4..3ca645aa 100644
 --- a/src/devices/src/virtio/gpu/virtio_gpu.rs
 +++ b/src/devices/src/virtio/gpu/virtio_gpu.rs
-@@ -12,16 +12,13 @@ use super::protocol::{
-     GpuResponse, GpuResponsePlaneInfo, VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE,
-     VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_MAX_SCANOUTS, VirtioGpuResult,
+@@ -4,6 +4,7 @@ use std::env;
+ #[cfg(target_os = "linux")]
+ use std::ffi::OsString;
+ use std::io::IoSliceMut;
++#[cfg(not(target_os = "windows"))]
+ use std::os::fd::OwnedFd;
+ #[cfg(target_os = "linux")]
+ use std::os::fd::{AsFd, AsRawFd};
+@@ -19,16 +20,13 @@ use super::protocol::{
  };
+ #[cfg(target_os = "linux")]
+ use crate::virtio::CrossDomainChannel;
 -#[cfg(target_os = "macos")]
 +#[cfg(any(target_os = "macos", target_os = "windows"))]
  use crossbeam_channel::{Sender, unbounded};
@@ -194,9 +217,9 @@ index 27224fd5..c53dc8b5 100644
  use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_DMABUF;
  #[cfg(all(not(feature = "virgl_resource_map2"), target_os = "linux"))]
  use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_OPAQUE_FD;
-@@ -37,7 +34,9 @@ use rutabaga_gfx::{
-     Rutabaga, RutabagaBuilder, RutabagaDescriptor, RutabagaFence, RutabagaFenceHandler,
-     RutabagaIovec, RutabagaPath, RutabagaResult, Transfer3D, VirtioFsLookup,
+@@ -44,7 +42,9 @@ use rutabaga_gfx::{
+     RutabagaBuilder, RutabagaComponentType, RutabagaDescriptor, RutabagaFence,
+     RutabagaFenceHandler, RutabagaIovec, RutabagaResult, Transfer3D, VirtioFsLookup,
  };
 -#[cfg(target_os = "macos")]
 +#[cfg(windows)]
@@ -205,7 +228,23 @@ index 27224fd5..c53dc8b5 100644
  use utils::worker_message::WorkerMessage;
  use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
  
-@@ -189,7 +188,7 @@ pub struct VirtioGpu {
+@@ -61,6 +61,7 @@ pub struct GpuBackendConfig {
+     use_gles: bool,
+     use_surfaceless: bool,
+     use_render_server: bool,
++    #[cfg(not(target_os = "windows"))]
+     render_server_fd: Option<OwnedFd>,
+     #[cfg(target_os = "linux")]
+     paths: Vec<RutabagaPath>,
+@@ -90,6 +91,7 @@ impl GpuBackendConfig {
+         self.use_render_server = enable;
+     }
+ 
++    #[cfg(not(target_os = "windows"))]
+     pub fn set_render_server_fd(&mut self, fd: Option<OwnedFd>) {
+         self.render_server_fd = fd;
+     }
+@@ -323,7 +325,7 @@ pub struct VirtioGpu {
      rutabaga: Rutabaga,
      resources: BTreeMap<u32, VirtioGpuResource>,
      fence_state: Arc<Mutex<FenceState>>,
@@ -214,16 +253,42 @@ index 27224fd5..c53dc8b5 100644
      map_sender: Sender<WorkerMessage>,
      scanouts: [Option<VirtioGpuScanout>; VIRTIO_GPU_MAX_SCANOUTS as usize],
      displays: Box<[DisplayInfo]>,
-@@ -349,7 +348,7 @@ impl VirtioGpu {
+@@ -399,8 +401,13 @@ impl VirtioGpu {
+             Self::create_fence_handler(mem, queue_ctl.clone(), fence_state.clone(), interrupt);
+ 
+         let venus = config.capset_mask & (1 << RUTABAGA_CAPSET_VENUS) != 0;
++        // venus is served through the render server, but for Windows' virglrenderer, which
++        // has none and serves venus in process.
++        #[cfg(not(target_os = "windows"))]
+         let use_render_server =
+             config.use_render_server || venus || config.render_server_fd.is_some();
++        #[cfg(target_os = "windows")]
++        let use_render_server = config.use_render_server;
+         // Rutabaga selects the renderer and sets NO_VIRGL for nonempty masks.
+         // Select 2D by default so an empty mask advertises zero capsets.
+         let mut builder = RutabagaBuilder::new(config.capset_mask, fence)
+@@ -417,7 +424,10 @@ impl VirtioGpu {
+                 .set_rutabaga_paths(config.rutabaga_paths());
+         }
+ 
+-        builder = builder.set_server_descriptor(config.render_server_fd.map(Into::into));
++        #[cfg(not(target_os = "windows"))]
++        {
++            builder = builder.set_server_descriptor(config.render_server_fd.map(Into::into));
++        }
+ 
+         if let Some(export_table) = export_table {
+             let lookup: Arc<dyn VirtioFsLookup> = Arc::new(ExportTableLookup::new(export_table));
+@@ -448,7 +458,7 @@ impl VirtioGpu {
          queue_ctl: Arc<Mutex<VirtQueue>>,
          interrupt: InterruptTransport,
-         virgl_flags: u32,
+         config: GpuBackendConfig,
 -        #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
 +        #[cfg(any(target_os = "macos", target_os = "windows"))] map_sender: Sender<WorkerMessage>,
          export_table: Option<ExportTable>,
          displays: Box<[DisplayInfo]>,
          display_backend: DisplayBackend,
-@@ -390,7 +389,7 @@ impl VirtioGpu {
+@@ -489,7 +499,7 @@ impl VirtioGpu {
              scanouts: Default::default(),
              displays,
              display_backend,
@@ -232,7 +297,7 @@ index 27224fd5..c53dc8b5 100644
              map_sender,
          }
      }
-@@ -451,7 +450,36 @@ impl VirtioGpu {
+@@ -550,7 +560,36 @@ impl VirtioGpu {
      }
  
      /// Releases guest kernel reference on the resource.
@@ -270,7 +335,7 @@ index 27224fd5..c53dc8b5 100644
          let resource = self
              .resources
              .remove(&resource_id)
-@@ -589,10 +617,14 @@ impl VirtioGpu {
+@@ -688,10 +727,14 @@ impl VirtioGpu {
              }
          }
  
@@ -286,7 +351,7 @@ index 27224fd5..c53dc8b5 100644
              Err(e) => return Err(ErrRutabaga(e)),
          }
  
-@@ -942,7 +974,7 @@ impl VirtioGpu {
+@@ -1053,7 +1096,7 @@ impl VirtioGpu {
              map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
          })
      }
@@ -295,7 +360,7 @@ index 27224fd5..c53dc8b5 100644
      pub fn resource_map_blob(
          &mut self,
          resource_id: u32,
-@@ -954,45 +986,61 @@ impl VirtioGpu {
+@@ -1065,46 +1108,62 @@ impl VirtioGpu {
              .get_mut(&resource_id)
              .ok_or(ErrInvalidResourceId)?;
  
@@ -355,6 +420,7 @@ index 27224fd5..c53dc8b5 100644
 -                        map_ptr,
 -                        guest_addr,
 -                        resource.size,
+-                        true,
 -                    ))
 -                    .unwrap();
 -                if !reply_receiver.recv().unwrap() {
@@ -373,6 +439,7 @@ index 27224fd5..c53dc8b5 100644
 +                map_ptr,
 +                guest_addr,
 +                resource.size,
++                true,
 +            ))
 +            .is_ok()
 +            && reply_receiver.recv().unwrap_or(false);
@@ -391,7 +458,7 @@ index 27224fd5..c53dc8b5 100644
          // Access flags not a part of the virtio-gpu spec.
          Ok(OkMapInfo {
              map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
-@@ -1038,7 +1086,7 @@ impl VirtioGpu {
+@@ -1150,7 +1209,7 @@ impl VirtioGpu {
  
          Ok(OkNoData)
      }
@@ -400,7 +467,7 @@ index 27224fd5..c53dc8b5 100644
      pub fn resource_unmap_blob(
          &mut self,
          resource_id: u32,
-@@ -1063,17 +1111,26 @@ impl VirtioGpu {
+@@ -1175,17 +1234,26 @@ impl VirtioGpu {
          );
  
          let (reply_sender, reply_receiver) = unbounded();
@@ -431,7 +498,7 @@ index 27224fd5..c53dc8b5 100644
  
          Ok(OkNoData)
 diff --git a/src/devices/src/virtio/gpu/worker.rs b/src/devices/src/virtio/gpu/worker.rs
-index 8ce0c9ce..7fc5eee9 100644
+index 82d42e7b..49d088ba 100644
 --- a/src/devices/src/virtio/gpu/worker.rs
 +++ b/src/devices/src/virtio/gpu/worker.rs
 @@ -1,18 +1,20 @@
@@ -457,19 +524,19 @@ index 8ce0c9ce..7fc5eee9 100644
  use utils::worker_message::WorkerMessage;
  use vm_memory::{GuestAddress, GuestMemoryMmap};
  
-@@ -37,7 +39,7 @@ pub struct Worker {
+@@ -36,7 +38,7 @@ pub struct Worker {
+     mem: GuestMemoryMmap,
      interrupt: InterruptTransport,
      shm_region: VirtioShmRegion,
-     virgl_flags: u32,
 -    #[cfg(target_os = "macos")]
 +    #[cfg(any(target_os = "macos", target_os = "windows"))]
      map_sender: Sender<WorkerMessage>,
      export_table: Option<ExportTable>,
      displays: Box<[DisplayInfo]>,
-@@ -52,18 +54,25 @@ impl Worker {
+@@ -50,18 +52,25 @@ impl Worker {
+         mem: GuestMemoryMmap,
          interrupt: InterruptTransport,
          shm_region: VirtioShmRegion,
-         virgl_flags: u32,
 -        #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
 +        #[cfg(any(target_os = "macos", target_os = "windows"))] map_sender: Sender<WorkerMessage>,
          export_table: Option<ExportTable>,
@@ -498,25 +565,25 @@ index 8ce0c9ce..7fc5eee9 100644
  
          Self {
              control_evt,
-@@ -72,7 +81,7 @@ impl Worker {
+@@ -69,7 +78,7 @@ impl Worker {
+             mem,
              interrupt,
              shm_region,
-             virgl_flags,
 -            #[cfg(target_os = "macos")]
 +            #[cfg(any(target_os = "macos", target_os = "windows"))]
              map_sender,
              export_table,
              displays,
-@@ -93,7 +102,7 @@ impl Worker {
+@@ -90,7 +99,7 @@ impl Worker {
              self.control_queue.clone(),
              self.interrupt.clone(),
-             self.virgl_flags,
+             backend_config,
 -            #[cfg(target_os = "macos")]
 +            #[cfg(any(target_os = "macos", target_os = "windows"))]
              self.map_sender.clone(),
              self.export_table.take(),
              self.displays.clone(),
-@@ -144,7 +153,9 @@ impl Worker {
+@@ -141,7 +150,9 @@ impl Worker {
  
                  virtio_gpu.resource_create_3d(resource_id, resource_create_3d)
              }
@@ -528,19 +595,19 @@ index 8ce0c9ce..7fc5eee9 100644
                  info.scanout_id,
                  info.resource_id,
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index aa26aabe..db9af078 100644
+index 9133ad65..47d826d0 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
-@@ -89,7 +89,7 @@ pub struct AttachContext<'a> {
-         dyn Fn(&mut Vmm, String, IrqChip, Arc<Mutex<dyn VirtioDevice>>) -> Result<(), VmmError>
-             + 'a,
-     >,
+@@ -93,7 +93,7 @@ pub struct AttachContext<'a> {
+     device_index: usize,
+     register_fn:
+         Box<dyn Fn(&mut Vmm, IrqChip, Arc<Mutex<dyn VirtioDevice>>) -> Result<(), VmmError> + 'a>,
 -    #[cfg(target_os = "macos")]
 +    #[cfg(any(target_os = "macos", target_os = "windows"))]
      map_sender: Option<crossbeam_channel::Sender<utils::worker_message::WorkerMessage>>,
  }
  
-@@ -100,7 +100,7 @@ impl<'a> AttachContext<'a> {
+@@ -104,7 +104,7 @@ impl<'a> AttachContext<'a> {
          shm_manager: &'a ShmManager,
          intc: IrqChip,
          device_index: usize,
@@ -549,7 +616,7 @@ index aa26aabe..db9af078 100644
              crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
          >,
      ) -> Self {
-@@ -115,7 +115,7 @@ impl<'a> AttachContext<'a> {
+@@ -119,7 +119,7 @@ impl<'a> AttachContext<'a> {
                      .map_err(|e| VmmError::Internal(format!("{e:?}")))?;
                  Ok(())
              }),
@@ -558,7 +625,7 @@ index aa26aabe..db9af078 100644
              map_sender,
          }
      }
-@@ -142,7 +142,7 @@ impl<'a> AttachContext<'a> {
+@@ -146,7 +146,7 @@ impl<'a> AttachContext<'a> {
                      .map_err(|e| VmmError::Internal(format!("{e:?}")))?;
                  Ok(())
              }),
@@ -619,8 +686,26 @@ index aa26aabe..db9af078 100644
              crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
          >,
      ) -> Result<(), VmmError> {
-@@ -2027,8 +2030,9 @@ impl<'a> AttachDevice<'a> for GpuDevice {
-             self.virgl_flags,
+@@ -2109,7 +2112,7 @@ export_bitflags! {
+             const VIRGL              = 0x006;
+             /// Gfxstream Vulkan acceleration.
+             const GFXSTREAM_VULKAN   = 0x008;
+-            /// Venus for Vulkan acceleration (virglrenderer). Enables the render server.
++            /// Venus for Vulkan acceleration (virglrenderer). Enables the render server, except on Windows.
+             const VENUS              = 0x010;
+             /// Cross-domain resource sharing and configured host channels.
+             const CROSS_DOMAIN       = 0x020;
+@@ -2184,7 +2187,7 @@ impl GpuDevice {
+         self
+     }
+ 
+-    /// Use the virglrenderer render server. Venus always enables it.
++    /// Use the virglrenderer render server. Venus always enables it, except on Windows.
+     pub fn render_server(mut self, enable: bool) -> Self {
+         self.backend_config.set_render_server(enable);
+         self
+@@ -2262,8 +2265,9 @@ impl<'a> AttachDevice<'a> for GpuDevice {
+             self.backend_config,
              displays,
              self.backend.inner,
 -            #[cfg(target_os = "macos")]
@@ -648,7 +733,7 @@ index 716aa2e4..09721794 100644
              // On macOS, devices change the guest's memory map through the worker.
              #[cfg(not(target_arch = "x86_64"))]
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index 4281281b..9c7ca4e9 100644
+index b0b9938e..e8c393f5 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
 @@ -1431,7 +1431,6 @@ pub fn build_microvm(
@@ -669,16 +754,18 @@ index 4281281b..9c7ca4e9 100644
          )
          .map_err(|e| StartMicrovmError::AttachDevice(format!("{e:?}")))?;
 diff --git a/src/libkrun/src/vmm/macos/vstate.rs b/src/libkrun/src/vmm/macos/vstate.rs
-index d5d9a645..d24ff6d5 100644
+index 88079393..afd62b8b 100644
 --- a/src/libkrun/src/vmm/macos/vstate.rs
 +++ b/src/libkrun/src/vmm/macos/vstate.rs
-@@ -198,9 +198,13 @@ impl Vm {
-         guest_addr: u64,
+@@ -200,11 +200,15 @@ impl Vm {
          len: u64,
+         writable: bool,
      ) {
 +        let len = round_up_to_host_page(len);
 +
-         debug!("add_mapping: host_addr={host_addr:x}, guest_addr={guest_addr:x}, len={len}");
+         debug!(
+             "add_mapping: host_addr={host_addr:x}, guest_addr={guest_addr:x}, len={len}, writable={writable}"
+         );
 +        // Nothing is mapped at this offset the first time a blob lands there,
 +        // so a failed unmap is the normal case rather than an error.
          if let Err(e) = self.hvf_vm.unmap_memory(guest_addr, len) {
@@ -686,8 +773,8 @@ index d5d9a645..d24ff6d5 100644
 +            debug!("no previous mapping at {guest_addr:x} to remove: {e:?}");
          }
  
-         if let Err(e) = self.hvf_vm.map_memory(host_addr, guest_addr, len) {
-@@ -212,6 +216,10 @@ impl Vm {
+         if let Err(e) = self.hvf_vm.map_memory(host_addr, guest_addr, len, writable) {
+@@ -216,6 +220,10 @@ impl Vm {
      }
  
      pub fn remove_mapping(&self, reply_sender: Sender<bool>, guest_addr: u64, len: u64) {
@@ -698,7 +785,7 @@ index d5d9a645..d24ff6d5 100644
          debug!("remove_mapping: guest_addr={guest_addr:x}, len={len}");
          if let Err(e) = self.hvf_vm.unmap_memory(guest_addr, len) {
              error!("Error removing memory map: {e:?}");
-@@ -277,6 +285,15 @@ impl Vm {
+@@ -281,6 +289,15 @@ impl Vm {
      }
  }
  
@@ -715,7 +802,7 @@ index d5d9a645..d24ff6d5 100644
  #[derive(Debug, Eq, PartialEq)]
  pub struct VcpuConfig {
 diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
-index 422bd608..c1af50bd 100644
+index b7c73e55..faf7ba62 100644
 --- a/src/libkrun/src/vmm/mod.rs
 +++ b/src/libkrun/src/vmm/mod.rs
 @@ -59,12 +59,11 @@ use crate::vmm::device_manager::mmio::MMIODeviceManager;
@@ -749,8 +836,8 @@ index 422bd608..c1af50bd 100644
      pub fn add_mapping(
          &self,
          reply_sender: Sender<bool>,
-@@ -577,7 +575,7 @@ impl Vmm {
-             .add_mapping(reply_sender, host_addr, guest_addr, len);
+@@ -578,7 +576,7 @@ impl Vmm {
+             .add_mapping(reply_sender, host_addr, guest_addr, len, writable);
      }
  
 -    #[cfg(target_os = "macos")]
@@ -759,7 +846,7 @@ index 422bd608..c1af50bd 100644
          self.vm.remove_mapping(reply_sender, guest_addr, len);
      }
 diff --git a/src/libkrun/src/vmm/windows/vstate.rs b/src/libkrun/src/vmm/windows/vstate.rs
-index 85829f8b..ccb153f3 100644
+index 85829f8b..572cbce7 100644
 --- a/src/libkrun/src/vmm/windows/vstate.rs
 +++ b/src/libkrun/src/vmm/windows/vstate.rs
 @@ -8,12 +8,13 @@
@@ -829,7 +916,7 @@ index 85829f8b..ccb153f3 100644
      }
  
      pub fn memory_init(&mut self, guest_mem: &GuestMemoryMmap) -> Result<()> {
-@@ -133,6 +170,95 @@ impl Vm {
+@@ -133,6 +170,106 @@ impl Vm {
      pub fn whp_vm(&self) -> &Arc<WhpVm> {
          &self.whp_vm
      }
@@ -850,8 +937,19 @@ index 85829f8b..ccb153f3 100644
 +        host_addr: u64,
 +        guest_addr: u64,
 +        len: u64,
++        writable: bool,
 +    ) {
-+        debug!("add_mapping: host_addr={host_addr:x}, guest_addr={guest_addr:x}, len={len}");
++        debug!(
++            "add_mapping: host_addr={host_addr:x}, guest_addr={guest_addr:x}, len={len}, writable={writable}"
++        );
++
++        // `WhpVm::map_memory` maps read, write and execute, so a read-only mapping is
++        // refused rather than given write access.
++        if !writable {
++            error!("refusing a read-only mapping at {guest_addr:x}: WHP maps it writable");
++            reply_sender.send(false).unwrap();
++            return;
++        }
 +
 +        let mut mappings = self.blob_mappings.lock().unwrap();
 +
@@ -926,7 +1024,7 @@ index 85829f8b..ccb153f3 100644
  
  #[derive(Debug, Eq, PartialEq)]
 diff --git a/src/libkrun/src/vmm/worker.rs b/src/libkrun/src/vmm/worker.rs
-index 88d771c1..fe4a7a93 100644
+index a7a732ee..83bf52e8 100644
 --- a/src/libkrun/src/vmm/worker.rs
 +++ b/src/libkrun/src/vmm/worker.rs
 @@ -43,9 +43,9 @@ impl super::Vmm {
@@ -935,7 +1033,7 @@ index 88d771c1..fe4a7a93 100644
          match msg {
 -            #[cfg(target_os = "macos")]
 +            #[cfg(any(target_os = "macos", target_os = "windows"))]
-             WorkerMessage::GpuAddMapping(s, h, g, l) => self.add_mapping(s, h, g, l),
+             WorkerMessage::GpuAddMapping(s, h, g, l, w) => self.add_mapping(s, h, g, l, w),
 -            #[cfg(target_os = "macos")]
 +            #[cfg(any(target_os = "macos", target_os = "windows"))]
              WorkerMessage::GpuRemoveMapping(s, g, l) => self.remove_mapping(s, g, l),
@@ -1019,16 +1117,16 @@ index ce302126..a5a36141 100644
          Ok(EventFd {
              inner: Arc::clone(&self.inner),
 diff --git a/src/utils/src/worker_message.rs b/src/utils/src/worker_message.rs
-index d56e6857..20746964 100644
+index ff1eab8b..0f6d03c8 100644
 --- a/src/utils/src/worker_message.rs
 +++ b/src/utils/src/worker_message.rs
-@@ -19,9 +19,9 @@ pub enum WorkerMessage {
-     ),
-     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
+@@ -21,9 +21,9 @@ pub enum WorkerMessage {
      IrqLine(crossbeam_channel::Sender<bool>, u32, bool),
+     /// Maps host memory into the guest: host address, guest address, length, and whether the
+     /// guest may write to it.
 -    #[cfg(target_os = "macos")]
 +    #[cfg(any(target_os = "macos", target_os = "windows"))]
-     GpuAddMapping(crossbeam_channel::Sender<bool>, u64, u64, u64),
+     GpuAddMapping(crossbeam_channel::Sender<bool>, u64, u64, u64, bool),
 -    #[cfg(target_os = "macos")]
 +    #[cfg(any(target_os = "macos", target_os = "windows"))]
      GpuRemoveMapping(crossbeam_channel::Sender<bool>, u64, u64),

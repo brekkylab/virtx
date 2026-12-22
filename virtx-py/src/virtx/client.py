@@ -7,7 +7,7 @@ import ctypes
 import json
 import os
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Generic, Self, TypeVar
 
@@ -132,7 +132,9 @@ class Client:
         that fetch alone, on the event loop."""
         lib = library()
         if program is None:
-            program = lib.wait(lib.virtx_ensure_virtx())
+            # `Library.wait` returns `Any`, which narrows nothing; the fetched path is a str.
+            fetched: str = lib.wait(lib.virtx_ensure_virtx())
+            program = fetched
         argv = [arg.encode() for arg in args]
         array = (ctypes.c_char_p * len(argv))(*argv)
         raw = ctypes.c_void_p()
@@ -282,7 +284,7 @@ class Client:
 
     async def _events(
         self, name: str, args: bytes, output: Callable[[Any], T]
-    ) -> AsyncIterator[Event[T, Any]]:
+    ) -> AsyncGenerator[Event[T, Any], None]:
         async for item in self._items(name, args):
             yield _event(item, output)
 
@@ -358,7 +360,7 @@ class Client:
 
     def download_image(
         self, reference: str, path: str | os.PathLike[str]
-    ) -> AsyncIterator[Event[ImageDownloadOutput, str]]:
+    ) -> AsyncGenerator[Event[ImageDownloadOutput, str], None]:
         """Write the image ``reference`` names to ``path``, as an OCI image layout in a tar
         archive, replacing what is there once all of it is written. Its events are a line of log
         a blob, then what it wrote."""
@@ -370,7 +372,7 @@ class Client:
 
     def upload_image(
         self, path: str | os.PathLike[str], reference: str
-    ) -> AsyncIterator[Event[ImageUploadOutput, str]]:
+    ) -> AsyncGenerator[Event[ImageUploadOutput, str], None]:
         """Upload the image in the OCI image layout archive at ``path``, and point the tag
         ``reference`` (``name:tag``) at it: the archive's only image, or the one it names by that
         tag. Its events are a line of log a blob, then what it uploaded."""
@@ -444,10 +446,10 @@ class Client:
         ``image`` as ``create_sandbox`` makes one with the rest, but a name, which each is given
         as it is made. ``max`` is how large one its access let in may resize theirs, as
         ``{"vcpus": n, "memory_mib": n, "disk_gib": n}``; ``access`` who beside the project's
-        members may make one, each a ``JwtAccess``, with which its volumes are mounted
-        read-only; ``origins`` the web pages they may do so from, and reach it from; and
-        ``limits`` how many of theirs may live at once. The image and the volumes have to be on
-        the server already."""
+        members may make one, each a ``JwtAccess``, with which its named volumes are
+        mounted read-only; ``origins`` the web pages they may do so from, and reach it from; and
+        ``limits`` how many of theirs may live at once. The image and the named volumes have to
+        be on the server already."""
         sandbox = create_args(
             image,
             network=network,

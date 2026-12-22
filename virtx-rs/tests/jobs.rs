@@ -6,7 +6,7 @@ use futures_core::Stream;
 use virtx::{
     ImageJobEnd, ImageJobEntry, ImageJobKind, ImageName, MountSource, Recipe, RegistryAuth,
     SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJobEnd, SandboxJobEndReason,
-    SandboxJobEntry, SandboxResizeArgs, SandboxResources, Source, Step,
+    SandboxJobEntry, SandboxResizeArgs, SandboxState, Source, Step,
 };
 
 mod common;
@@ -127,13 +127,11 @@ fn a_resized_sandbox_boots_so_and_its_disk_only_grows() {
 
         let grown = SandboxResizeArgs::default().vcpus(2).disk_gib(2);
         let resized = sandbox.resize(&grown).wait().unwrap();
-        let parked = SandboxResources {
-            vcpus: 2,
-            memory_mib: 512,
-            disk_gib: 2,
-            up: false,
-        };
-        assert_eq!(resized, parked);
+        let info = resized.info();
+        let size = (info.vcpus, info.memory_mib, info.disk_gib, info.state);
+        assert_eq!(size, (Some(2), Some(512), Some(2), SandboxState::Parked));
+        let got = client.get_sandbox(sandbox.id()).wait().unwrap();
+        assert_eq!(got.info(), info);
         assert_eq!(common::run(&sandbox, &["nproc"]).0, ["2"]);
         let df = ["sh", "-c", "df -k / | awk 'NR==2 {print $2}'"];
         let kib: u64 = common::run(&sandbox, &df).0[0].parse().unwrap();
@@ -560,6 +558,41 @@ fn a_sandbox_is_found_by_its_name_which_no_other_has_until_it_is_removed() {
 }
 
 #[test]
+fn a_process_runs_with_the_variables_and_in_the_directory_it_is_given() {
+    let client = common::client();
+    common::alpine(&client);
+    let sandbox = client
+        .create_sandbox(&SandboxCreateArgs::new(ALPINE))
+        .wait()
+        .unwrap();
+    let args = SandboxExecArgs::new(["sh", "-c", r#"echo "$GREETING"; pwd"#])
+        .env("GREETING", "hi")
+        .cwd("/work");
+    let said = [
+        SandboxJobEntry::Stdout("hi".into()),
+        SandboxJobEntry::Stdout("/work".into()),
+        SandboxJobEntry::End(SandboxJobEnd::exited(0)),
+    ];
+
+    let job = sandbox.exec(&args).wait().unwrap();
+    let read: Vec<_> = common::entries(job.log(None))
+        .into_iter()
+        .map(|entry| entry.entry)
+        .collect();
+    assert_eq!(read, said);
+
+    let mut items = sandbox.exec_with_log(&args);
+    let mut read = Vec::new();
+    while let Some(item) = items.wait_next() {
+        if let SandboxExecItem::Log(entry) = item.unwrap() {
+            read.push(entry.entry);
+        }
+    }
+    assert_eq!(read, said);
+    sandbox.remove().wait().unwrap();
+}
+
+#[test]
 fn a_process_is_read_with_its_log_its_job_first() {
     for client in [common::client(), common::tcp_client()] {
         common::alpine(&client);
@@ -593,6 +626,50 @@ fn a_process_is_read_with_its_log_its_job_first() {
         );
         let got = sandbox.job(&job.id).wait().unwrap();
         assert_eq!(got.info().code, Some(3));
+        sandbox.remove().wait().unwrap();
+    }
+}
+
+#[test]
+fn a_job_says_when_it_started_and_once_it_has_ended_when_it_ended() {
+    let time = |at: &str| chrono::DateTime::parse_from_rfc3339(at).unwrap();
+    for client in [common::client(), common::tcp_client()] {
+        common::alpine(&client);
+        let sandbox = client
+            .create_sandbox(&SandboxCreateArgs::new(ALPINE))
+            .wait()
+            .unwrap();
+        let sleep = sandbox
+            .exec(&SandboxExecArgs::new(["sleep", "60"]))
+            .wait()
+            .unwrap();
+        let started_at = sleep.info().started_at.clone();
+        assert_eq!(time(&started_at).offset().local_minus_utc(), 0);
+        assert_eq!(sleep.info().ended_at, None);
+        let listed = sandbox.jobs().wait().unwrap();
+        let listed = listed.iter().find(|j| j.id() == sleep.id()).unwrap();
+        assert_eq!(listed.info().started_at, started_at);
+        assert_eq!(listed.info().ended_at, None);
+
+        sleep.signal("SIGKILL").wait().unwrap();
+        assert_eq!(sleep.complete(false).wait().unwrap(), 137);
+        let listed = sandbox.jobs().wait().unwrap();
+        let listed = listed.iter().find(|j| j.id() == sleep.id()).unwrap();
+        assert_eq!(listed.info().started_at, started_at);
+        let ended_at = listed.info().ended_at.clone().expect("it has ended");
+        assert!(
+            time(&ended_at) >= time(&started_at),
+            "{ended_at} < {started_at}"
+        );
+        let got = sandbox.job(sleep.id()).wait().unwrap();
+        assert_eq!(got.info().ended_at.as_deref(), Some(&*ended_at));
+
+        // The job an exec answers with its log is the job, its start and all.
+        let mut items = sandbox.exec_with_log(&SandboxExecArgs::new(["true"]));
+        let Some(Ok(SandboxExecItem::Job(job))) = items.wait_next() else {
+            panic!("its job first");
+        };
+        assert!(time(&job.started_at) >= time(&started_at));
         sandbox.remove().wait().unwrap();
     }
 }

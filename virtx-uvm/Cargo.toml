@@ -8,7 +8,7 @@ rust-version.workspace = true
 [features]
 # Built-in virtio-gpu with venus (Vulkan). Requires virglrenderer with venus support --
 # `cargo xtask build server-stdio` or `server-tcp` builds it first.
-gpu = ["krun/gpu", "dep:krun_display"]
+gpu = ["krun/gpu-virglrenderer"]
 
 [dependencies]
 oci-spec = { version = "0.10", default-features = false, features = ["image", "distribution"] }
@@ -46,8 +46,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # A volume's files, resolved under its root however a guest rearranges the tree under them.
 cap-std = "3"
 # The remote stores a volume mounts: HTTP for their APIs, `chrono` for their RFC 3339
-# timestamps, and `unicode-normalization` because macOS looks a name up decomposed whatever a
-# listing returned. Their failures inside are `anyhow`'s. The same reqwest oci-client uses.
+# timestamps (and a job's own), and `unicode-normalization` because macOS looks a name up
+# decomposed whatever a listing returned. Their failures inside are `anyhow`'s. The same
+# reqwest oci-client uses.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "form"] }
 chrono = "0.4"
 unicode-normalization = "0.1"
@@ -72,8 +73,6 @@ polling = "3"
 socket2 = "0.6"
 slab = "0.4"
 krun_init = { path = "../3rdparty/libkrun/init/init-blob", package = "krun-init-blob", features = ["krun"] }
-# A display backend, which libkrun's virtio-gpu device has to be handed.
-krun_display = { path = "../3rdparty/libkrun/src/display", package = "krun-display", optional = true }
 
 # The registry side of the OCI distribution spec: token auth, manifest negotiation and blob
 # downloads. Its TLS is the OS's own where there is one, and rustls on Linux, where a dynamic

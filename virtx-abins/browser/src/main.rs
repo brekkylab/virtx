@@ -205,6 +205,38 @@ mod tests {
     }
 
     #[test]
+    fn a_session_flag_with_an_equals_sign_keeps_the_name_before_it() {
+        assert_eq!(
+            session(&args(&["--session", "first", "--session=second"]), None).as_deref(),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn a_session_flag_after_an_equals_sign_still_names_the_session() {
+        assert_eq!(
+            session(&args(&["--session=first", "--session", "second"]), None).as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn session_flags_with_only_equals_signs_leave_the_default() {
+        assert_eq!(
+            session(&args(&["--session=first", "--session=second"]), None).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn an_equals_sign_with_no_name_leaves_the_default() {
+        assert_eq!(
+            session(&args(&["--session="]), None).as_deref(),
+            Some("default")
+        );
+    }
+
+    #[test]
     fn a_session_flag_after_a_double_dash_names_nothing() {
         assert_eq!(
             session(&args(&["eval", "--", "--session", "work"]), None).as_deref(),
@@ -258,5 +290,56 @@ mod tests {
             &args(&["eval", "--", "--namespace", "ns"]),
             None
         ));
+    }
+
+    // `gone` reads `/proc`, so these run where there is one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pid_file_that_does_not_exist_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!gone(&dir.path().join("default.pid")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fresh_pid_file_naming_a_running_process_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("default.pid");
+        fs::write(&pid, std::process::id().to_string()).unwrap();
+        assert!(!gone(&pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fresh_pid_file_naming_no_running_process_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("default.pid");
+        // Above any `pid_max` Linux allows, so no process has it.
+        fs::write(&pid, u32::MAX.to_string()).unwrap();
+        assert!(gone(&pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pid_file_that_is_not_a_number_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("default.pid");
+        fs::write(&pid, "not a pid").unwrap();
+        assert!(gone(&pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pid_file_written_before_boot_is_gone_even_if_its_process_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("default.pid");
+        fs::write(&pid, std::process::id().to_string()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&pid)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert!(gone(&pid));
     }
 }

@@ -22,15 +22,21 @@ describe('against virtx-stdio', () => {
   })
   afterEach(() => client.close())
 
-  test('a sandbox is resized and its disk never shrunk', async () => {
+  test('a sandbox is answered with its state, size, making and tag, resized, its disk never shrunk', async () => {
     await alpine(client)
     const sandbox = await client.createSandbox(ALPINE, { memoryMib: 512, diskGib: 2 })
-    assert.deepEqual(await sandbox.resize({ vcpus: 2, diskGib: 3 }), {
-      vcpus: 2,
-      memoryMib: 512,
-      diskGib: 3,
-      up: false,
-    })
+    assert.deepEqual([sandbox.state, sandbox.running], ['up', true])
+    assert.equal(sandbox.tag, ALPINE)
+    assert.deepEqual([sandbox.memoryMib, sandbox.diskGib], [512, 2])
+    assert.ok(Number.isInteger(sandbox.vcpus) && sandbox.vcpus > 0, `${sandbox.vcpus}`)
+    assert.ok(!Number.isNaN(Date.parse(sandbox.createdAt)), sandbox.createdAt)
+
+    const resized = await sandbox.resize({ vcpus: 2, diskGib: 3 })
+    assert.ok(resized instanceof virtx.Sandbox)
+    assert.equal(resized.id, sandbox.id)
+    assert.deepEqual([resized.state, resized.running], ['parked', true])
+    assert.deepEqual([resized.vcpus, resized.memoryMib, resized.diskGib], [2, 512, 3])
+    assert.equal(resized.createdAt, sandbox.createdAt)
     await assert.rejects(sandbox.resize({ diskGib: 1 }), { status: 400 })
     await sandbox.remove()
   })
@@ -50,8 +56,9 @@ describe('against virtx-stdio', () => {
       diskGib: 4,
       abins: ['index'],
       ports: [8000, { port: 5173, label: 'dev server' }],
+      volumes: [{ path: '/scratch' }],
     })
-    assert.equal(sandbox.running, true)
+    assert.deepEqual([sandbox.state, sandbox.running], ['up', true])
     assert.deepEqual(sandbox.abins, ['index'])
     assert.deepEqual(
       sandbox.ports.map(({ url, ...port }) => port),
@@ -206,12 +213,16 @@ describe('against virtx-stdio', () => {
     await alpine(client)
     const sandbox = await client.createSandbox(ALPINE)
     const sleep = await sandbox.exec(['sleep', '60'])
+    assert.match(sleep.startedAt, /Z$/)
+    assert.equal(sleep.endedAt, undefined)
     await sleep.signal('SIGTERM')
     const end = (await Array.fromAsync(sleep.log())).at(-1)
     assert.deepEqual(end.end, { code: 128 + 15 })
     assert.equal(await sleep.complete(), 128 + 15)
     const ended = await (await client.getSandbox(sandbox.id)).job(sleep.id)
     assert.deepEqual([ended.running, ended.reason], [false, undefined])
+    assert.equal(ended.startedAt, sleep.startedAt)
+    assert.ok(Date.parse(ended.endedAt) >= Date.parse(ended.startedAt), ended.endedAt)
     await sandbox.remove()
   })
 
@@ -223,6 +234,21 @@ describe('against virtx-stdio', () => {
     assert.deepEqual(end.end, { code: 137, reason: 'timeout' })
     const ended = await sleep.get()
     assert.deepEqual([ended.code, ended.reason], [137, 'timeout'])
+    await sandbox.remove()
+  })
+
+  test('a process runs with the variables and in the directory it is given', async () => {
+    await alpine(client)
+    const sandbox = await client.createSandbox(ALPINE)
+    // Each variable's name goes as it is, a camelCase one too.
+    const env = { GREETING: 'hi', camelName: 'kept' }
+    const script = 'echo "$GREETING $camelName"; pwd'
+    const job = await sandbox.exec(['sh', '-c', script], { env, cwd: '/work' })
+    const log = await Array.fromAsync(job.log())
+    assert.deepEqual(
+      log.filter((entry) => 'stdout' in entry).map((entry) => entry.stdout),
+      ['hi kept', '/work'],
+    )
     await sandbox.remove()
   })
 

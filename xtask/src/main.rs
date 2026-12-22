@@ -25,18 +25,18 @@ usage: cargo xtask init     [--force]
        cargo xtask fixture  -- <command>...
        cargo xtask fixture  --serve
 
-  init      checks out the submodules that are not, applies 3rdparty/_patches to libkrun's,
-            rutabaga_gfx's and smoltcp's, and adds the guest's musl target -- ready to build
-            the servers
+  init      checks out the submodules that are not, from the URLs .gitmodules has, applies
+            3rdparty/_patches to libkrun's, rutabaga_gfx's and smoltcp's, and adds the guest's
+            musl target -- ready to build the servers
   build     builds the components from source
   install   installs what was built into <prefix>/bin
   check     what a change has to pass before it is pushed: the format, clippy and the tests,
             of the client always and of the servers once `init` has run; and the bindings'
             lint -- ruff, biome and tsc -- where uv and npm are on PATH
-  clippy    check's clippy alone: the client's, and the servers' once `init` has run. With
-            --gpu, the servers' with the `gpu` feature a release builds them with, the GPU
-            libraries built first as `build` builds them; for this host's own code, the
-            `cfg`s a Linux check never sees
+  clippy    check's clippy alone, but for the browser's: the client's, and the servers' once
+            `init` has run. With --gpu, the servers' with the `gpu` feature a release builds
+            them with, the GPU libraries built first as `build` builds them; for this host's
+            own code, the `cfg`s a Linux check never sees
   archive   archives each <server> named (server-stdio, server-tcp; both when none is) with
             the guest kernel, for this platform, as a release carries them:
             target/release/dist/virtx-stdio-<os>-<arch>.tar.gz and
@@ -361,6 +361,77 @@ fn submodules() -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
+/// The options to give git for a `submodule update` of `paths` in `root` to take each from the URL
+/// `.gitmodules` has. `.git/config` keeps the URL a submodule was first set up with, and is left as
+/// it is, since every worktree of the clone shares it. Where a submodule has a git directory, the
+/// one its tree names or one left in the root's after the tree is gone, git fetches from that
+/// directory's `origin` whatever the options say, so that is set to the URL too.
+fn submodule_urls(root: &Path, paths: &[&str]) -> anyhow::Result<Vec<String>> {
+    let gitmodules = root.join(".gitmodules");
+    let gitmodules = gitmodules.to_str().context("the root is not UTF-8")?;
+    let listed = git(
+        root,
+        &["config", "--file", gitmodules, "--get-regexp", r"\.path$"],
+    )?;
+    let mut options = Vec::new();
+    for line in String::from_utf8_lossy(&listed).lines() {
+        let Some((key, path)) = line.split_once(' ') else {
+            continue;
+        };
+        if !paths.contains(&path) {
+            continue;
+        }
+        let section = key.strip_suffix(".path").unwrap_or(key);
+        let name = section.strip_prefix("submodule.").unwrap_or(section);
+        let key = format!("{section}.url");
+        let url = git(root, &["config", "--file", gitmodules, "--get", &key])?;
+        let url = String::from_utf8_lossy(&url).trim().to_string();
+        // One with no URL in `.git/config` yet is set up there from `.gitmodules`, by git itself.
+        if configured(root, &[], &key)?.is_some_and(|was| was != url) {
+            options.extend(["-c".to_string(), format!("{key}={url}")]);
+        }
+        let tree = root.join(path);
+        let dir = if tree.join(".git").exists() {
+            git(&tree, &["rev-parse", "--absolute-git-dir"])?
+        } else {
+            git(
+                root,
+                &["rev-parse", "--git-path", &format!("modules/{name}")],
+            )?
+        };
+        // The git directory's config file, read and written as a file: given the directory with
+        // `--git-dir`, git goes to the tree its `core.worktree` names, and stops where that is gone.
+        let config = root
+            .join(String::from_utf8_lossy(&dir).trim())
+            .join("config");
+        let config = config.to_str().context("a git directory is not UTF-8")?;
+        if configured(root, &["--file", config], "remote.origin.url")?.is_some_and(|was| was != url)
+        {
+            git(
+                root,
+                &["config", "--file", config, "remote.origin.url", &url],
+            )?;
+        }
+    }
+    Ok(options)
+}
+
+/// What `git config` in `dir`, given `options` such as `--file`, has for `key`, if it has it.
+fn configured(dir: &Path, options: &[&str], key: &str) -> anyhow::Result<Option<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .arg("config")
+        .args(options)
+        .args(["--get", key])
+        .output()
+        .context("running git")?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
 /// Whether rustup has the guest's target for the toolchain this repository pins. `None` where
 /// there is no rustup to ask, and the build is left to say.
 fn has_guest_target() -> anyhow::Result<Option<bool>> {
@@ -396,6 +467,7 @@ fn init(force: bool) -> anyhow::Result<()> {
         let mut git = Command::new("git");
         git.arg("-C")
             .arg(&root)
+            .args(submodule_urls(&root, &names)?)
             .args(["submodule", "update", "--init"]);
         if force {
             git.arg("--force");
@@ -535,7 +607,10 @@ fn apply_patches(tree: &str, patches: &str, force: bool) -> anyhow::Result<()> {
     }
     git(&root.join(tree), &["reset", "--hard", "--quiet"])?;
     git(&root.join(tree), &["clean", "-fdq"])?;
-    git(&root, &["submodule", "update", "--init", "--", tree])?;
+    let urls = submodule_urls(&root, &[tree])?;
+    let mut update: Vec<&str> = urls.iter().map(String::as_str).collect();
+    update.extend(["submodule", "update", "--init", "--", tree]);
+    git(&root, &update)?;
     for file in &files {
         let file = file.to_str().context("a patch's path is not UTF-8")?;
         if let Err(failed) = git(&root.join(tree), &["apply", "--index", file]) {
@@ -584,6 +659,7 @@ fn servers_unready() -> anyhow::Result<Option<String>> {
 fn check(client_only: bool) -> anyhow::Result<()> {
     cargo_in_root(&["fmt", "--check"], "the format")?;
     clippy_client()?;
+    clippy_web()?;
     cargo_in_root(&["test", "-p", CLIENT_PACKAGE], "the tests of virtx-core")?;
     lint_bindings()?;
 
@@ -639,9 +715,9 @@ fn guest_cargo() -> Command {
     command
 }
 
-/// `check`'s clippy, alone: the client's, and the servers' once `init` has run -- with `gpu`,
-/// as a release builds them, the GPU libraries built first. Run on each host, it is the lint of
-/// that host's own `cfg`s, which a check on Linux never compiles.
+/// `check`'s clippy, alone but for the browser's: the client's, and the servers' once `init` has
+/// run -- with `gpu`, as a release builds them, the GPU libraries built first. Run on each host,
+/// it is the lint of that host's own `cfg`s, which a check on Linux never compiles.
 fn clippy(gpu: bool) -> anyhow::Result<()> {
     clippy_client()?;
     if let Some(why) = servers_unready()? {
@@ -675,6 +751,51 @@ fn clippy_client() -> anyhow::Result<()> {
     )
 }
 
+/// The target the client is built for in a browser.
+const WEB_TARGET: &str = "wasm32-unknown-unknown";
+
+/// Clippy of the client as a browser builds it: `virtx-core` with `client` alone, and
+/// `virtx-web` over it, for [`WEB_TARGET`]. `check`'s alone, not `clippy`'s: the same on every
+/// host, it is linted once. Left out, saying so, where that target is not installed -- except
+/// under CI, where that is a runner without what it needs.
+fn clippy_web() -> anyhow::Result<()> {
+    let installed = Command::new("rustup")
+        .current_dir(root_path())
+        .args(["target", "list", "--installed"])
+        .output()
+        .context("running rustup")?;
+    if !String::from_utf8_lossy(&installed.stdout)
+        .lines()
+        .any(|target| target == WEB_TARGET)
+    {
+        let why = format!("no {WEB_TARGET} target: rustup target add {WEB_TARGET}");
+        ensure!(
+            env::var_os("CI").is_none(),
+            "clippy of the client in a browser: {why}"
+        );
+        eprintln!("xtask: clippy of the client in a browser left out: {why}");
+        return Ok(());
+    }
+    cargo_in_root(
+        &[
+            "clippy",
+            "-p",
+            "virtx-core",
+            "--no-default-features",
+            "--features",
+            "client",
+            "-p",
+            "virtx-web",
+            "--target",
+            WEB_TARGET,
+            "--",
+            "-D",
+            "warnings",
+        ],
+        "clippy of the client in a browser",
+    )
+}
+
 /// The servers' clippy; with `gpu`, each with its `gpu` feature -- the only feature they have,
 /// and the one a release builds them with -- which takes the GPU libraries built.
 fn clippy_servers(gpu: bool) -> anyhow::Result<()> {
@@ -698,11 +819,12 @@ fn clippy_servers(gpu: bool) -> anyhow::Result<()> {
     cargo_in_root(&clippy, what)
 }
 
-/// The Python and the JavaScript beside the crates: `virtx-py`, `virtx-node` and the packages'
-/// scripts under `scripts/packages`. ruff lints and checks the format of the Python (`ruff.toml`);
-/// biome the JavaScript (`biome.json`), handed the two directories it lints, since from the root
-/// it would walk the submodules too and warn of MoltenVK's broken links; and tsc type-checks
-/// `virtx-node/index.d.ts` and the regression cases in `virtx-node/__test__/*.types.ts`. Each
+/// The Python and the JavaScript beside the crates: `virtx-py`, `virtx-node`, `virtx-web` and the
+/// packages' scripts under `scripts/packages`. ruff lints and checks the format of the Python
+/// (`ruff.toml`); biome the JavaScript (`biome.json`), handed the directories it lints, since from
+/// the root it would walk the submodules too and warn of MoltenVK's broken links; and tsc
+/// type-checks `virtx-node/index.d.ts` and the regression cases in
+/// `virtx-node/__test__/*.types.ts`, and `virtx-web/index.d.ts` as a browser has it. Each
 /// tool is the version its lockfile pins: ruff `virtx-py`'s dev group, biome and tsc
 /// `virtx-node`'s devDependencies.
 ///
@@ -772,6 +894,7 @@ fn lint_bindings() -> anyhow::Result<()> {
                 "ci",
                 "--error-on-warnings",
                 "virtx-node",
+                "virtx-web",
                 "scripts/packages",
             ],
         ]
@@ -782,6 +905,11 @@ fn lint_bindings() -> anyhow::Result<()> {
         NPM,
         &[&exec[..], &["tsc", "-p", "virtx-node/tsconfig.json"]].concat(),
         "tsc of the Node declarations and type regressions",
+    )?;
+    tool(
+        NPM,
+        &[&exec[..], &["tsc", "-p", "virtx-web/tsconfig.json"]].concat(),
+        "tsc of the browser's declarations",
     )
 }
 
@@ -932,10 +1060,10 @@ fn compile_servers(options: &Options) -> anyhow::Result<()> {
 /// puts it there, and the fixture before it serves.
 fn ready(exe: &Path) -> anyhow::Result<()> {
     let kernel = kernel_library()?;
-    // One from another tag or other patches would boot, and fail only what they change.
+    // One from another tag, kernel commit or patches would boot, and fail only what they change.
     ensure!(
         kernel_is_current()?,
-        "{} is not built from this checkout's libkrunfw tag and patches -- run `cargo xtask build kernel`",
+        "{} is not built from this checkout's libkrunfw tag, kernel commit and patches -- run `cargo xtask build kernel`",
         kernel.display()
     );
     let dir = exe
@@ -1122,7 +1250,7 @@ fn alib_dir() -> PathBuf {
 /// Where the guest kernel is built to, and what it is called there.
 ///
 /// One directory under `build/`, like everything else this repository compiles, and the
-/// name is the platform's: `libkrunfw.dll`, `libkrunfw.5.dylib`, `libkrunfw.so.5` -- the
+/// name is the platform's: `libkrunfw.dll`, `libkrunfw.6.dylib`, `libkrunfw.so.6` -- the
 /// soname libkrun opens, which `build-libkrunfw.sh` renames the built file to. The Linux
 /// name carries the ABI version, so this answers with whatever is there rather than with
 /// a name it worked out.
@@ -1172,9 +1300,9 @@ fn build_kernel() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `build/krunfw` holds this host's kernel built from the tag and the patches this
-/// checkout pins: the script's own answer, so that the two never judge a kernel apart. Asked
-/// once a run.
+/// Whether `build/krunfw` holds this host's kernel built from the tag, the kernel commit and the
+/// patches this checkout pins: the script's own answer, so that the two never judge a kernel
+/// apart. Asked once a run.
 fn kernel_is_current() -> anyhow::Result<bool> {
     static CURRENT: OnceLock<bool> = OnceLock::new();
     if let Some(current) = CURRENT.get() {
@@ -2271,5 +2399,68 @@ mod tests {
             ]
         );
         assert_eq!(sign_in(&["-p", "virtx"]), None);
+    }
+
+    #[test]
+    fn a_submodule_is_taken_from_the_url_in_gitmodules_and_git_config_is_left_as_it_is() {
+        let root = env::temp_dir().join(format!("virtx-submodule-urls-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--quiet"]).unwrap();
+        let listed: String = ["moved", "cloned", "left", "same", "new"]
+            .map(|name| {
+                format!("[submodule \"{name}\"]\n\tpath = sub/{name}\n\turl = https://new/{name}\n")
+            })
+            .concat();
+        fs::write(root.join(".gitmodules"), listed).unwrap();
+        for (name, url) in [
+            ("moved", "https://old/moved"),
+            ("cloned", "https://old/cloned"),
+            ("left", "https://old/left"),
+            ("same", "https://new/same"),
+        ] {
+            git(&root, &["config", &format!("submodule.{name}.url"), url]).unwrap();
+        }
+        let cloned = root.join("sub/cloned");
+        fs::create_dir_all(&cloned).unwrap();
+        git(&cloned, &["init", "--quiet"]).unwrap();
+        git(&cloned, &["remote", "add", "origin", "https://old/cloned"]).unwrap();
+        // `left` has a git directory, whose `core.worktree` names a tree that is gone, as git leaves
+        // one once the tree is removed.
+        let left = root.join(".git/modules/left");
+        git(
+            &root,
+            &["init", "--quiet", "--bare", left.to_str().unwrap()],
+        )
+        .unwrap();
+        let left = left.join("config");
+        let left = left.to_str().unwrap();
+        for (key, value) in [
+            ("core.bare", "false"),
+            ("core.worktree", "../../../sub/left"),
+            ("remote.origin.url", "https://old/left"),
+        ] {
+            git(&root, &["config", "--file", left, key, value]).unwrap();
+        }
+        let config = fs::read(root.join(".git/config")).unwrap();
+
+        let options = submodule_urls(&root, &["sub/moved", "sub/same", "sub/new"]).unwrap();
+        assert_eq!(options, ["-c", "submodule.moved.url=https://new/moved"]);
+        let origin = |dir: &Path, options: &[&str]| {
+            configured(dir, options, "remote.origin.url")
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(origin(&cloned, &[]), "https://old/cloned");
+
+        let options = submodule_urls(&root, &["sub/cloned"]).unwrap();
+        assert_eq!(options, ["-c", "submodule.cloned.url=https://new/cloned"]);
+        assert_eq!(origin(&cloned, &[]), "https://new/cloned");
+
+        let options = submodule_urls(&root, &["sub/left"]).unwrap();
+        assert_eq!(options, ["-c", "submodule.left.url=https://new/left"]);
+        assert_eq!(origin(&root, &["--file", left]), "https://new/left");
+
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

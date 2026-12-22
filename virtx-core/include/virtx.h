@@ -611,10 +611,12 @@ struct VirtxFuture *virtx_client_copy_file(struct VirtxClient *client,
                                            size_t args_len);
 
 // Answers with the sandboxes, as
-// `[{"id": "...", "image": "algorithm:hex", "running": bool,
-// "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...", "label"?}]}, ...]`, a
-// port in the sandbox's `url` the loopback address a server on this machine answers for
-// it.
+// `[{"id": "...", "name"?: "...", "image": "algorithm:hex", "tag"?: "name:tag",
+// "state": "up" | "parked" | "exited", "running": bool, "vcpus"?: n, "memory_mib"?: n,
+// "disk_gib"?: n, "created_at"?: "RFC 3339",
+// "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...", "label"?}],
+// "abins"?: ["..."], "error"?: "..."}, ...]`, a port in the sandbox's `url` the loopback
+// address a server on this machine answers for it.
 //
 // # Safety
 //
@@ -627,9 +629,9 @@ struct VirtxFuture *virtx_client_list_sandbox(struct VirtxClient *client);
 // "vcpus": n, "memory_mib": n, "disk_gib": n, "gpu": bool, "gpu_memory_mib": n,
 // "volumes": [{"volume": "...", "path": "/...", "readonly": bool}], "abins": ["..."]}`,
 // the image as `{"type": "tag", "tag": "name:tag"}` or
-// `{"type": "digest", "digest": "algorithm:hex"}` and all but it optional. Answers with the
-// sandbox as `virtx_client_list_sandbox` answers each. Its ports, on either side, are
-// forwarded with `virtx_port_forwarder_open`.
+// `{"type": "digest", "digest": "algorithm:hex"}` and all but it optional. A volume without
+// `"volume"` is an anonymous one. Answers with the sandbox as `virtx_client_list_sandbox`
+// answers each. Its ports, on either side, are forwarded with `virtx_port_forwarder_open`.
 //
 // # Safety
 //
@@ -724,8 +726,8 @@ struct VirtxFuture *virtx_client_find_sandbox(struct VirtxClient *client,
                                               size_t args_len);
 
 // Resizes the sandbox `id`, given `{"id": "...", "vcpus": n, "memory_mib": n,
-// "disk_gib": n}`, all but `id` optional. Answers with its size as it is to be, as
-// `{"vcpus": n, "memory_mib": n, "disk_gib": n, "up": bool}`.
+// "disk_gib": n}`, all but `id` optional. Answers with the sandbox, as
+// `virtx_client_list_sandbox` answers each, its size as it is to be.
 //
 // # Safety
 //
@@ -756,8 +758,9 @@ struct VirtxFuture *virtx_client_list_sandbox_job(struct VirtxClient *client,
 
 // Starts a process, given `{"sandbox": "...", "cmd": ["..."], "stdin": bool,
 // "timeout_ms": n}`, `stdin` and `timeout_ms` optional. Answers with its job, as
-// `{"id": "...", "kind": "exec", "pid": n, "cmd": ["..."], "running": bool, "code": n}`,
-// `code` once it has ended. Its output is `virtx_client_sandbox_job_log`'s.
+// `{"id": "...", "kind": "exec", "pid": n, "cmd": ["..."], "running": bool,
+// "started_at": "...", "ended_at": "...", "code": n}`, `ended_at` and `code` once it has
+// ended, the times RFC 3339 in UTC. Its output is `virtx_client_sandbox_job_log`'s.
 //
 // # Safety
 //

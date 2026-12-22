@@ -14,9 +14,11 @@ pub(crate) const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json
     application/vnd.docker.distribution.manifest.v2+json";
 
 /// An image index, as an OCI image layout's `index.json` is.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
 /// The annotation naming a manifest in an OCI image layout, by its tag.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const REF_NAME: &str = "org.opencontainers.image.ref.name";
 
 /// What points at a blob or manifest: its type, digest and size, and anything else it carries,
@@ -89,6 +91,7 @@ impl Manifest {
     }
 
     /// Its descriptor, as an index names it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn descriptor(&self) -> Descriptor {
         Descriptor {
             media_type: self.media_type.clone(),
@@ -184,6 +187,7 @@ impl Digester {
 }
 
 /// Where an OCI image layout keeps the blob `digest`: `blobs/algorithm/hex`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn blob_path(digest: &str) -> String {
     let (algorithm, hex) = digest.split_once(':').expect("a digest");
     format!("blobs/{algorithm}/{hex}")

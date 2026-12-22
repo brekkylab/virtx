@@ -168,6 +168,45 @@ impl From<http_over_x::Error> for Error {
     }
 }
 
+/// Why a call by name failed, as a package reads it, through the C ABI or not: `{"message": "...", "source": "server"}`, `source` where
+/// it failed (`server`, `job`, `transport` or `client`), with `"status": 404` beside it when
+/// the server refused the request with that HTTP status, `"code"` the protocol's where it
+/// answered its error as the protocol does (`not_found`, `in_use`), `"written"` where that error
+/// had it, and `"body"` where the refusal had a body that was not a JSON error.
+#[cfg(feature = "client")]
+#[derive(Debug, Serialize)]
+pub struct Failure {
+    message: String,
+    source: Source,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+}
+
+#[cfg(feature = "client")]
+impl From<Error> for Failure {
+    fn from(error: Error) -> Failure {
+        let status = error.status();
+        let body = match &error {
+            Error::Refusal { body, .. } => body.clone(),
+            _ => None,
+        };
+        Failure {
+            message: error.to_string(),
+            source: error.source_kind(),
+            status,
+            code: error.code().map(str::to_owned),
+            written: error.written(),
+            body,
+        }
+    }
+}
+
 #[cfg(all(test, feature = "client"))]
 mod tests {
     use super::*;

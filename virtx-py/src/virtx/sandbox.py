@@ -55,7 +55,7 @@ class SandboxPort:
 
 EgressTarget = Literal["host", "domain", "ip", "cidr"]
 """What an ``EgressRule`` matches: one ``host`` by name, a ``domain`` and every name under it, an
-``ip`` address, or every address in a ``cidr`` block, such as ``10.0.0.0/8``."""
+``ip`` address, or every address in a ``cidr`` block, such as ``203.0.113.0/24``."""
 
 
 @dataclass(frozen=True)

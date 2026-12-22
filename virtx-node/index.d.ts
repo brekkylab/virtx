@@ -443,7 +443,7 @@ export interface SandboxPort {
 /** A sandbox's port to make it with: a number for a port in the sandbox that says nothing more, or one that says its side, `'sandbox'` unless it says otherwise, and what it is for, up to 128 characters. */
 export type PortSpec = number | { port: number; on?: PortSide; label?: string }
 
-/** What an egress rule matches: one host by name, a domain and every name under it, an IP address, or every address in a CIDR block, such as `10.0.0.0/8`. */
+/** What an egress rule matches: one host by name, a domain and every name under it, an IP address, or every address in a CIDR block, such as `203.0.113.0/24`. */
 export type EgressTarget = { host: string } | { domain: string } | { ip: string } | { cidr: string }
 
 /** One rule of an `EgressPolicy`: whether flows to its target are allowed or denied. */

@@ -418,7 +418,7 @@ pub enum EgressTarget {
     Domain(String),
     /// A single IP address.
     Ip(std::net::IpAddr),
-    /// Every address in a CIDR block, written `addr/len`, as `10.0.0.0/8` or `2001:db8::/32`.
+    /// Every address in a CIDR block, written `addr/len`, as `203.0.113.0/24` or `2001:db8::/32`.
     Cidr(String),
 }
 

@@ -63,6 +63,8 @@ Each rule allows or denies one target:
 A name resolves only where an allowed `host` or `domain` covers it, and the sandbox then reaches the addresses it resolved to.
 Any other name does not resolve, as one that does not exist.
 An address the guest connects to by number is reached only where an allowed `ip` or `cidr` covers it.
+A rule only narrows what the network reaches: a private address stays out of reach with an `allow` over it.
+Names take no wildcard: `domain` covers the names under it, and `*.pypi.org` matches none of them.
 
 In the example below, the sandbox installs from PyPI, which needs `pypi.org` for the index and `files.pythonhosted.org` for the files, and reaches nothing else:
 
@@ -121,7 +123,8 @@ sandbox.exec(&SandboxExecArgs::new(fetch)).complete(true).await?; // 1: the name
 
 A `deny` rule carves a part out of an `allow`, and wins wherever the two overlap: `.allow("domain", "pypi.org").deny("host", "upload.pypi.org")` reaches the index but cannot publish to it.
 A policy with no rules denies everything, as `network=False` does, but keeps the network on, and a sandbox with `network=False` takes no policy.
-Leave `egress_policy` out for the network as before, open to every public address.
+A port on local is not held by the policy: the sandbox reaches the ones it was made with under any policy, as it does with `network=False`.
+Without `egress_policy`, the network is open to every public address.
 
 The policy is the sandbox's for as long as it lives: it holds again each time its machine boots, and is set only when the sandbox is created.
 Some of what it allows reaches further than its rules say:
@@ -407,11 +410,11 @@ println!("{:?}", found.info().ports[0].label); // Some("dev server")
    **Fix:** Leave `network` on, or leave the policy out: with no network, the sandbox reaches nothing anyway.
 
 
-5. **`400`, `invalid`, `egress_policy: …`, naming a rule**
+5. **`400`, `invalid`, `egress_policy: …` or `egress_policy.rules[0].target.ip: …`**
 
-   **Cause:** A rule whose target does not read, such as an empty `host` or `domain`, or a `cidr` that is not an address, `/`, and a prefix length.
+   **Cause:** A rule whose target does not read: an empty `host` or `domain`, an `ip` that is not an address, or a `cidr` that is not an address, `/`, and a prefix length.
 
-   **Fix:** Give each rule a name, an address, or a block such as `10.0.0.0/8`.
+   **Fix:** Give each rule a name, an address, or a block such as `203.0.113.0/24`.
 
 
 6. **A name does not resolve, or a connection does not go, under an egress policy**

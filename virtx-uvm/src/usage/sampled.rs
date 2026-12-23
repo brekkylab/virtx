@@ -65,7 +65,7 @@ impl Sample {
     }
 
     /// The vCPUs ready to run over the window but waiting for a host CPU, on average: `0.5` where
-    /// one waited half of it. `None` where the host does not count it.
+    /// one waited half of it. `None` where it was not counted ([`Sample::cpu_waited_ns`]).
     pub fn vcpus_waiting(&self) -> Option<f64> {
         (self.cpu_waited_ns).map(|ns| ns as f64 / (self.window_ms.max(1) as f64 * 1e6))
     }

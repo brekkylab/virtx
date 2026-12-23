@@ -71,8 +71,8 @@ pub(super) struct Memory {
     pub(super) peak: u64,
 }
 
-/// What the vCPUs have run, summed over them, in nanoseconds: the time they ran, and the time they
-/// were ready to run but waited for a CPU, where the host counts it.
+/// What a vCPU has run, or vCPUs between two readings, in nanoseconds: the time run, and the time
+/// ready to run but waiting for a CPU, where the host counts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ran {
     pub(super) ns: u64,
@@ -80,13 +80,37 @@ pub(super) struct Ran {
 }
 
 impl Ran {
-    /// What was run since `earlier`.
+    /// What was run since `earlier`, a reading of the same vCPU: never less than nothing.
     fn since(self, earlier: Ran) -> Ran {
         Ran {
             ns: self.ns.saturating_sub(earlier.ns),
             waited_ns: (self.waited_ns.zip(earlier.waited_ns))
                 .map(|(now, then)| now.saturating_sub(then)),
         }
+    }
+}
+
+/// What the vCPUs ran from their `last` readings to `now`'s, each vCPU at its own place in both,
+/// summed over those read at both; `last` becomes the latest each was read at. One not read now
+/// keeps the last it was read at, so what it runs meanwhile is counted when it is read again, and
+/// what it ran before its first reading never is. The time waited is none where no vCPU was read
+/// at both or one was read without it.
+fn ran_since(last: &mut [Option<Ran>], now: &[Option<Ran>]) -> Ran {
+    let (mut ns, mut waited_ns, mut uncounted) = (0u64, None, false);
+    for (last, now) in last.iter_mut().zip(now) {
+        let Some(now) = *now else { continue };
+        if let Some(then) = last.replace(now) {
+            let ran = now.since(then);
+            ns = ns.saturating_add(ran.ns);
+            match ran.waited_ns {
+                Some(waited) => waited_ns = Some(waited_ns.unwrap_or(0u64).saturating_add(waited)),
+                None => uncounted = true,
+            }
+        }
+    }
+    Ran {
+        ns,
+        waited_ns: waited_ns.filter(|_| !uncounted),
     }
 }
 
@@ -184,20 +208,21 @@ pub(crate) fn start(
         .spawn(move || {
             let vcpus = host::Vcpus::find();
             host::reset_peak();
-            let mut last = (Instant::now(), vcpus.ran());
-            let mut window = Window::new(last.0);
+            let mut last = Instant::now();
+            let mut read = vcpus.read();
+            let mut window = Window::new(last);
             loop {
                 std::thread::sleep(super::TICK);
-                let now = (Instant::now(), vcpus.ran());
-                window.tick(now.1.since(last.1), now.0 - last.0);
+                let now = Instant::now();
+                window.tick(ran_since(&mut read, &vcpus.read()), now - last);
                 last = now;
                 let memory = host::memory().unwrap_or_default();
                 window.held(memory);
-                if now.0.duration_since(window.started) >= window_of {
+                if now.duration_since(window.started) >= window_of {
                     host::reset_peak();
-                    let guest = said.lock().unwrap().take(now.0);
-                    send(window.sample(now.0, wall_ms(), memory, guest));
-                    window = Window::new(now.0);
+                    let guest = said.lock().unwrap().take(now);
+                    send(window.sample(now, wall_ms(), memory, guest));
+                    window = Window::new(now);
                 }
             }
         });
@@ -335,8 +360,8 @@ mod tests {
         assert_eq!(uncounted.cpu_waited_ns, None, "on a host that counts none");
     }
 
-    /// What was run between two readings is their difference, the time waited none where either
-    /// reading counted none, and nothing where the sum went down, as a thread gone makes it.
+    /// What a vCPU ran between two readings of it is their difference, the time waited none where
+    /// either reading counted none, and never less than nothing.
     #[test]
     fn what_ran_between_two_readings_is_their_difference() {
         let ran = |ns, waited_ns| Ran { ns, waited_ns };
@@ -349,7 +374,76 @@ mod tests {
         assert_eq!(
             ran(300, Some(10)).since(ran(400, Some(20))),
             ran(0, Some(0)),
-            "a thread gone"
+            "never less than nothing"
+        );
+    }
+
+    /// What the vCPUs ran is what each ran between its own readings, summed: one that could not
+    /// be read is counted when it is read again, from the last it was read at, and what any ran
+    /// before its first reading is never counted, however long it has run. The time waited is
+    /// none where none was read twice or one was read without it.
+    #[test]
+    fn what_the_vcpus_ran_is_what_each_ran_between_its_own_readings() {
+        let ran = |ns, waited_ns| Some(Ran { ns, waited_ns });
+        let mut last = vec![None, None];
+        assert_eq!(
+            ran_since(
+                &mut last,
+                &[ran(3_600_000, Some(100)), ran(7_200_000, Some(200))]
+            ),
+            Ran {
+                ns: 0,
+                waited_ns: None
+            },
+            "where each starts"
+        );
+        assert_eq!(
+            ran_since(
+                &mut last,
+                &[ran(3_600_500, Some(110)), ran(7_200_300, Some(220))]
+            ),
+            Ran {
+                ns: 800,
+                waited_ns: Some(30)
+            }
+        );
+        assert_eq!(
+            ran_since(&mut last, &[ran(3_601_000, Some(120)), None]),
+            Ran {
+                ns: 500,
+                waited_ns: Some(10)
+            },
+            "the one read alone"
+        );
+        assert_eq!(
+            ran_since(&mut last, &[None, None]),
+            Ran {
+                ns: 0,
+                waited_ns: None
+            },
+            "none read"
+        );
+        assert_eq!(
+            ran_since(
+                &mut last,
+                &[ran(3_601_000, Some(120)), ran(7_201_000, Some(250))]
+            ),
+            Ran {
+                ns: 700,
+                waited_ns: Some(30)
+            },
+            "the other from the last it was read at"
+        );
+        assert_eq!(
+            ran_since(
+                &mut last,
+                &[ran(3_602_000, None), ran(7_202_000, Some(260))]
+            ),
+            Ran {
+                ns: 2000,
+                waited_ns: None
+            },
+            "one read without its wait"
         );
     }
 
@@ -426,21 +520,24 @@ mod tests {
             .collect();
         has_spun.recv().unwrap();
         has_spun.recv().unwrap();
-        let vcpus_ran = host::Vcpus::find().ran();
+        let read = host::Vcpus::find().read();
         counted.wait();
         for vcpu in vcpus {
             vcpu.join().unwrap().expect("a vCPU on the one CPU");
         }
+        assert_eq!(read.len(), 2, "the two vCPUs alone: {read:?}");
+        let ran: u64 = read.iter().flatten().map(|ran| ran.ns).sum();
+        let waited: Option<u64> = read
+            .iter()
+            .map(|ran| ran.and_then(|ran| ran.waited_ns))
+            .sum();
         // Most of the 600 ms the two ran by their own clocks.
-        assert!(vcpus_ran.ns >= 400_000_000, "{vcpus_ran:?}");
+        assert!(ran >= 400_000_000, "{read:?}");
         // On one CPU each waited while the other ran, about 600 ms in all: a quarter will do.
         #[cfg(target_os = "linux")]
-        assert!(
-            vcpus_ran.waited_ns.is_some_and(|ns| ns >= 150_000_000),
-            "{vcpus_ran:?}"
-        );
+        assert!(waited.is_some_and(|ns| ns >= 150_000_000), "{read:?}");
         #[cfg(target_os = "macos")]
-        assert_eq!(vcpus_ran.waited_ns, None);
+        assert_eq!(waited, None);
 
         let memory = host::memory().unwrap();
         assert!(

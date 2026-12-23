@@ -26,17 +26,17 @@ impl Vcpus {
         Vcpus(if vcpus.is_empty() { threads } else { vcpus })
     }
 
-    /// What the vCPUs have run, summed: each one's user and system time, and no time waited. A
-    /// thread gone counts nothing.
-    pub(super) fn ran(&self) -> Ran {
-        let ns = (self.0.iter())
-            .filter_map(|&thread| info(thread))
-            .map(|info| info.pth_user_time.saturating_add(info.pth_system_time))
-            .fold(0u64, u64::saturating_add);
-        Ran {
-            ns,
-            waited_ns: None,
-        }
+    /// What each vCPU has run, in the order they were found: its user and system time, and no
+    /// time waited; `None` for one whose info cannot be read.
+    pub(super) fn read(&self) -> Vec<Option<Ran>> {
+        (self.0.iter())
+            .map(|&thread| {
+                info(thread).map(|info| Ran {
+                    ns: info.pth_user_time.saturating_add(info.pth_system_time),
+                    waited_ns: None,
+                })
+            })
+            .collect()
     }
 }
 

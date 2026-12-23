@@ -1394,13 +1394,14 @@ impl Sandbox {
                     }
                 }
                 CtrlResp::Told(message) => crate::outward::told(&self.id, &self.root, message),
-                // Heard before it is kept, so the last kept is one heard.
+                // Kept and heard only of the sandbox's machine while it is up, so none of a
+                // machine parked or closed, or of one before it, is.
                 CtrlResp::Sampled(sample) => {
-                    crate::usage::sampled(&self.id, &self.root, sample);
                     if let State::Up(up) = &mut *self.state.lock().unwrap()
                         && Arc::ptr_eq(&up.machine, machine)
                     {
                         up.sampled = Some(sample);
+                        crate::usage::sampled(&self.id, &self.root, sample);
                     }
                 }
                 CtrlResp::Ready(_)

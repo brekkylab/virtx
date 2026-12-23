@@ -5,8 +5,8 @@
 //! [`TICK`], the time its vCPUs ran, the time they waited for a host CPU and the memory it holds,
 //! and every window the server chose a [`Sample`] of it -- the time they ran in it, the most they
 //! ran in any one second of it, the time they waited in it, the memory held as it ended and the
-//! most held at once in it -- which the server hears on its [`Watch`] with the sandbox it came
-//! from ([`Measured`]), and which the sandbox keeps the last of while its machine is up
+//! most held at once in it -- which, while the machine is up, the server hears on its [`Watch`]
+//! with the sandbox it came from ([`Measured`]), and the sandbox keeps the last of
 //! ([`Sandbox::usage`](crate::Sandbox::usage)). A server that never watches boots its machines as
 //! before: nothing is measured, and no thread wakes for it.
 //!

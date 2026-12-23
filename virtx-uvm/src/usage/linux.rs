@@ -40,30 +40,26 @@ impl Vcpus {
         }
     }
 
-    /// What the vCPUs have run, summed: of each one's `schedstat`, the time it ran and the time it
-    /// waited; or, where the kernel keeps no schedstat, of its `stat`, the time it ran in clock
-    /// ticks, and then no time waited for any of them. A thread gone counts nothing.
-    pub(super) fn ran(&self) -> Ran {
-        let mut ran = Ran {
-            ns: 0,
-            waited_ns: Some(0),
-        };
-        for thread in &self.threads {
-            let schedstat = std::fs::read_to_string(thread.join("schedstat")).ok();
-            let (ns, waited_ns) = match schedstat.as_deref().and_then(schedstat_ns) {
-                Some((ns, waited_ns)) => (ns, Some(waited_ns)),
-                None => {
-                    let stat = std::fs::read_to_string(thread.join("stat")).ok();
-                    match stat.as_deref().and_then(stat_ticks) {
-                        Some(ticks) => (ticks.saturating_mul(self.ns_per_tick), None),
-                        None => continue,
-                    }
+    /// What each vCPU has run, in the order they were found: of its `schedstat`, the time it ran
+    /// and the time it waited; or, where the kernel keeps no schedstat, of its `stat`, the time it
+    /// ran in clock ticks and no time waited; `None` for one neither can be read of.
+    pub(super) fn read(&self) -> Vec<Option<Ran>> {
+        (self.threads.iter())
+            .map(|thread| {
+                let schedstat = std::fs::read_to_string(thread.join("schedstat")).ok();
+                if let Some((ns, waited_ns)) = schedstat.as_deref().and_then(schedstat_ns) {
+                    return Some(Ran {
+                        ns,
+                        waited_ns: Some(waited_ns),
+                    });
                 }
-            };
-            ran.ns = ran.ns.saturating_add(ns);
-            ran.waited_ns = (ran.waited_ns.zip(waited_ns)).map(|(sum, ns)| sum.saturating_add(ns));
-        }
-        ran
+                let stat = std::fs::read_to_string(thread.join("stat")).ok()?;
+                stat_ticks(&stat).map(|ticks| Ran {
+                    ns: ticks.saturating_mul(self.ns_per_tick),
+                    waited_ns: None,
+                })
+            })
+            .collect()
     }
 }
 

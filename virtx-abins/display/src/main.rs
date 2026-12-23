@@ -7,9 +7,10 @@
 //! ```
 //!
 //! `run` starts an X server with its screen in memory ([`xvfb`]), serves that screen over VNC
-//! ([`rfb`]), and runs the command given with `DISPLAY` pointing at it. The X server is
-//! Xvfb, built into this program, so an image needs the program it shows and nothing of X's
-//! server side.
+//! ([`rfb`]), and runs the command given with `DISPLAY` pointing at it. The X server is the
+//! image's Xvfb when it has one that starts, and otherwise Xvfb built into this program, so an
+//! image needs the program it shows and nothing of X's server side. The one built in has no GLX,
+//! so a program that draws with OpenGL needs the image's.
 //!
 //! The screen is a file the X server keeps mapped ([`frame`]): what VNC sends and what `shot`
 //! saves are read from it rather than asked of the X server. A viewer's keys and pointer, and
@@ -39,7 +40,10 @@ const NAME: &str = env!("CARGO_BIN_NAME");
 /// as long as it runs; `shot` reads it from any other command on the same machine meanwhile.
 ///
 /// The X server comes with this program. An image needs the GUI program and the X libraries it
-/// links, and no X server, VNC server or screenshot tool of its own.
+/// links, and no X server, VNC server or screenshot tool of its own. That X server has no GLX,
+/// though: a program that draws with OpenGL needs the image's own Xvfb, which runs in its place
+/// when the image has one (`apt install xvfb` on Debian and Ubuntu, `apk add xvfb
+/// mesa-dri-gallium` on Alpine).
 #[derive(Debug, clap::Parser)]
 #[command(arg_required_else_help = true)]
 enum Cli {
@@ -52,8 +56,9 @@ enum Cli {
     ///
     /// A viewer sees the screen and types and clicks into it as a keyboard and mouse would. The
     /// cursor shows where the pointer is, a program moving it included: drawn by the viewer
-    /// when it can, into the screen it is sent otherwise. The clipboard is not shared. Programs
-    /// that need OpenGL from the X server (GLX) do not start on this screen.
+    /// when it can, into the screen it is sent otherwise. The clipboard is not shared. A program
+    /// that draws with OpenGL (GLX) starts only on the image's Xvfb; when the image has none, or
+    /// its Xvfb does not start, this says so as it starts the screen on its own.
     #[command(after_long_help = "Examples:\n  \
         display run -- xterm\n  \
         display run --size 1920x1080 --password secret -- firefox https://example.com\n  \
@@ -169,6 +174,18 @@ fn run(args: Run) -> Result<ExitCode, String> {
         "{NAME}: :{} at {width}x{height}, VNC at {}:{}",
         args.display, args.listen, args.port
     );
+    match server.running() {
+        xvfb::Running::Image => {}
+        xvfb::Running::Own => eprintln!(
+            "{NAME}: the image has no Xvfb, so this screen has no GLX; only a program that draws \
+             with OpenGL needs it (apt install xvfb, apk add xvfb mesa-dri-gallium)"
+        ),
+        xvfb::Running::OwnForImage(why) => eprintln!(
+            "{NAME}: {}\n{NAME}: in place of the image's Xvfb, this screen runs {NAME}'s own, \
+             which has no GLX; only a program that draws with OpenGL needs it",
+            why.trim_end()
+        ),
+    }
     println!("ready");
 
     let Some((program, rest)) = args.command.split_first() else {

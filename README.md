@@ -304,7 +304,7 @@ Each sandbox has its own, which starts empty and goes when the sandbox is remove
 When a sandbox needs storage apart from its root filesystem, use a **volume**.
 Unlike the writable layer, a volume is mounted at a path, read-write or read-only, and can be mounted into several sandboxes at once.
 It stays when they are removed, and its files can be read and written from your code without a sandbox at all.
-Remote stores such as Notion, Google Drive and OneDrive can be mounted inside a volume too, read-only, so a sandbox sees them as files.
+Remote sources such as Notion, Google Drive and OneDrive can be added inside a volume too, read-only, so a sandbox sees them as files.
 
 ## Documentation
 

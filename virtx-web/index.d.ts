@@ -217,8 +217,8 @@ export interface VolumeInfo {
   size: number
 }
 
-/** A mount source's type, without its credentials. */
-export type MountType = 'notion' | 'gdrive' | 'onedrive'
+/** A remote source's type, without its credentials. */
+export type SourceType = 'notion' | 'gdrive' | 'onedrive'
 
 /** The pages a Notion integration can reach. */
 export interface NotionSource {
@@ -242,14 +242,14 @@ export interface OnedriveSource {
   refreshToken: string
 }
 
-/** What a mount shows, and the credentials to reach it. */
-export type MountSource = NotionSource | GdriveSource | OnedriveSource
+/** What a source in a volume reaches, and the credentials to reach it. */
+export type RemoteSource = NotionSource | GdriveSource | OnedriveSource
 
-/** One mount in a volume. Its credentials are not answered. */
-export interface VolumeMountListOutputItem {
-  /** Where it is mounted. */
+/** One remote source in a volume. Its credentials are not answered. */
+export interface VolumeSource {
+  /** Where it is in the volume. */
   path: string
-  mountType: MountType
+  sourceType: SourceType
 }
 
 /** What a file or directory is. */
@@ -306,18 +306,18 @@ export class Files {
 
 /**
  * A volume the server holds, as making it or asking for it answered, and the client that reaches
- * it: its files and the mounts in it. Dropping it leaves the volume; `remove` removes it.
+ * it: its files and the sources in it. Dropping it leaves the volume; `remove` removes it.
  */
 export class Volume extends Files implements VolumeInfo {
   private constructor()
   name: string
   size: number
-  /** The mounts in it, without their credentials. */
-  mounts(): Promise<VolumeMountListOutputItem[]>
-  /** Mount `source` at `path` in it, a directory the mount creates. */
-  mount(path: string, source: MountSource): Promise<VolumeMountListOutputItem>
-  /** Take away the mount at `path`, leaving its source as it is. */
-  unmount(path: string): Promise<void>
+  /** The sources in it, without their credentials. */
+  sources(): Promise<VolumeSource[]>
+  /** Add `source` at `path` in it, a directory the source creates. */
+  addSource(path: string, source: RemoteSource): Promise<VolumeSource>
+  /** Take away the source at `path`, leaving what it reaches as it is. */
+  removeSource(path: string): Promise<void>
   /** Delete it and everything in it. */
   remove(): Promise<void>
 }
@@ -422,6 +422,15 @@ export interface SandboxPort {
 export type PortSpec = number | { port: number; on?: PortSide; label?: string }
 
 /** Whatever is left out the server picks. */
+/** Where a volume is mounted into a sandbox, and which: a `Volume` or its name. One without `volume` is an anonymous volume: a directory of the sandbox's own disk, outside the overlay that is its root, which starts empty and goes with it. */
+export interface VolumeMount {
+  /** Where it appears to processes: absolute. */
+  path: string
+  volume?: string | Volume
+  /** Mounted read-only, so a process's write in it fails. Refused of an anonymous volume. */
+  readonly?: boolean
+}
+
 export interface SandboxCreateOptions {
   /** A name to find it again by, with `findSandbox`, rather than keeping its id: letters, digits, `.`, `_` and `-`, not starting with `.` or `-`, at most 128, or it is refused with `400`; one another sandbox has is refused with `409`. */
   name?: string
@@ -434,8 +443,8 @@ export interface SandboxCreateOptions {
   diskGib?: number
   gpu?: boolean
   gpuMemoryMib?: number
-  /** Each volume, or its name, and where it is mounted. One without `volume` is an anonymous volume: a directory of its own disk, outside the overlay that is its root, which starts empty and goes with it. */
-  volumes?: { volume?: string | Volume; path: string; readonly?: boolean }[]
+  /** Where each volume is mounted, in order. */
+  volumes?: VolumeMount[]
   /** virtx's own programs it gets at `/abin`, by name, each with its `SKILL.md` at `/abin/skills/{name}/`. */
   abins?: string[]
 }

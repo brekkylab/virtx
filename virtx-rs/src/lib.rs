@@ -67,10 +67,10 @@ pub use virtx_core::VolumeListOutputItem as VolumeInfo;
 pub use virtx_core::{
     Auth, DirEntry, Event, ImageDownloadOutput, ImageJobEnd, ImageJobEntry, ImageJobKind,
     ImageListOutputItem, ImageName, ImagePruneOutput, ImageUploadOutput, LogEntry, Metadata,
-    MountSource, MountType, PackageAccess, PackageLimits, PackagePutArgs, PackageSandboxCreateArgs,
-    PortSide, PortSpec, Progress, Recipe, RegistryAuth, Role, SandboxCreateArgs, SandboxExecArgs,
+    PackageAccess, PackageLimits, PackagePutArgs, PackageSandboxCreateArgs, PortSide, PortSpec,
+    Progress, Recipe, RegistryAuth, RemoteSource, Role, SandboxCreateArgs, SandboxExecArgs,
     SandboxExecItem, SandboxJobEnd, SandboxJobEndReason, SandboxJobEntry, SandboxJobKind,
-    SandboxPort, SandboxResizeArgs, SandboxState, SandboxVolume, Source, Step,
-    VolumeMountListOutputItem,
+    SandboxPort, SandboxResizeArgs, SandboxState, Source, SourceType, Step, VolumeMount,
+    VolumeSource,
 };
 pub use volume::Volume;

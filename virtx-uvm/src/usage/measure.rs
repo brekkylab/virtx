@@ -19,11 +19,6 @@ use super::{GuestMemory, Sample};
 /// one whose agent has gone quiet has none.
 const SAID_WITHIN: Duration = Duration::from_secs(2);
 
-/// How many ticks in a row cannot be read before the machine's log says so: more than a thread
-/// ending as the threads are listed makes.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-const WARNED_AFTER: u32 = 5;
-
 /// What the agent has said of the guest's memory: the last, and when, and the most used it said
 /// in the window so far, no more than the memory the machine was given. Kept by the machine's
 /// process as it reads the agent, and taken by its samples as each window ends.
@@ -258,13 +253,6 @@ pub(crate) fn start(
                     memory: host::memory()?,
                 })
             };
-            let mut missed = 0;
-            let mut was_read = |read: bool| {
-                missed = if read { 0 } else { missed + 1 };
-                if missed == WARNED_AFTER {
-                    log::warn!("a machine cannot read its host: no sample of it until it can");
-                }
-            };
             let (vcpus, mut measuring) = loop {
                 if let Some(vcpus) = host::Vcpus::find() {
                     let now = Instant::now();
@@ -272,19 +260,15 @@ pub(crate) fn start(
                         // What was held and said before is no window's.
                         host::reset_peak();
                         said.lock().unwrap().take(now);
-                        was_read(true);
                         break (vcpus, Measuring::new(now, first.vcpus));
                     }
                 }
-                was_read(false);
                 std::thread::sleep(super::TICK);
             };
             loop {
                 std::thread::sleep(super::TICK);
                 let now = Instant::now();
-                let read = read(&vcpus);
-                was_read(read.is_some());
-                if let Some((window, memory)) = measuring.tick(now, read, window_of) {
+                if let Some((window, memory)) = measuring.tick(now, read(&vcpus), window_of) {
                     host::reset_peak();
                     let guest = said.lock().unwrap().take(now);
                     send(window.sample(now, wall_ms(), memory, guest));

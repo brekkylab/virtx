@@ -59,7 +59,8 @@ impl Sample {
         self.cpu_ns as f64 / (self.window_ms.max(1) as f64 * 1e6)
     }
 
-    /// The vCPUs busy in the busiest second of the window.
+    /// The vCPUs busy in the busiest second of the window: at times slightly more than there are,
+    /// since the clock and the vCPUs' times are not read at one instant.
     pub fn vcpus_busy_peak(&self) -> f64 {
         self.cpu_peak_ns as f64 / 1e9
     }

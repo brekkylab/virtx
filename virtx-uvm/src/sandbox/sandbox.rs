@@ -730,7 +730,9 @@ impl Sandbox {
     }
 
     /// What its machine last measured of itself, while it is up and has measured a window, where
-    /// its server [watches](crate::usage::watch) its usage; `None` otherwise.
+    /// its server [watches](crate::usage::watch) its usage; `None` otherwise. A machine that cannot
+    /// read its host says no other until it can, so the last may be old: its `at_ms` says when it
+    /// was measured.
     pub fn usage(&self) -> Option<Sample> {
         match &*self.state.lock().unwrap() {
             State::Up(up) => up.sampled,

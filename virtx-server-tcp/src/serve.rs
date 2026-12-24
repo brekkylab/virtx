@@ -152,11 +152,60 @@ pub async fn bind(listen: std::net::SocketAddr) -> anyhow::Result<tokio::net::Tc
     Ok(listener)
 }
 
-/// `router` served on `listener` until this process is asked to stop.
-pub async fn run(listener: tokio::net::TcpListener, router: axum::Router) -> anyhow::Result<()> {
-    axum::serve(listener, router)
-        .with_graceful_shutdown(interrupted())
-        .await?;
+/// How long requests in flight are given to finish once this process is asked to stop, and
+/// again once `on_stop` has run, where there is one.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// `router` served on `listener` until this process is asked to stop. Requests in flight get
+/// two seconds to finish; `on_stop`, where given, blocking work, then runs beside those still
+/// running, which get two seconds more to end: a log `on_stop` ends sends its end before this
+/// returns.
+pub async fn run(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
+) -> anyhow::Result<()> {
+    run_until(listener, router, interrupted(), GRACE, on_stop).await
+}
+
+/// [`run`], stopped by `stop` and given `grace` rather than the signal and [`GRACE`], as the
+/// tests serve it.
+pub(crate) async fn run_until(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    stop: impl Future<Output = ()> + Send + 'static,
+    grace: Duration,
+    on_stop: Option<Box<dyn FnOnce() + Send>>,
+) -> anyhow::Result<()> {
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let served = axum::serve(listener, router).with_graceful_shutdown(async move {
+        stop.await;
+        let _ = stopping.send(());
+    });
+    let mut served = std::pin::pin!(served.into_future());
+    let drained = tokio::select! {
+        result = &mut served => Some(result),
+        () = async {
+            let _ = stopped.await;
+            tokio::time::sleep(grace).await;
+        } => None,
+    };
+    let ran = match on_stop {
+        Some(on_stop) => {
+            tokio::task::spawn_blocking(on_stop).await?;
+            true
+        }
+        None => false,
+    };
+    match drained {
+        Some(result) => result?,
+        None if ran => {
+            if let Ok(result) = tokio::time::timeout(grace, served).await {
+                result?;
+            }
+        }
+        None => {}
+    }
     Ok(())
 }
 

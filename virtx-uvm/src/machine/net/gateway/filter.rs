@@ -212,6 +212,10 @@ pub(super) fn query_name(packet: &[u8]) -> Option<String> {
             return None;
         }
         let label = packet.get(i + 1..i + 1 + len)?;
+        // Joined below, a dot in a label would read as one between two.
+        if label.contains(&b'.') {
+            return None;
+        }
         labels.push(String::from_utf8_lossy(label).into_owned());
         i += 1 + len;
     }
@@ -418,6 +422,15 @@ mod tests {
             0x00, 0x01, 0x00, 0x01, // A, IN
         ];
         assert_eq!(query_name(&two), None);
+
+        // A label holding a dot, a name under com: not evil.example.com, which `example.com` covers.
+        let dotted = [
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // header
+            12, b'e', b'v', b'i', b'l', b'.', b'e', b'x', b'a', b'm', b'p', b'l', b'e', //
+            3, b'c', b'o', b'm', 0, //
+            0x00, 0x01, 0x00, 0x01, // A, IN
+        ];
+        assert_eq!(query_name(&dotted), None);
 
         // The same with one answer, example.com A 93.184.215.14, the name a pointer to offset 12.
         let answer = [

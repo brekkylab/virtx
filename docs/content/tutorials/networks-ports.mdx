@@ -130,6 +130,7 @@ The policy is the sandbox's for as long as it lives: it holds again each time it
 Some of what it allows reaches further than its rules say:
 
 - **An address, not a name, is let through.** An address an allowed name resolved to stays reachable, on any port, for an hour or its DNS record's lifetime, whichever is longer, and whatever name shares it, such as another site behind the same CDN, reaches it too.
+- **A name is only as narrow as its DNS.** Allowing a domain whose records someone else can set, such as one that hands out subdomains to its users, allows whatever public addresses they point it at.
 - **A `deny` on a name stops it resolving, not a connection.** A connection to an address another rule allows still goes, whatever name it was meant for.
 - **Names resolve over UDP alone.** A lookup over TCP is refused, so a name whose answer does not fit in a UDP datagram does not resolve.
 

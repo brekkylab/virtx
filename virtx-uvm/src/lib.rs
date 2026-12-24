@@ -12,6 +12,8 @@ mod files;
 mod fstree;
 mod image;
 mod lock;
+#[cfg(windows)]
+mod lx;
 mod machine;
 pub mod outward;
 mod package;
@@ -37,7 +39,7 @@ pub use image::{
 };
 pub use machine::{
     CLIENT_ACCEPTED, CLIENT_GREETING, ClientRelay, Error as MachineError, Machine, MachineConfig,
-    MachineSpec, Paused, Ports, Publication, SandboxDisk, VolumeMount, enter as enter_machine,
+    MachineSpec, MachineVolume, Paused, Ports, Publication, SandboxDisk, enter as enter_machine,
     wire,
 };
 /// What every image, layer and blob here is named by.
@@ -58,12 +60,12 @@ pub use sandbox::runs;
 pub use sandbox::{
     Activity, ClientConnection, ClientPortTaker, DEFAULT_DISK_GIB, DEFAULT_MEMORY_MIB,
     DEFAULT_VCPUS, Error as SandboxError, Job as SandboxJob, KEEP_ENDED, Kept as KeptSandboxes,
-    LOG_LIMIT, Sandbox, Unknown as UnknownSandbox, park_after, signal_number,
+    LOG_LIMIT, Sandbox, Unknown as UnknownSandbox, park_after, resize_answer, signal_number,
 };
 pub use volume::{
     Dirent, DirentKind, Error as VolumeError, GDRIVE_ORIGINS_ENV, Gdrive, GdriveConfig,
-    GdriveOrigins, Hold as VolumeHold, MAX_READ, Mount as RemoteMount, Notion, NotionConfig,
-    ONEDRIVE_ORIGINS_ENV, Onedrive, OnedriveConfig, OnedriveOrigins, Remote, Served, Stat,
+    GdriveOrigins, Hold as VolumeHold, MAX_READ, Notion, NotionConfig, ONEDRIVE_ORIGINS_ENV,
+    Onedrive, OnedriveConfig, OnedriveOrigins, Remote, Served, Source as KeptSource, Stat,
     Store as VolumeStore, Volume,
 };
 

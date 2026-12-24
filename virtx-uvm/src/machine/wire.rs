@@ -16,6 +16,7 @@
 //! The bytes of a file go as a frame of their own ([`send_data`]) after the message they belong
 //! to: a [`Write`](IoReq::Write), and a [`Data`](IoResp::Data).
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -36,7 +37,7 @@ pub const IO_PORT_NAME: &str = "virtx-io";
 pub const MAX_DATA: usize = 1 << 20;
 
 /// What the machine's process tells the agent first, before anything of the host's: the root to
-/// build. The overlay of the two disks, the shares mounted over it in this order, and where the
+/// build. The overlay of the two disks, what is mounted over it in this order, and where the
 /// guest stands in it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineInfo {
@@ -46,8 +47,8 @@ pub struct MachineInfo {
     /// The writable disk over it, and the filesystem on it.
     pub upper_device: String,
     pub upper_fstype: String,
-    /// Each virtio-fs share, by the tag it is attached under, and where it is mounted.
-    pub shares: Vec<(String, String)>,
+    /// What is mounted over the overlay, in the order it is.
+    pub mounts: Vec<Mount>,
     /// The guest's network interface, on a machine with one.
     pub network: Option<GuestNetwork>,
     /// Where the agent, and so every command, stands: made where the root has no such
@@ -61,6 +62,17 @@ pub struct MachineInfo {
     /// the guest's is set to: a restored machine's clock is the snapshot's.
     #[serde(default)]
     pub now: Option<(i64, u32)>,
+}
+
+/// One mount over the overlay, at `at`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Mount {
+    /// A virtio-fs share, by the tag it is attached under.
+    Share { tag: String, at: String },
+    /// The directory `dir` among the upper disk's volumes, beside the overlay's own
+    /// directories and outside them: an anonymous volume, on the disk's own filesystem. Made
+    /// where the disk has none, with the mode and owner of what the root has at `at`.
+    Disk { dir: String, at: String },
 }
 
 /// What the agent makes of the guest's virtio-net interface: its address on the link to this
@@ -90,6 +102,13 @@ pub enum CtrlReq {
         /// Its stdin a pipe, written with [`Stdin`](CtrlReq::Stdin): empty if not.
         #[serde(default)]
         stdin: bool,
+        /// Variables set for it on top of the guest's environment, each name to its value.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        /// Its working directory, made first where it is not there; the guest's default when
+        /// unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// Send `signal` to the process `id` and everything it started. Numbered as the guest's
     /// Linux numbers it, which is not every host's: `SIGUSR1` is 10 there and 30 on macOS. Not

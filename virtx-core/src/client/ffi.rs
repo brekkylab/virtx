@@ -630,52 +630,52 @@ pub unsafe extern "C" fn virtx_client_remove_volume(
     unsafe { call(client, "remove_volume", args, args_len, &[]) }
 }
 
-/// Given `{"volume": "..."}`, answers with the volume's mounts, as
-/// `[{"path": "...", "mount_type": "notion" or "gdrive" or "onedrive"}, ...]`.
+/// Given `{"volume": "..."}`, answers with the volume's sources, as
+/// `[{"path": "...", "source_type": "notion" or "gdrive" or "onedrive"}, ...]`.
 ///
 /// # Safety
 ///
 /// As `virtx_client_build_image`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_list_volume_mount(
+pub unsafe extern "C" fn virtx_client_list_volume_source(
     client: *mut VirtxClient,
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    unsafe { call(client, "list_volume_mount", args, args_len, &[]) }
+    unsafe { call(client, "list_volume_source", args, args_len, &[]) }
 }
 
 /// Given `{"volume": "...", "path": "...", "source": {...}}`, the source as
 /// `{"type": "notion", "api_key": "..."}`,
 /// `{"type": "gdrive", "client_id": "...", "client_secret": "...", "refresh_token": "..."}`
 /// or `{"type": "onedrive", "client_id": "...", "refresh_token": "..."}` (and
-/// `"client_secret"` if it has one), mounts it. Answers with the mount, as
-/// `virtx_client_list_volume_mount` answers each.
+/// `"client_secret"` if it has one), adds it. Answers with the source, as
+/// `virtx_client_list_volume_source` answers each.
 ///
 /// # Safety
 ///
 /// As `virtx_client_build_image`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_create_volume_mount(
+pub unsafe extern "C" fn virtx_client_create_volume_source(
     client: *mut VirtxClient,
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    unsafe { call(client, "create_volume_mount", args, args_len, &[]) }
+    unsafe { call(client, "create_volume_source", args, args_len, &[]) }
 }
 
-/// Given `{"volume": "...", "path": "..."}`, takes the mount away. Answers with `null`.
+/// Given `{"volume": "...", "path": "..."}`, takes the source away. Answers with `null`.
 ///
 /// # Safety
 ///
 /// As `virtx_client_build_image`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn virtx_client_remove_volume_mount(
+pub unsafe extern "C" fn virtx_client_remove_volume_source(
     client: *mut VirtxClient,
     args: *const u8,
     args_len: usize,
 ) -> *mut VirtxFuture {
-    unsafe { call(client, "remove_volume_mount", args, args_len, &[]) }
+    unsafe { call(client, "remove_volume_source", args, args_len, &[]) }
 }
 
 /// The files of a volume or a sandbox: what is at `path`, given
@@ -894,10 +894,12 @@ pub unsafe extern "C" fn virtx_client_copy_file(
 }
 
 /// Answers with the sandboxes, as
-/// `[{"id": "...", "image": "algorithm:hex", "running": bool,
-/// "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...", "label"?}]}, ...]`, a
-/// port in the sandbox's `url` the loopback address a server on this machine answers for
-/// it.
+/// `[{"id": "...", "name"?: "...", "image": "algorithm:hex", "tag"?: "name:tag",
+/// "state": "up" | "parked" | "exited", "running": bool, "vcpus"?: n, "memory_mib"?: n,
+/// "disk_gib"?: n, "created_at"?: "RFC 3339",
+/// "ports"?: [{"port": n, "on": "sandbox" | "local", "url"?: "...", "label"?}],
+/// "abins"?: ["..."], "error"?: "..."}, ...]`, a port in the sandbox's `url` the loopback
+/// address a server on this machine answers for it.
 ///
 /// # Safety
 ///
@@ -914,9 +916,9 @@ pub unsafe extern "C" fn virtx_client_list_sandbox(client: *mut VirtxClient) -> 
 /// "vcpus": n, "memory_mib": n, "disk_gib": n, "gpu": bool, "gpu_memory_mib": n,
 /// "volumes": [{"volume": "...", "path": "/...", "readonly": bool}], "abins": ["..."]}`,
 /// the image as `{"type": "tag", "tag": "name:tag"}` or
-/// `{"type": "digest", "digest": "algorithm:hex"}` and all but it optional. Answers with the
-/// sandbox as `virtx_client_list_sandbox` answers each. Its ports, on either side, are
-/// forwarded with `virtx_port_forwarder_open`.
+/// `{"type": "digest", "digest": "algorithm:hex"}` and all but it optional. A volume without
+/// `"volume"` is an anonymous one. Answers with the sandbox as `virtx_client_list_sandbox`
+/// answers each. Its ports, on either side, are forwarded with `virtx_port_forwarder_open`.
 ///
 /// # Safety
 ///
@@ -1055,8 +1057,8 @@ pub unsafe extern "C" fn virtx_client_find_sandbox(
 }
 
 /// Resizes the sandbox `id`, given `{"id": "...", "vcpus": n, "memory_mib": n,
-/// "disk_gib": n}`, all but `id` optional. Answers with its size as it is to be, as
-/// `{"vcpus": n, "memory_mib": n, "disk_gib": n, "up": bool}`.
+/// "disk_gib": n}`, all but `id` optional. Answers with the sandbox, as
+/// `virtx_client_list_sandbox` answers each, its size as it is to be.
 ///
 /// # Safety
 ///

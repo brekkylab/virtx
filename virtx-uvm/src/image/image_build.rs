@@ -195,7 +195,7 @@ async fn step_further(
     let cmd = cmd.map(str::to_owned).to_vec();
     let (lines, mut said) = tokio::sync::mpsc::unbounded_channel();
     let ran = tokio::task::spawn_blocking(move || {
-        machine.exec(cmd, false)?;
+        machine.exec(cmd, false, Default::default(), None)?;
         let id = loop {
             match machine.recv() {
                 Some(CtrlResp::Started(started)) => {
@@ -306,6 +306,7 @@ mod tests {
             gpu_memory_mib: None,
             network: false,
             outward: None,
+            egress_policy: None,
         };
         let steps = [
             Step::Workdir("/app".into()),
@@ -366,6 +367,7 @@ mod tests {
             gpu_memory_mib: None,
             network: false,
             outward: None,
+            egress_policy: None,
         };
         for before in [None, Some(""), Some("/")] {
             let mut image = ImageConfiguration::default();
@@ -402,6 +404,7 @@ mod tests {
             gpu_memory_mib: None,
             network: false,
             outward: None,
+            egress_policy: None,
         };
         let steps = [Step::env("TZ", "UTC"), Step::workdir("/app")];
         let layer: Digest = format!("sha256:{}", "a".repeat(64)).parse().unwrap();

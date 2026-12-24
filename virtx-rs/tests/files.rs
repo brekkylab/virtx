@@ -1,6 +1,6 @@
 //! The files of a volume and a sandbox, against the fixture's `virtx-stdio`.
 
-use virtx::{Files, MountSource, MountType, SandboxCreateArgs};
+use virtx::{Files, RemoteSource, SandboxCreateArgs, SourceType, VolumeMount};
 
 mod common;
 
@@ -136,20 +136,20 @@ fn a_volume_carries_its_client_to_its_files_and_mounts() {
     names.sort();
     assert_eq!(names, ["b.txt", "dir"]);
 
-    let mount = volume
-        .mount(
+    let source = volume
+        .add_source(
             "notion",
-            MountSource::Notion {
+            RemoteSource::Notion {
                 api_key: "k".into(),
             },
         )
         .wait()
         .unwrap();
-    assert_eq!(mount.mount_type, MountType::Notion);
+    assert_eq!(source.source_type, SourceType::Notion);
     let fresh = client.get_volume(&name).wait().unwrap();
-    assert_eq!(fresh.mounts().wait().unwrap(), [mount]);
-    volume.unmount("notion").wait().unwrap();
-    assert!(fresh.mounts().wait().unwrap().is_empty());
+    assert_eq!(fresh.sources().wait().unwrap(), [source]);
+    volume.remove_source("notion").wait().unwrap();
+    assert!(fresh.sources().wait().unwrap().is_empty());
 
     assert_eq!(fresh.read_text("in/b.txt").wait().unwrap(), "hello");
     assert!(
@@ -179,7 +179,7 @@ fn a_sandbox_s_files_are_its_own_and_go_with_it() {
     let on_handles = client
         .create_sandbox(
             &SandboxCreateArgs::new(ALPINE)
-                .readonly_volume(volume.name(), "/data")
+                .volume(VolumeMount::new("/data").volume(volume.name()).readonly())
                 .abin("index"),
         )
         .wait()
@@ -217,6 +217,27 @@ fn a_sandbox_s_files_are_its_own_and_go_with_it() {
     assert_eq!(gone.status(), Some(404), "{gone}");
 }
 
+/// An anonymous volume, an entry of `volumes` with a path alone, is the sandbox's own disk
+/// outside its root's overlay: a process mounts an overlay under it, and what is there is among
+/// the sandbox's files.
+#[test]
+fn a_sandbox_s_anonymous_volume_takes_an_overlay_and_is_among_its_files() {
+    let client = common::client();
+    common::alpine(&client);
+    let args = SandboxCreateArgs::new(ALPINE).volume("/var/lib/docker");
+    let sandbox = client.create_sandbox(&args).wait().unwrap();
+    let overlay = "cd /var/lib/docker && mkdir lower upper work merged \
+        && mount -t overlay overlay -o lowerdir=lower,upperdir=upper,workdir=work merged \
+        && echo through > merged/file && cat upper/file";
+    assert_eq!(
+        common::run(&sandbox, &["sh", "-c", overlay]),
+        (vec!["through".into()], 0)
+    );
+    let read = sandbox.read_text("var/lib/docker/merged/file").wait();
+    assert_eq!(read.unwrap(), "through\n");
+    sandbox.remove().wait().unwrap();
+}
+
 #[test]
 fn a_sandbox_s_files_are_what_its_processes_see() {
     let client = common::client();
@@ -225,7 +246,8 @@ fn a_sandbox_s_files_are_what_its_processes_see() {
         .create_volume(Some(&common::unique("seen")))
         .wait()
         .unwrap();
-    let args = SandboxCreateArgs::new(ALPINE).readonly_volume(volume.name(), "/data");
+    let args = SandboxCreateArgs::new(ALPINE)
+        .volume(VolumeMount::new("/data").volume(volume.name()).readonly());
     let sandbox = client.create_sandbox(&args).wait().unwrap();
     let names = |path: &str| -> Vec<String> {
         let entries = sandbox.read_dir(path).wait().unwrap();

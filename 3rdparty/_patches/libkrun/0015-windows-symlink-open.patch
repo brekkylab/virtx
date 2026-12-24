@@ -17,14 +17,11 @@ A listing gave an LX symlink `DT_REG`, where `lookup` gives it `S_IFLNK`.
 ## What it changes
 
 `do_open`, for a file or a directory, and `reopen_inode`, which a request carrying handle 0 or a directory's handle falls back to, refuse an inode that is a symlink, as do `setattr` for a truncate and `fill_dir_cache`, which lists a directory for `readdir` and `readdirplus` whatever handle they carry.
-`create` opens an existing name itself, with `FILE_OPEN_REPARSE_POINT`, and refuses it if it is a symlink; an exclusive create of a symlink's name answers EEXIST for either kind.
-It truncates through that handle rather than with an overwrite, which empties the file a link names, or replaces the link with an empty file when the link itself is opened.
-A truncate through the handle keeps the file's named streams, which an overwrite deletes, so the file keeps the owner and mode in its override_stat stream.
-It would keep the file's capabilities as well, which `HANDLE_KILLPRIV_V2` has a truncate kill whoever makes it, so `create` drops them with `drop_capabilities_for_a_truncate`, and clears setuid and setgid only for `kill_priv`, with `clear_suid_sgid`, as `do_open` does.
+`create` opens an existing name itself, with `FILE_OPEN_REPARSE_POINT`, and refuses it if it is a symlink, before it truncates; an exclusive create of a symlink's name answers EEXIST for either kind.
 The error is `ERROR_CANT_RESOLVE_FILENAME`, which Windows gives for a symlink loop, and `win_err_to_linux` maps it to ELOOP, which Linux's passthrough answers because its kernel refuses to reopen a symlink through `/proc/self/fd`.
 `setattr` refuses before it writes anything, so a refused truncate that also carries a mode or an owner leaves the link's as they were.
 `do_lookup`, `create`, `mknod`, `mkdir`, `symlink`, `link`, `rename`, `unlink` and `rmdir` take the directory they name through `dir_data`, which refuses a symlink with ENOTDIR, as Linux's passthrough does: there the inode of a link holds an `O_PATH | O_NOFOLLOW` descriptor of the link itself, which its `*at` calls do not take as a directory.
-Whether an inode is a symlink is recorded from the attributes `entry_from_handle` already reads when the guest looks the entry up, so an open costs no second open of the entry.
+Whether an inode is a symlink is recorded from the attributes a lookup already reads, so an open costs no second open of the entry.
 `is_symlink` takes every reparse point for a symlink, a junction and a volume mount point included: a junction carries a volume mount point's tag and can name a volume as one does, so neither its tag nor the name it holds tells a mounted volume from a link.
 A junction therefore gets a symlink's answers: `S_IFLNK` from `lookup` and `getattr`, its target from `readlink`, ELOOP when opened and ENOTDIR as a directory.
 `fill_dir_cache` asks `is_symlink` too, so a listing gives `DT_LNK` to a junction and to an LX symlink, as `lookup` gives them `S_IFLNK`.
@@ -36,11 +33,11 @@ The share's root is still followed (`openat`), so a root that is a junction or a
 When upstream's Windows passthrough refuses to open a symlink for its contents or to take one as a directory, and takes a junction for a symlink.
 ---
  src/devices/src/virtio/fs/windows/fs_utils.rs |   5 +
- .../src/virtio/fs/windows/passthrough.rs      | 581 ++++++++++++++++--
- 2 files changed, 528 insertions(+), 58 deletions(-)
+ .../src/virtio/fs/windows/passthrough.rs      | 478 ++++++++++++++++--
+ 2 files changed, 429 insertions(+), 54 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/windows/fs_utils.rs b/src/devices/src/virtio/fs/windows/fs_utils.rs
-index 1a95441a..07e23984 100644
+index 5541cb3b..36565728 100644
 --- a/src/devices/src/virtio/fs/windows/fs_utils.rs
 +++ b/src/devices/src/virtio/fs/windows/fs_utils.rs
 @@ -23,6 +23,10 @@ pub fn enosys() -> io::Error {
@@ -52,7 +49,7 @@ index 1a95441a..07e23984 100644
 +}
 +
  pub fn win_err_to_linux(e: io::Error) -> io::Error {
-     println!("win_err_to_linux: {:?}", e.raw_os_error());
+     log::trace!("win_err_to_linux: {:?}", e.raw_os_error());
      // Try to map highly specific Windows raw error codes first
 @@ -31,6 +35,7 @@ pub fn win_err_to_linux(e: io::Error) -> io::Error {
              1 | 1314 => libc::EPERM, // ERROR_INVALID_FUNCTION / ERROR_PRIVILEGE_NOT_HELD
@@ -63,34 +60,32 @@ index 1a95441a..07e23984 100644
              2 | 3 | 15 | 267 => libc::ENOENT, // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ERROR_INVALID_DRIVE / ERROR_DIRECTORY
              5 => libc::EACCES,                // ERROR_ACCESS_DENIED
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index baf07965..8d6fb145 100644
+index 2ff322f7..de0ed77a 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
-@@ -29,10 +29,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
-     NtQueryInformationFile, NtSetInformationFile, NtWriteFile, RtlNtStatusToDosErrorNoTeb,
+@@ -35,9 +35,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
+     NtSetEaFile, NtSetInformationFile, RtlNtStatusToDosErrorNoTeb,
  };
  use windows_sys::Win32::Foundation::{
--    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_NAME, GENERIC_READ, GENERIC_WRITE, HANDLE,
--    INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_INFO_CLASS,
--    STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES, STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED,
--    UNICODE_STRING,
-+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANT_RESOLVE_FILENAME, ERROR_INVALID_NAME,
-+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW,
-+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES,
-+    STATUS_NOT_IMPLEMENTED, STATUS_NOT_SUPPORTED, UNICODE_STRING,
- };
- use windows_sys::Win32::Storage::FileSystem::{
-     DeleteFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-@@ -57,7 +57,7 @@ use super::super::super::linux_errno::linux_errno_raw;
+-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_EAS_NOT_SUPPORTED, ERROR_FILE_NOT_FOUND,
+-    ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE,
+-    INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_DEVICE_REQUEST,
++    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANT_RESOLVE_FILENAME, ERROR_EAS_NOT_SUPPORTED,
++    ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
++    HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_DEVICE_REQUEST,
+     STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_EAS_ON_FILE,
+     STATUS_NO_MORE_FILES, STATUS_NONEXISTENT_EA_ENTRY, STATUS_NOT_IMPLEMENTED,
+     STATUS_NOT_SUPPORTED, UNICODE_STRING,
+@@ -65,7 +65,7 @@ use super::super::super::linux_errno::linux_errno_raw;
  use super::super::filesystem::*;
  use super::super::fuse;
  use super::super::multikey::MultikeyBTreeMap;
 -use super::fs_utils::{ebadf, einval, enosys, win_err_to_linux};
 +use super::fs_utils::{ebadf, einval, enosys, enotdir, win_err_to_linux};
  
- const OVERRIDE_STAT_STREAM: &str = ":user.containers.override_stat";
- const SECURITY_CAPABILITY_STREAM: &str = ":security.capability";
-@@ -66,8 +66,6 @@ const UID_MAX: u32 = u32::MAX - 1;
+ // Every Linux xattr except `security.capability`, packed as `[name_len: u8]
+ // [value_len: u16 LE][name][value]` entries. One EA holds them all because NTFS
+@@ -90,8 +90,6 @@ const UID_MAX: u32 = u32::MAX - 1;
  
  const SYNCHRONIZE: u32 = 0x0010_0000;
  const DELETE: u32 = 0x0001_0000;
@@ -99,7 +94,7 @@ index baf07965..8d6fb145 100644
  // IO_STATUS_BLOCK.Information after NtCreateFile made a new file.
  const FILE_CREATED: usize = 2;
  /// Size of the version field an LX symlink's reparse data starts with.
-@@ -162,13 +160,28 @@ struct InodeData {
+@@ -230,8 +228,10 @@ struct InodeData {
      parent_inode: Inode,
      file_index: u64,
      volume_serial: u32,
@@ -112,6 +107,8 @@ index baf07965..8d6fb145 100644
      path: RwLock<Arc<PathBuf>>,
      wide_path: RwLock<Arc<Vec<u16>>>,
      refcount: AtomicU64,
+@@ -247,6 +247,19 @@ struct InodeData {
+     xattr_lock: Mutex<()>,
  }
  
 +/// Refuse to open a symlink for its contents, as the Linux backend does with ELOOP: Windows
@@ -128,9 +125,9 @@ index baf07965..8d6fb145 100644
 +}
 +
  impl InodeData {
-     fn get_path(&self) -> Arc<PathBuf> {
-         Arc::clone(&self.path.read().unwrap())
-@@ -351,6 +364,13 @@ fn unix_to_filetime(secs: i64, nsec: u32) -> u64 {
+     /// The stored owner and mode of this entry, whose ChangeTime is `change_time`, calling
+     /// `read` when it has to be read from the host.
+@@ -447,6 +460,13 @@ fn unix_to_filetime(secs: i64, nsec: u32) -> u64 {
  
  type FileInfo = FILE_STAT_INFORMATION;
  
@@ -141,10 +138,10 @@ index baf07965..8d6fb145 100644
 +    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 +}
 +
- /// `(uid, gid, mode)` as stored in the override_stat stream.
+ /// `(uid, gid, mode)` as stored for an entry.
  type OverrideStat = (Option<u32>, Option<u32>, Option<u32>);
  
-@@ -488,14 +508,10 @@ fn build_stat64(
+@@ -672,16 +692,12 @@ fn build_stat64(
      let file_attributes = info.FileAttributes;
  
      let is_directory = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -155,57 +152,24 @@ index baf07965..8d6fb145 100644
  
      let mut size = info.EndOfFile;
  
+     let stored_mode = override_stat.and_then(|(_, _, mode)| mode);
+ 
 -    let (base_mode, nlink) = if is_symlink {
 +    let (base_mode, nlink) = if is_symlink(file_attributes) {
-         if let Ok(target) = read_lx_symlink_by_handle(handle) {
+         if let Some(Ok(target)) = handle.map(read_lx_symlink_by_handle) {
              // st_size MUST match the exact length returned by readlink()
              size = target.len() as i64;
-@@ -777,6 +793,13 @@ fn remove_security_capability(path: &Path) {
-     }
- }
- 
-+/// Under `HANDLE_KILLPRIV_V2` a truncate kills a file's capabilities whoever makes it; only its
-+/// setuid and setgid bits wait for `kill_priv`, which the guest's kernel sets for a caller
-+/// without CAP_FSETID.
-+fn drop_capabilities_for_a_truncate(path: &Path) {
-+    remove_security_capability(path);
-+}
-+
- /// Write data to an ADS stream relative to an open file/directory handle.
- /// `stream_suffix` must include the leading colon, e.g. `":stat"`.
- fn write_ads_by_handle(file_handle: HANDLE, stream_suffix: &str, data: &[u8]) -> io::Result<()> {
-@@ -1237,7 +1260,6 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
-     }
- }
- 
--/// Validate that a path is not a reparse point (symlink / junction) before use.
- /// Open a share's root.
- ///
- /// The root is followed rather than opened as a link, and is allowed to be one. A mount point
-@@ -1246,16 +1268,12 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
- /// how `virtx` shares a tree it holds in memory. `FILE_OPEN_REPARSE_POINT` would open the
- /// junction itself, which is not a directory anything can be enumerated from.
- ///
--/// It used to refuse a reparse point outright, and that check is gone rather than relaxed,
--/// because it did not buy what its wording suggested. What it covered was the *root*, which
--/// is the path an operator names when starting a session and is inside the trust boundary,
--/// not something a guest picks. What a guest can reach -- a junction planted anywhere under
--/// the share -- was never covered: `lookup` composes a child path by joining strings and
--/// opens it absolutely, `FILE_OPEN_REPARSE_POINT` applies only to the last component, and the
--/// object manager follows every one before it. A junction under the share is also reported to
--/// the guest as a plain directory, since `IO_REPARSE_TAG_MOUNT_POINT` is not treated as a
--/// symlink. Containment belongs there, in `lookup`, and does not exist yet; refusing the root
--/// only made it look as though it did.
-+/// The root is the path an operator names when starting a session, not something a guest
-+/// picks, and it is the one reparse point followed. Below it `is_symlink` takes every reparse
-+/// point for a symlink, which a request neither opens for its contents nor names a child in:
-+/// `lookup` joins a child's name to its parent's path and opens that, `FILE_OPEN_REPARSE_POINT`
-+/// applies only to the last component, and Windows follows a reparse point in any component
-+/// before it.
- pub fn openat(path: &str) -> io::Result<HANDLE> {
+@@ -1510,7 +1526,8 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
+ /// Open a share's root, following it where it is a reparse point: a filesystem mounted on the
+ /// host by a junction is shared by the path of its mount point, and `FILE_OPEN_REPARSE_POINT`
+ /// would open the junction, which has no entries to list. The root is the path the VMM's
+-/// caller names, not one the guest picks.
++/// caller names, not one the guest picks; below it every reparse point is a symlink
++/// (`is_symlink`), which no request is followed through.
+ pub fn openat(p: &Path) -> io::Result<HANDLE> {
      let flags = OpenFlags {
          desired_access: FILE_READ_ATTRIBUTES,
-@@ -1416,6 +1434,19 @@ impl PassthroughFs {
+@@ -1671,6 +1688,19 @@ impl PassthroughFs {
              .ok_or_else(ebadf)
      }
  
@@ -225,7 +189,7 @@ index baf07965..8d6fb145 100644
      /// Open an inode by file ID when it lives on the root's volume, by path
      /// otherwise.
      fn open_inode(&self, data: &InodeData, flags: &OpenFlags) -> io::Result<HANDLE> {
-@@ -1458,6 +1489,7 @@ impl PassthroughFs {
+@@ -1762,6 +1792,7 @@ impl PassthroughFs {
      }
  
      fn do_lookup(&self, ctx: &Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
@@ -233,7 +197,7 @@ index baf07965..8d6fb145 100644
          let name_bytes = name.to_bytes();
          if name_bytes == b"." {
              let (attr, _) = self.do_getattr(ctx, parent, None)?;
-@@ -1471,7 +1503,6 @@ impl PassthroughFs {
+@@ -1775,7 +1806,6 @@ impl PassthroughFs {
              });
          }
          if name_bytes == b".." {
@@ -241,15 +205,33 @@ index baf07965..8d6fb145 100644
              let grand_parent = parent_data.parent_inode;
              let (attr, _) = self.do_getattr(ctx, grand_parent, None)?;
              return Ok(Entry {
-@@ -1483,7 +1514,6 @@ impl PassthroughFs {
+@@ -1787,14 +1817,11 @@ impl PassthroughFs {
                  entry_timeout: self.cfg.entry_timeout,
              });
          }
 -        let parent_data = self.inode_data(parent)?;
          let child_path = child_path(parent_data.get_path().as_path(), name)?;
  
-         let flags = OpenFlags {
-@@ -1515,13 +1545,7 @@ impl PassthroughFs {
+-        // A child of a mount point needs a handle to learn its volume, and a symlink one to
+-        // read its target.
+-        if !parent_data.is_mount_point
+-            && let Some((info, stored)) = query_by_name(&child_path).map_err(win_err_to_linux)?
+-            && info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
++        // A symlink needs a handle to read its target.
++        if let Some((info, stored)) = query_by_name(&child_path).map_err(win_err_to_linux)?
++            && !is_symlink(info.FileAttributes)
+         {
+             return self.entry_from_info(
+                 ctx,
+@@ -1802,7 +1829,6 @@ impl PassthroughFs {
+                 &parent_data,
+                 &child_path,
+                 &info,
+-                parent_data.volume_serial,
+                 None,
+                 Stored::Known(stored.unwrap_or_default()),
+             );
+@@ -1837,20 +1863,12 @@ impl PassthroughFs {
          known_override: Option<OverrideStat>,
      ) -> io::Result<Entry> {
          let file_info = get_file_info_by_handle(handle).map_err(win_err_to_linux)?;
@@ -260,22 +242,40 @@ index baf07965..8d6fb145 100644
 -        } else {
 -            parent_data.volume_serial
 -        };
+         self.entry_from_info(
+             ctx,
+             parent,
+             parent_data,
+             child_path,
+             &file_info,
+-            volume_serial,
+             Some(handle),
+             known_override.map_or(Stored::Unknown, Stored::Known),
+         )
+@@ -1865,10 +1883,10 @@ impl PassthroughFs {
+         parent_data: &InodeData,
+         child_path: &Path,
+         file_info: &FileInfo,
+-        volume_serial: u32,
+         handle: Option<HANDLE>,
+         stored: Stored,
+     ) -> io::Result<Entry> {
 +        let volume_serial = parent_data.volume_serial;
          let alt_key = InodeAltKey {
              file_index: file_info.FileId as u64,
              volume_serial,
-@@ -1557,9 +1581,7 @@ impl PassthroughFs {
-                             parent_inode: parent,
-                             file_index: file_info.FileId as u64,
-                             volume_serial,
--                            is_mount_point: file_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT
--                                != 0
--                                && file_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT,
-+                            is_symlink: is_symlink(file_info.FileAttributes),
-                             path: RwLock::new(Arc::new(child_path.to_path_buf())),
-                             wide_path: RwLock::new(Arc::new(path_to_wide(child_path))),
-                             refcount: AtomicU64::new(1),
-@@ -1684,6 +1706,9 @@ impl PassthroughFs {
+@@ -1901,9 +1919,7 @@ impl PassthroughFs {
+                         parent_inode: parent,
+                         file_index: file_info.FileId as u64,
+                         volume_serial,
+-                        is_mount_point: file_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT
+-                            != 0
+-                            && file_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT,
++                        is_symlink: is_symlink(file_info.FileAttributes),
+                         path: RwLock::new(Arc::new(child_path.to_path_buf())),
+                         wide_path: RwLock::new(Arc::new(path_to_wide(child_path))),
+                         refcount: AtomicU64::new(1),
+@@ -2025,6 +2041,9 @@ impl PassthroughFs {
  
          let is_dir = oflags.create_options & FILE_DIRECTORY_FILE != 0;
  
@@ -285,15 +285,15 @@ index baf07965..8d6fb145 100644
          // Virtual addresses
          // If it's a directory, generate a handle ID for the cache map
          if is_dir {
-@@ -1695,7 +1720,6 @@ impl PassthroughFs {
+@@ -2036,7 +2055,6 @@ impl PassthroughFs {
              return Ok((Some(handle_id), opts));
          }
  
 -        let data = self.inode_data(inode)?;
          let h = self.open_inode(&data, &oflags).map_err(win_err_to_linux)?;
- 
-         if kill_priv && matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
-@@ -1787,6 +1811,7 @@ impl PassthroughFs {
+         if (linux_flags as i32 & LINUX_O_TRUNC) != 0
+             && let Err(e) = set_file_size_by_handle(h, 0)
+@@ -2125,6 +2143,7 @@ impl PassthroughFs {
          }
  
          let data = self.inode_data(inode)?;
@@ -301,7 +301,7 @@ index baf07965..8d6fb145 100644
          let flags = OpenFlags {
              desired_access,
              create_disposition: FILE_OPEN,
-@@ -1803,6 +1828,7 @@ impl PassthroughFs {
+@@ -2141,6 +2160,7 @@ impl PassthroughFs {
          }
  
          let inode_data = self.inode_data(inode)?;
@@ -309,7 +309,7 @@ index baf07965..8d6fb145 100644
  
          let dir_flags = OpenFlags {
              desired_access: GENERIC_READ,
-@@ -1872,9 +1898,7 @@ impl PassthroughFs {
+@@ -2210,9 +2230,7 @@ impl PassthroughFs {
  
                  if name_bytes != b"." && name_bytes != b".." {
                      let attrs = entry.FileAttributes;
@@ -320,28 +320,27 @@ index baf07965..8d6fb145 100644
                          DT_LNK
                      } else if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
                          DT_DIR
-@@ -1933,8 +1957,9 @@ impl FileSystem for PassthroughFs {
+@@ -2271,8 +2289,8 @@ impl FileSystem for PassthroughFs {
                  parent_inode: fuse::ROOT_ID,
                  file_index: file_info.FileId as u64,
                  volume_serial: self.root_volume_serial,
--                // openat() refuses a reparse point as the shared root.
+-                // openat() follows a mount point named as the shared root.
 -                is_mount_point: false,
-+                // openat() opens what a junction or a symlink at the root names, so the root
-+                // is not a symlink.
++                // openat() opens what a junction or a symlink at the root names.
 +                is_symlink: false,
                  path: RwLock::new(Arc::new(root_path.clone())),
                  wide_path: RwLock::new(Arc::new(path_to_wide(&root_path))),
                  refcount: AtomicU64::new(2),
-@@ -2066,7 +2091,7 @@ impl FileSystem for PassthroughFs {
-         umask: u32,
-         extensions: Extensions,
-     ) -> io::Result<Entry> {
+@@ -2411,7 +2429,7 @@ impl FileSystem for PassthroughFs {
+             check_secctx(extensions.secctx.as_ref())?;
+         }
+ 
 -        let parent_data = self.inode_data(parent)?;
 +        let parent_data = self.dir_data(parent)?;
+         let child_path = child_path(parent_data.get_path().as_path(), name)?;
+         let mut cleanup = CreatedEntry::pending(&child_path);
          let parent_g = HandleGuard(
-             self.open_inode(
-                 &parent_data,
-@@ -2115,7 +2140,7 @@ impl FileSystem for PassthroughFs {
+@@ -2479,7 +2497,7 @@ impl FileSystem for PassthroughFs {
      }
  
      fn rmdir(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
@@ -350,7 +349,7 @@ index baf07965..8d6fb145 100644
          let parent_g = HandleGuard(
              self.open_inode(
                  &parent_data,
-@@ -2252,6 +2277,12 @@ impl FileSystem for PassthroughFs {
+@@ -2616,6 +2634,12 @@ impl FileSystem for PassthroughFs {
          let data = self.inode_data(inode)?;
          let path = data.get_path();
  
@@ -363,25 +362,25 @@ index baf07965..8d6fb145 100644
          let mut mode_writable: Option<bool> = None;
          let mut known_override: Option<OverrideStat> = None;
          match self.cfg.semantics {
-@@ -2504,7 +2535,7 @@ impl FileSystem for PassthroughFs {
-         name: &CStr,
-         extensions: Extensions,
-     ) -> io::Result<Entry> {
+@@ -2857,7 +2881,7 @@ impl FileSystem for PassthroughFs {
+             check_secctx(extensions.secctx.as_ref())?;
+         }
+ 
 -        let parent_path = self.inode_path(parent)?;
 +        let parent_path = self.dir_data(parent)?.get_path();
          let link_path = child_path(parent_path.as_path(), name)?;
  
-         // The target is stored exactly as the guest gave it -- an unterminated
-@@ -2537,7 +2568,7 @@ impl FileSystem for PassthroughFs {
-         umask: u32,
-         extensions: Extensions,
-     ) -> io::Result<Entry> {
+         // The target is stored as the guest gave it: only the guest resolves it, through
+@@ -2893,7 +2917,7 @@ impl FileSystem for PassthroughFs {
+             check_secctx(extensions.secctx.as_ref())?;
+         }
+ 
 -        let parent_data = self.inode_data(parent)?;
 +        let parent_data = self.dir_data(parent)?;
+         let child_path = child_path(parent_data.get_path().as_path(), name)?;
+         let mut cleanup = CreatedEntry::pending(&child_path);
  
-         // Open parent directory securely (matching Linux mknodat's dirfd behavior)
-         let parent_g = HandleGuard(
-@@ -2598,7 +2629,7 @@ impl FileSystem for PassthroughFs {
+@@ -2967,7 +2991,7 @@ impl FileSystem for PassthroughFs {
      // Linux does not care if the file itself is read-only; Linux unlink succeeds as long as the parent directory has write permissions
      // This means that a Linux guest attempting to unlink a readonly file will fail with Access Denied, even if the parent directory is writable
      fn unlink(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
@@ -390,7 +389,7 @@ index baf07965..8d6fb145 100644
          let parent_g = HandleGuard(
              self.open_inode(
                  &parent_data,
-@@ -2638,8 +2669,8 @@ impl FileSystem for PassthroughFs {
+@@ -3007,8 +3031,8 @@ impl FileSystem for PassthroughFs {
          newname: &CStr,
          flags: u32,
      ) -> io::Result<()> {
@@ -401,7 +400,7 @@ index baf07965..8d6fb145 100644
  
          // RENAME_EXCHANGE (Swap two files)
          if (flags as i32 & LINUX_RENAME_EXCHANGE) != 0 {
-@@ -2687,7 +2718,7 @@ impl FileSystem for PassthroughFs {
+@@ -3054,7 +3078,7 @@ impl FileSystem for PassthroughFs {
          newname: &CStr,
      ) -> io::Result<Entry> {
          let existing = self.inode_path(inode)?;
@@ -410,73 +409,60 @@ index baf07965..8d6fb145 100644
  
          // Note: fs::hard_link wraps CreateHardLinkW. If the target already exists,
          // it fails with an error that win_err_to_linux perfectly maps to EEXIST.
-@@ -2731,13 +2762,22 @@ impl FileSystem for PassthroughFs {
-         umask: u32,
-         extensions: Extensions,
-     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+@@ -3103,7 +3127,7 @@ impl FileSystem for PassthroughFs {
+             check_secctx(extensions.secctx.as_ref())?;
+         }
+ 
 -        let parent_data = self.inode_data(parent)?;
 +        let parent_data = self.dir_data(parent)?;
          let child_path = child_path(parent_data.get_path().as_path(), name)?;
+         let mut cleanup = CreatedEntry::pending(&child_path);
  
-         let wb = self.writeback.load(Ordering::Relaxed);
-         let mut oflags = parse_linux_open_flags(flags as i32 | LINUX_O_CREAT, wb);
-         // The entry of a created file is built from this handle's metadata.
+@@ -3112,6 +3136,8 @@ impl FileSystem for PassthroughFs {
+         // The entry of a created file is built from this handle's metadata, and the
+         // metadata of a new one is written through it.
          oflags.desired_access |= FILE_READ_ATTRIBUTES;
-+        // An existing name is opened as itself and truncated through the handle once it is
-+        // known not to be a symlink: an overwrite would empty the file a symlink names, or,
-+        // opening the link itself, replace it with an empty file.
++        // An existing symlink is opened as itself, to be refused rather than followed.
 +        oflags.create_options |= FILE_OPEN_REPARSE_POINT;
-+        let truncate = oflags.create_disposition == FILE_OVERWRITE_IF;
-+        if truncate {
-+            oflags.create_disposition = FILE_OPEN_IF;
-+            oflags.desired_access |= FILE_WRITE_DATA;
-+        }
-         let (h, created) =
-             open_handle_reporting_creation(&child_path, &oflags).map_err(win_err_to_linux)?;
-         let guard = HandleGuard(h);
-@@ -2764,13 +2804,25 @@ impl FileSystem for PassthroughFs {
+         if linux_complete {
+             oflags.desired_access |= FILE_WRITE_EA;
+         }
+@@ -3138,8 +3164,12 @@ impl FileSystem for PassthroughFs {
+             cleanup.mark_created();
+         }
+ 
+-        if !created && (flags as i32 & LINUX_O_TRUNC) != 0 {
+-            set_file_size_by_handle(h, 0).map_err(win_err_to_linux)?;
++        if !created {
++            let info = get_file_info_by_handle(h).map_err(win_err_to_linux)?;
++            refuse_a_symlink(is_symlink(info.FileAttributes)).map_err(win_err_to_linux)?;
++            if (flags as i32 & LINUX_O_TRUNC) != 0 {
++                set_file_size_by_handle(h, 0).map_err(win_err_to_linux)?;
++            }
+         }
+ 
+         let entry = if created {
+@@ -3168,8 +3198,6 @@ impl FileSystem for PassthroughFs {
                  Some((Some(ctx.uid), Some(ctx.gid), Some(file_mode))),
              )?
          } else {
--            if linux_complete && (flags as i32 & LINUX_O_TRUNC) != 0 && kill_priv {
--                remove_security_capability(&child_path);
-+            let file_info = get_file_info_by_handle(h).map_err(win_err_to_linux)?;
-+            refuse_a_symlink(is_symlink(file_info.FileAttributes)).map_err(win_err_to_linux)?;
-+            if truncate {
-+                set_file_size_by_handle(h, 0).map_err(win_err_to_linux)?;
-+            }
-+
-+            if linux_complete && truncate {
-+                drop_capabilities_for_a_truncate(&child_path);
-+                if kill_priv && let Ok((_, _, Some(mode))) = read_override_stat(&child_path) {
-+                    let new_mode = clear_suid_sgid(mode);
-+                    if new_mode != mode
-+                        && let Err(e) = write_override_stat(&child_path, None, Some(new_mode))
-+                    {
-+                        error!("clear suid/sgid for {}: {e}", child_path.display());
-+                    }
-+                }
-             }
- 
 -            // An existing name may be a symlink, in which case `h` refers to
 -            // its target while the entry must describe the link itself.
--            self.do_lookup(&ctx, parent, name)?
-+            self.entry_from_handle(&ctx, parent, &parent_data, &child_path, h, None)?
-         };
-         mem::forget(guard);
- 
-@@ -3292,7 +3344,7 @@ impl FileSystem for PassthroughFs {
- mod tests {
-     use std::env;
+             let mut entry = self.do_lookup(&ctx, parent, name)?;
+             if linux_complete && (flags as i32 & LINUX_O_TRUNC) != 0 && kill_priv {
+                 let data = self.inode_data(entry.inode)?;
+@@ -3704,7 +3732,7 @@ mod tests {
      use std::ffi::CString;
+     use std::io::{Read, Write};
+     use std::os::windows::fs::FileExt;
 -    use std::os::windows::fs::symlink_file;
 +    use std::os::windows::fs::{symlink_dir, symlink_file};
      use std::process;
  
      use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
-@@ -3801,4 +3853,417 @@ mod tests {
- 
-         a_change_lands_on_the_link(&fs, link, &share.root.join("sub").join("inside.txt"));
+@@ -5421,4 +5449,346 @@ mod tests {
+             xattrs.len() - 1
+         );
      }
 +
 +    fn eloop() -> io::Error {
@@ -583,77 +569,6 @@ index baf07965..8d6fb145 100644
 +        let fs = share.served();
 +
 +        a_symlink_is_not_opened(&fs, c"link", &share.root.join("sub").join("inside.txt"));
-+    }
-+
-+    /// Give `sub/inside.txt` `stat` as its owner and mode, and a capability.
-+    fn give_inside_an_owner_and_a_capability(share: &Share, stat: &[u8]) -> PathBuf {
-+        let path = share.root.join("sub").join("inside.txt");
-+        fs::write(ads_stream_path(&path, OVERRIDE_STAT_STREAM), stat).unwrap();
-+        fs::write(ads_stream_path(&path, SECURITY_CAPABILITY_STREAM), b"cap").unwrap();
-+        path
-+    }
-+
-+    fn its_capability_is_gone(path: &Path) {
-+        let read = fs::read(ads_stream_path(path, SECURITY_CAPABILITY_STREAM));
-+        assert_eq!(
-+            read.map_err(|e| e.kind()),
-+            Err(io::ErrorKind::NotFound),
-+            "a truncate drops a capability"
-+        );
-+    }
-+
-+    /// Create `sub/inside.txt` over itself with O_TRUNC, the file holding `stat` as its owner
-+    /// and mode and a capability, and return the entry the create answered after releasing
-+    /// its handle.
-+    fn create_over_inside(
-+        share: &Share,
-+        fs: &PassthroughFs,
-+        stat: &[u8],
-+        kill_priv: bool,
-+    ) -> Entry {
-+        let path = give_inside_an_owner_and_a_capability(share, stat);
-+        let sub = fs.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
-+        let (entry, handle, _) = fs
-+            .create(
-+                CTX,
-+                sub,
-+                c"inside.txt",
-+                0o644,
-+                kill_priv,
-+                (libc::O_RDWR | LINUX_O_TRUNC) as u32,
-+                0,
-+                Extensions::default(),
-+            )
-+            .unwrap();
-+        fs.release(CTX, entry.inode, 0, handle.unwrap(), false, false, None)
-+            .unwrap();
-+        assert_eq!(fs::read(&path).unwrap(), b"");
-+        its_capability_is_gone(&path);
-+        entry
-+    }
-+
-+    #[test]
-+    fn a_create_over_a_file_empties_it_and_keeps_its_owner_and_mode() {
-+        let share = Share::new("create-truncate");
-+        let fs = share.served();
-+
-+        let entry = create_over_inside(&share, &fs, b"1000:1000:0104755", false);
-+
-+        let attr = entry.attr;
-+        assert_eq!(
-+            (attr.st_uid, attr.st_gid, attr.st_mode, attr.st_size),
-+            (1000, 1000, 0o104755, 0)
-+        );
-+    }
-+
-+    #[test]
-+    fn a_create_over_a_file_that_kills_privileges_drops_setuid() {
-+        let share = Share::new("create-killpriv");
-+        let fs = share.served();
-+
-+        let entry = create_over_inside(&share, &fs, b"1000:1000:0104755", true);
-+
-+        assert_eq!(entry.attr.st_mode, 0o100755);
 +    }
 +
 +    /// Make an NT symlink at `link` naming the directory `target`, as `mklink /D` does. Making

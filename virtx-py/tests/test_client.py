@@ -44,7 +44,7 @@ def test_an_image_is_named_by_its_spelling() -> None:
     assert virtx.image_name("sha256:0") == virtx.ImageTag("sha256:0")
 
 
-def test_a_mount_source_keeps_its_credentials_out_of_its_repr() -> None:
+def test_a_remote_source_keeps_its_credentials_out_of_its_repr() -> None:
     source = virtx.GdriveSource("id", "secret", "token")
     assert source.to_dict() == {
         "type": "gdrive",
@@ -53,7 +53,32 @@ def test_a_mount_source_keeps_its_credentials_out_of_its_repr() -> None:
         "refresh_token": "token",
     }
     assert "secret" not in repr(source) and "token" not in repr(source)
-    assert "client_secret" not in virtx.OnedriveSource("id", "token").to_dict()
+    assert virtx.GdriveSource.source_type is virtx.SourceType.GDRIVE
+
+
+def test_a_notion_source_keeps_its_credentials_out_of_its_repr() -> None:
+    source = virtx.NotionSource("secret_n")
+    assert source.to_dict() == {"type": "notion", "api_key": "secret_n"}
+    assert "secret_n" not in repr(source)
+    assert virtx.NotionSource.source_type is virtx.SourceType.NOTION
+
+
+def test_an_onedrive_source_keeps_its_credentials_out_of_its_repr() -> None:
+    public_source = virtx.OnedriveSource("cid", "rtok")
+    confidential_source = virtx.OnedriveSource("cid", "rtok", "csec")
+    expected = {
+        "type": "onedrive",
+        "client_id": "cid",
+        "refresh_token": "rtok",
+    }
+    assert public_source.to_dict() == expected
+    assert confidential_source.to_dict() == {**expected, "client_secret": "csec"}
+    for source in (public_source, confidential_source):
+        rendered = repr(source)
+        assert "cid" in rendered
+        assert "rtok" not in rendered
+        assert "csec" not in rendered
+    assert virtx.OnedriveSource.source_type is virtx.SourceType.ONEDRIVE
 
 
 def test_a_streamed_event_reads_back() -> None:

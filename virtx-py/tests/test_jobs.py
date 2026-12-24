@@ -1,9 +1,9 @@
-"""Images, volumes and their mounts, sandboxes, and the jobs of images and sandboxes,
+"""Images, volumes and their sources, sandboxes, and the jobs of images and sandboxes,
 against the fixture's ``virtx-stdio``, and its ``virtx-server-tcp`` where a port is forwarded."""
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -11,6 +11,7 @@ from conftest import ALPINE, alpine, tags, unique
 from virtx import (
     BearerAuth,
     Client,
+    EgressPolicy,
     ImageDownloadOutput,
     ImageJob,
     ImageJobEnd,
@@ -20,20 +21,21 @@ from virtx import (
     PortForwarder,
     PortSpec,
     Recipe,
+    Sandbox,
     SandboxJob,
     SandboxJobEnd,
     SandboxJobEndReason,
     SandboxJobKind,
     SandboxPort,
-    SandboxResources,
-    SandboxVolume,
+    SandboxState,
     Stderr,
     Stdout,
     VirtxError,
     Volume,
+    VolumeMount,
 )
 from virtx.image import image_job_entry
-from virtx.sandbox import sandbox_job_entry
+from virtx.sandbox import create_args, sandbox_job_entry
 
 
 async def test_a_volume_is_created_and_got(client: Client) -> None:
@@ -53,20 +55,27 @@ async def test_a_sandbox_runs_a_command_whose_log_ends_with_its_code(client: Cli
     sandbox = await client.create_sandbox(
         ALPINE,
         disk_gib=4,
-        volumes=[SandboxVolume(volume, "/data", readonly=True)],
+        volumes=[VolumeMount("/data", volume, readonly=True), VolumeMount("/scratch")],
         ports=[8000, PortSpec(5173, label="dev server")],
         abins=["index"],
     )
-    assert sandbox.running
+    assert sandbox.state is SandboxState.UP and sandbox.running
+    assert sandbox.tag == ALPINE and sandbox.image.startswith("sha256:")
+    sizes = (sandbox.vcpus, sandbox.memory_mib, sandbox.disk_gib)
+    assert all(isinstance(size, int) for size in sizes) and sandbox.disk_gib == 4
+    assert isinstance(sandbox.created_at, datetime)
+    assert sandbox.created_at.utcoffset() == timedelta(0)
     assert sandbox.abins == ["index"]
     assert [(p.port, p.label) for p in sandbox.ports] == [(8000, None), (5173, "dev server")]
-    assert SandboxVolume(volume, "/data").to_dict() == {
+    assert VolumeMount("/data", volume).to_dict() == {
         "volume": volume.name,
         "path": "/data",
         "readonly": False,
     }
+    assert VolumeMount("/scratch").to_dict() == {"path": "/scratch", "readonly": False}
     got = await client.get_sandbox(sandbox.id)
     assert got.id == sandbox.id and got.abins == ["index"]
+    assert got.created_at == sandbox.created_at
     # Over stdio each port's loopback address, made or asked for again.
     assert all(p.url is not None for p in sandbox.ports)
     assert got.ports == sandbox.ports
@@ -100,10 +109,15 @@ async def test_a_sandbox_runs_a_command_whose_log_ends_with_its_code(client: Cli
 
 
 async def test_a_sandbox_is_resized_and_its_disk_never_shrunk(client: Client) -> None:
-    await alpine(client)
-    sandbox = await client.create_sandbox(ALPINE, memory_mib=512, disk_gib=2)
+    digest = await alpine(client)
+    sandbox = await client.create_sandbox(digest, memory_mib=512, disk_gib=2)
+    assert sandbox.tag is None and sandbox.image == digest
     resized = await sandbox.resize(vcpus=2, disk_gib=3)
-    assert resized == SandboxResources(vcpus=2, memory_mib=512, disk_gib=3, up=False)
+    assert isinstance(resized, Sandbox) and resized.id == sandbox.id
+    assert (resized.vcpus, resized.memory_mib, resized.disk_gib) == (2, 512, 3)
+    assert resized.state is SandboxState.PARKED and resized.running
+    assert resized.created_at == sandbox.created_at
+    assert await client.get_sandbox(sandbox.id) == resized
     with pytest.raises(VirtxError) as refused:
         await sandbox.resize(disk_gib=1)
     assert refused.value.status == 400
@@ -186,6 +200,40 @@ async def test_a_process_past_its_timeout_ends_with_the_reason(client: Client) -
     assert log[-1] == SandboxJobEnd(137, SandboxJobEndReason.TIMEOUT)
     ended = await sleep.get()
     assert (ended.code, ended.reason) == (137, SandboxJobEndReason.TIMEOUT)
+    await sandbox.remove()
+
+
+def test_an_egress_policy_goes_as_its_rules_an_empty_one_too() -> None:
+    policy = EgressPolicy().allow("domain", "pypi.org").deny("cidr", "10.0.0.0/8")
+    assert create_args(ALPINE, egress_policy=policy)["egress_policy"] == {
+        "rules": [
+            {"effect": "allow", "target": {"domain": "pypi.org"}},
+            {"effect": "deny", "target": {"cidr": "10.0.0.0/8"}},
+        ]
+    }
+    assert create_args(ALPINE, egress_policy=EgressPolicy())["egress_policy"] == {"rules": []}
+    assert "egress_policy" not in create_args(ALPINE)
+
+
+async def test_an_egress_policy_without_a_network_is_refused(client: Client) -> None:
+    await alpine(client)
+    with pytest.raises(VirtxError) as refused:
+        await client.create_sandbox(ALPINE, network=False, egress_policy=EgressPolicy())
+    assert refused.value.status == 400
+
+
+async def test_a_process_runs_with_the_variables_and_in_the_directory_it_is_given(
+    client: Client,
+) -> None:
+    await alpine(client)
+    sandbox = await client.create_sandbox(ALPINE)
+    script = 'echo "$GREETING"; pwd'
+    job = await sandbox.exec(["sh", "-c", script], env={"GREETING": "hi"}, cwd="/work")
+    said = [entry.entry async for entry in job.log()]
+    assert said[:2] == [Stdout("hi"), Stdout("/work")]
+    with pytest.raises(VirtxError) as refused:
+        await sandbox.exec(["true"], env={"A=B": "1"})
+    assert refused.value.status == 400
     await sandbox.remove()
 
 

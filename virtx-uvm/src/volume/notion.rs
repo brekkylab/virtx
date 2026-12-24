@@ -790,7 +790,7 @@ impl Notion {
 
 /// Every mutating method keeps the trait's `ReadOnlyFilesystem` default, so a writer hears
 /// it on the write; there is no open to hear it on. Page/block writes are not exposed.
-/// What a mount serves, by path.
+/// What a source serves, by path.
 impl Notion {
     pub async fn forget(&self) {
         self.forget_kept()

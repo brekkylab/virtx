@@ -32,7 +32,7 @@ use virtx_core::{
     ImagePruneOutput, ImagePullArgs, ImagePushArgs, PackagePutArgs, PackageSandboxCreateArgs,
     PortSide, ProjectCreateArgs, ProjectListOutputItem, Role, SandboxCreateArgs, SandboxExecArgs,
     SandboxExecItem, SandboxPort, SandboxResizeArgs, SandboxSignalArgs, SandboxStdinArgs,
-    VolumeCreateArgs, VolumeListOutputItem, VolumeMountCreateArgs, VolumeMountListOutputItem,
+    VolumeCreateArgs, VolumeListOutputItem, VolumeSource, VolumeSourceCreateArgs,
 };
 use virtx_uvm::backend::Backing;
 use virtx_uvm::{
@@ -368,10 +368,10 @@ pub fn router() -> Router {
         .route("/images/prune", post(image_prune))
         .route("/volumes/", get(volume_list).post(volume_create))
         .route("/volumes/{name}", get(volume_get).delete(volume_remove))
-        .route("/volumes/{name}/mounts/", get(volume_mount_list))
+        .route("/volumes/{name}/sources/", get(volume_source_list))
         .route(
-            "/volumes/{name}/mounts/{*path}",
-            put(volume_mount_create).delete(volume_mount_remove),
+            "/volumes/{name}/sources/{*path}",
+            put(volume_source_create).delete(volume_source_remove),
         )
         .route("/volumes/{name}/files", any(volume_files))
         .route("/volumes/{name}/files/", any(volume_files))
@@ -684,6 +684,7 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
                         gpu_memory_mib: None,
                         network: true,
                         outward: None,
+                        egress_policy: None,
                     },
                     &mut report,
                 )
@@ -857,42 +858,41 @@ async fn volume_remove(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn volume_mount_list(
+async fn volume_source_list(
     Extension(home): Extension<Arc<Home>>,
     Segments(name): Segments<String>,
 ) -> Answer {
     let volume = home.volumes.open(&name)?;
     let listed: Vec<_> = volume
-        .mounts()
+        .sources()
         .iter()
-        .map(|mount| VolumeMountListOutputItem {
-            path: mount.path.clone(),
-            mount_type: mount.source.mount_type(),
+        .map(|source| VolumeSource {
+            path: source.path.clone(),
+            source_type: source.source.source_type(),
         })
         .collect();
     Ok(json(&listed))
 }
 
-async fn volume_mount_create(
+async fn volume_source_create(
     Extension(home): Extension<Arc<Home>>,
     Segments((name, path)): Segments<(String, String)>,
     Whole(request): Whole,
 ) -> Answer {
-    let args: VolumeMountCreateArgs = body(&request)?;
-    let mount_type = args.source.mount_type();
-    home.volumes.open(&name)?.mount(path.clone(), args.source)?;
-    let location = format!("/volumes/{name}/mounts/{path}");
-    Ok(created(
-        location,
-        &VolumeMountListOutputItem { path, mount_type },
-    ))
+    let args: VolumeSourceCreateArgs = body(&request)?;
+    let source_type = args.source.source_type();
+    home.volumes
+        .open(&name)?
+        .add_source(path.clone(), args.source)?;
+    let location = format!("/volumes/{name}/sources/{path}");
+    Ok(created(location, &VolumeSource { path, source_type }))
 }
 
-async fn volume_mount_remove(
+async fn volume_source_remove(
     Extension(home): Extension<Arc<Home>>,
     Segments((name, path)): Segments<(String, String)>,
 ) -> Answer {
-    home.volumes.open(&name)?.unmount(&path)?;
+    home.volumes.open(&name)?.remove_source(&path)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -984,8 +984,8 @@ async fn package_put(
     if !here {
         return Err(not_found("no image here is the package's: pull it first"));
     }
-    for asked in &args.sandbox.volumes {
-        home.volumes.open(&asked.volume)?;
+    for named in (args.sandbox.volumes.iter()).filter_map(|asked| asked.volume.as_ref()) {
+        home.volumes.open(named)?;
     }
     let project = home.project;
     let (package, made) = steady.put(&name, args, &home.vm, || {
@@ -1048,14 +1048,26 @@ async fn sandbox_get(
 
 /// `PATCH /sandboxes/{id}`: its vCPUs and memory from its VM's next boot on, its VM parked now
 /// if it is up and nothing uses it, and refused `409`, `in_use`, if something does; its disk
-/// grown, never shrunk, as its VM next boots, without parking it.
+/// grown, never shrunk, as its VM next boots, without parking it. Answered as `GET` answers it,
+/// with `up` ([`virtx_uvm::resize_answer`]).
 async fn sandbox_resize(
     Extension(home): Extension<Arc<Home>>,
     Segments(id): Segments<String>,
     Whole(request): Whole,
 ) -> Answer {
     let args: SandboxResizeArgs = body(&request)?;
-    Ok(json(&home.sandbox(&id)?.resize(&args).await?))
+    let (sandbox, ports) = {
+        let sandboxes = home.sandboxes.lock().unwrap();
+        let held = sandboxes
+            .get(&id)
+            .ok_or_else(|| not_found(format!("no sandbox here has the id {id}")))?;
+        (Arc::clone(&held.sandbox), held.ports.clone())
+    };
+    let resized = sandbox.resize(&args).await?;
+    Ok(json(&virtx_uvm::resize_answer(&virtx_core::Sandbox {
+        ports,
+        ..resized
+    })))
 }
 
 async fn sandbox_remove(
@@ -1114,8 +1126,7 @@ async fn sandbox_exec(
         return Err(invalid("cmd: an exec names a command"));
     }
     let sandbox = home.sandbox(&id)?;
-    let timeout = args.timeout_ms.map(Duration::from_millis);
-    let job = sandbox.exec(args.cmd, args.stdin, timeout).await?;
+    let job = sandbox.exec(args).await?;
     let answered = job.get();
     let location = format!("/sandboxes/{id}/jobs/{}", answered.id);
     if !accepts_event_stream(&headers) {
@@ -1432,8 +1443,8 @@ impl From<VolumeError> for Refused {
             | VolumeError::InvalidPath(_)
             | VolumeError::Refused(_)
             | VolumeError::Source(_) => invalid(e),
-            VolumeError::Unknown(_) | VolumeError::NoMount { .. } => not_found(e),
-            VolumeError::AlreadyExists(_) | VolumeError::MountExists(_) => {
+            VolumeError::Unknown(_) | VolumeError::NoSource { .. } => not_found(e),
+            VolumeError::AlreadyExists(_) | VolumeError::SourceExists(_) => {
                 refused(StatusCode::CONFLICT, "exists", e)
             }
             VolumeError::InUse(_) => refused(StatusCode::CONFLICT, "in_use", e),

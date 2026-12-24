@@ -37,7 +37,7 @@ use virtx_core::{
     PackageSandboxCreateArgs, ProjectCreateArgs, ProjectListOutputItem,
     ProjectMemberListOutputItem, ProjectMemberSetArgs, Role, SandboxCreateArgs, SandboxExecArgs,
     SandboxExecItem, SandboxResizeArgs, SandboxSignalArgs, SandboxStdinArgs, Step,
-    VolumeCreateArgs, VolumeListOutputItem, VolumeMountCreateArgs, VolumeMountListOutputItem,
+    VolumeCreateArgs, VolumeListOutputItem, VolumeSource, VolumeSourceCreateArgs,
 };
 use virtx_uvm::backend::{Backing, Refusal, Stored, TagError};
 use virtx_uvm::{
@@ -842,10 +842,10 @@ pub fn router() -> Router {
         .route("/images/prune", post(image_prune))
         .route("/volumes/", get(volume_list).post(volume_create))
         .route("/volumes/{name}", get(volume_get).delete(volume_remove))
-        .route("/volumes/{name}/mounts/", get(volume_mount_list))
+        .route("/volumes/{name}/sources/", get(volume_source_list))
         .route(
-            "/volumes/{name}/mounts/{*path}",
-            put(volume_mount_create).delete(volume_mount_remove),
+            "/volumes/{name}/sources/{*path}",
+            put(volume_source_create).delete(volume_source_remove),
         )
         .route("/volumes/{name}/files", any(volume_files))
         .route("/volumes/{name}/files/", any(volume_files))
@@ -1291,6 +1291,7 @@ const BUILD_MACHINE: MachineSpec = MachineSpec {
     gpu_memory_mib: None,
     network: true,
     outward: None,
+    egress_policy: None,
 };
 
 async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whole) -> Answer {
@@ -1597,45 +1598,44 @@ async fn take(home: &Home, name: &str) -> Result<Option<virtx_uvm::backend::Held
     }
 }
 
-async fn volume_mount_list(
+async fn volume_source_list(
     Extension(home): Extension<Arc<Home>>,
     Segments(name): Segments<String>,
 ) -> Answer {
     bring_up(&home, &name).await?;
     let volume = home.volumes.open(&name)?;
     let listed: Vec<_> = volume
-        .mounts()
+        .sources()
         .iter()
-        .map(|mount| VolumeMountListOutputItem {
-            path: mount.path.clone(),
-            mount_type: mount.source.mount_type(),
+        .map(|source| VolumeSource {
+            path: source.path.clone(),
+            source_type: source.source.source_type(),
         })
         .collect();
     Ok(json(&listed))
 }
 
-async fn volume_mount_create(
+async fn volume_source_create(
     Extension(home): Extension<Arc<Home>>,
     Segments((name, path)): Segments<(String, String)>,
     Whole(request): Whole,
 ) -> Answer {
-    let args: VolumeMountCreateArgs = body(&request)?;
-    let mount_type = args.source.mount_type();
+    let args: VolumeSourceCreateArgs = body(&request)?;
+    let source_type = args.source.source_type();
     let _taken = take(&home, &name).await?;
-    home.volumes.open(&name)?.mount(path.clone(), args.source)?;
-    let location = format!("/volumes/{name}/mounts/{path}");
-    Ok(created(
-        location,
-        &VolumeMountListOutputItem { path, mount_type },
-    ))
+    home.volumes
+        .open(&name)?
+        .add_source(path.clone(), args.source)?;
+    let location = format!("/volumes/{name}/sources/{path}");
+    Ok(created(location, &VolumeSource { path, source_type }))
 }
 
-async fn volume_mount_remove(
+async fn volume_source_remove(
     Extension(home): Extension<Arc<Home>>,
     Segments((name, path)): Segments<(String, String)>,
 ) -> Answer {
     let _taken = take(&home, &name).await?;
-    home.volumes.open(&name)?.unmount(&path)?;
+    home.volumes.open(&name)?.remove_source(&path)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1724,7 +1724,8 @@ async fn sandbox_resize(
             return Err(forbidden("past the largest its grant may resize it to"));
         }
     }
-    Ok(json(&home.sandbox(&id)?.resize(&args).await?))
+    let resized = home.sandbox(&id)?.resize(&args).await?;
+    Ok(json(&virtx_uvm::resize_answer(&resized)))
 }
 
 async fn sandbox_remove(
@@ -1782,8 +1783,7 @@ async fn sandbox_exec(
         return Err(invalid("cmd: an exec names a command"));
     }
     let sandbox = home.sandbox(&id)?;
-    let timeout = args.timeout_ms.map(Duration::from_millis);
-    let job = sandbox.exec(args.cmd, args.stdin, timeout).await?;
+    let job = sandbox.exec(args).await?;
     let answered = job.get();
     let location = format!("/sandboxes/{id}/jobs/{}", answered.id);
     if !accepts_event_stream(&headers) {
@@ -1918,9 +1918,9 @@ async fn package_put(
             }
         }
     }
-    for asked in &args.sandbox.volumes {
-        bring_up(&home, &asked.volume).await?;
-        home.volumes.open(&asked.volume)?;
+    for named in (args.sandbox.volumes.iter()).filter_map(|asked| asked.volume.as_ref()) {
+        bring_up(&home, named).await?;
+        home.volumes.open(named)?;
     }
     let (packages, images, vm, project) = (
         home.packages.clone(),
@@ -2266,8 +2266,8 @@ impl From<VolumeError> for Refused {
             | VolumeError::InvalidPath(_)
             | VolumeError::Refused(_)
             | VolumeError::Source(_) => invalid(e),
-            VolumeError::Unknown(_) | VolumeError::NoMount { .. } => not_found(e),
-            VolumeError::AlreadyExists(_) | VolumeError::MountExists(_) => {
+            VolumeError::Unknown(_) | VolumeError::NoSource { .. } => not_found(e),
+            VolumeError::AlreadyExists(_) | VolumeError::SourceExists(_) => {
                 refused(StatusCode::CONFLICT, "exists", e)
             }
             VolumeError::InUse(_) => refused(StatusCode::CONFLICT, "in_use", e),

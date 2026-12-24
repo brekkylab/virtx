@@ -85,7 +85,7 @@ describe('against virtx-stdio', () => {
     await assert.rejects(sandbox.readFile(''), { status: 404 })
   })
 
-  test('a volume carries its client to its files and mounts', async () => {
+  test('a volume carries its client to its files and sources', async () => {
     const name = unique('carried')
     const volume = await client.createVolume(name)
     assert.ok(volume instanceof virtx.Volume && volume instanceof virtx.Files)
@@ -102,11 +102,11 @@ describe('against virtx-stdio', () => {
       'dir',
     ])
 
-    const mount = await volume.mount('notion', { type: 'notion', apiKey: 'k' })
-    assert.deepEqual(mount, { path: 'notion', mountType: 'notion' })
-    assert.deepEqual(await (await client.getVolume(name)).mounts(), [mount])
-    await volume.unmount('notion')
-    assert.deepEqual(await (await client.getVolume(name)).mounts(), [])
+    const source = await volume.addSource('notion', { type: 'notion', apiKey: 'k' })
+    assert.deepEqual(source, { path: 'notion', sourceType: 'notion' })
+    assert.deepEqual(await (await client.getVolume(name)).sources(), [source])
+    await volume.removeSource('notion')
+    assert.deepEqual(await (await client.getVolume(name)).sources(), [])
 
     const got = await client.getVolume(name)
     assert.ok((await client.listVolume()).some((v) => v.name === name))

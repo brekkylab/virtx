@@ -31,45 +31,45 @@ runtime of its own, since libkrun calls in from its own threads.
 When upstream has a virtio-fs device an embedder serves itself.
 Nothing upstream does, so this stays until it is taken there.
 ---
- src/devices/src/virtio/fs/device.rs    |   9 +
+ src/devices/src/virtio/fs/device.rs    |  17 +-
  src/devices/src/virtio/fs/external.rs  | 328 +++++++++++++++++++++++++
  src/devices/src/virtio/fs/mod.rs       |   2 +
- src/devices/src/virtio/fs/worker.rs    |  21 +-
+ src/devices/src/virtio/fs/worker.rs    |  10 +
  src/libkrun/src/api/device_builders.rs |   9 +
  src/libkrun/src/api/mod.rs             |   2 +
- 6 files changed, 367 insertions(+), 4 deletions(-)
+ 6 files changed, 364 insertions(+), 4 deletions(-)
  create mode 100644 src/devices/src/virtio/fs/external.rs
 
 diff --git a/src/devices/src/virtio/fs/device.rs b/src/devices/src/virtio/fs/device.rs
-index 2275c058..24cbf044 100644
+index 75720dd2..0d085cbc 100644
 --- a/src/devices/src/virtio/fs/device.rs
 +++ b/src/devices/src/virtio/fs/device.rs
-@@ -19,6 +19,7 @@ use super::super::{
-     VirtioShmRegion,
- };
+@@ -22,6 +22,7 @@ use super::super::{
  use super::ExportTable;
-+use super::ExternalFs;
- use super::passthrough;
- use super::virtual_entry::VirtualDirEntry;
- use super::worker::FsWorker;
-@@ -58,6 +59,7 @@ pub struct Fs {
+ use super::augment_fs::AugmentFs;
+ use super::descriptor_utils::{Reader, Writer};
++use super::external::{External, ExternalFs};
+ use super::inode_alloc::InodeAllocator;
+ use super::null_fs::NullFs;
+ use super::passthrough::{self, PassthroughFs};
+@@ -139,6 +140,7 @@ pub struct Fs {
      passthrough_cfg: Option<passthrough::Config>,
      read_only: bool,
      virtual_entries: Vec<VirtualDirEntry<'static>>,
 +    external: Option<Arc<dyn ExternalFs>>,
      worker_thread: Option<JoinHandle<()>>,
      worker_stopfd: EventFd,
-     exit_code: Arc<AtomicI32>,
-@@ -99,6 +101,7 @@ impl Fs {
+     exit_code: Option<Arc<AtomicI32>>,
+@@ -182,6 +184,7 @@ impl Fs {
              passthrough_cfg: fs_cfg,
              read_only,
              virtual_entries,
 +            external: None,
              worker_thread: None,
              worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
-             exit_code,
-@@ -212,6 +215,11 @@ impl Fs {
-         cfg.export_fsid
+             exit_code: None,
+@@ -312,6 +315,11 @@ impl Fs {
+         Some(cfg.export_fsid)
      }
  
 +    /// Serve `fs` instead of a host directory.
@@ -80,14 +80,36 @@ index 2275c058..24cbf044 100644
      pub fn add_virtual_entry(&mut self, entry: VirtualDirEntry<'static>) {
          self.virtual_entries.push(entry);
      }
-@@ -306,6 +314,7 @@ impl VirtioDevice for Fs {
-             self.passthrough_cfg.clone(),
-             self.read_only,
-             virtual_entries,
-+            self.external.clone(),
-             self.worker_stopfd.try_clone().unwrap(),
-             self.exit_code.clone(),
-             #[cfg(target_os = "macos")]
+@@ -417,8 +425,9 @@ impl VirtioDevice for Fs {
+ 
+         let inode_alloc = Arc::new(InodeAllocator::new());
+         let virtual_entries = self.virtual_entries.clone();
+-        let server = match &self.passthrough_cfg {
+-            Some(cfg) if self.read_only => {
++        let server = match (&self.external, &self.passthrough_cfg) {
++            (Some(fs), _) => FsServer::External(Server::new(External(fs.clone()))),
++            (None, Some(cfg)) if self.read_only => {
+                 let inner =
+                     PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
+                         error!("virtio_fs: failed to create passthrough fs: {e}");
+@@ -431,7 +440,7 @@ impl VirtioDevice for Fs {
+                     self.exit_code.clone(),
+                 )))
+             }
+-            Some(cfg) => {
++            (None, Some(cfg)) => {
+                 let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
+                     error!("virtio_fs: failed to create passthrough fs: {e}");
+                     ActivateError::BadActivate
+@@ -443,7 +452,7 @@ impl VirtioDevice for Fs {
+                     self.exit_code.clone(),
+                 )))
+             }
+-            None => FsServer::Null(Server::new(AugmentFs::new(
++            (None, None) => FsServer::Null(Server::new(AugmentFs::new(
+                 NullFs,
+                 &inode_alloc,
+                 virtual_entries,
 diff --git a/src/devices/src/virtio/fs/external.rs b/src/devices/src/virtio/fs/external.rs
 new file mode 100644
 index 00000000..45780dae
@@ -423,17 +445,18 @@ index 00000000..45780dae
 +
 +const _: () = assert!(fuse::ROOT_ID == 1);
 diff --git a/src/devices/src/virtio/fs/mod.rs b/src/devices/src/virtio/fs/mod.rs
-index d935e9bf..c1da00ec 100644
+index bac6fa3e..1a8be4a3 100644
 --- a/src/devices/src/virtio/fs/mod.rs
 +++ b/src/devices/src/virtio/fs/mod.rs
-@@ -1,5 +1,6 @@
+@@ -7,6 +7,7 @@
+ 
  mod augment_fs;
  mod device;
 +mod external;
  #[allow(dead_code)]
  mod filesystem;
  pub mod fuse;
-@@ -36,6 +37,7 @@ use super::descriptor_utils;
+@@ -43,6 +44,7 @@ use super::descriptor_utils;
  
  pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
  pub use self::device::Fs;
@@ -442,18 +465,18 @@ index d935e9bf..c1da00ec 100644
  
  /// Guest file-data caching policy for a host-backed virtio-fs filesystem.
 diff --git a/src/devices/src/virtio/fs/worker.rs b/src/devices/src/virtio/fs/worker.rs
-index efdb4648..ba15fcaa 100644
+index dab522f6..302b7c8e 100644
 --- a/src/devices/src/virtio/fs/worker.rs
 +++ b/src/devices/src/virtio/fs/worker.rs
-@@ -20,6 +20,7 @@ use super::super::{FsError, Queue};
+@@ -17,6 +17,7 @@ use vm_memory::GuestMemoryMmap;
+ use super::super::{FsError, Queue};
  use super::augment_fs::AugmentFs;
- use super::defs::{HPQ_INDEX, REQ_INDEX};
  use super::descriptor_utils::{Reader, Writer};
-+use super::external::{External, ExternalFs};
- use super::inode_alloc::InodeAllocator;
++use super::external::External;
  use super::null_fs::NullFs;
- use super::passthrough::{self, PassthroughFs};
-@@ -32,6 +33,7 @@ enum FsServer {
+ use super::passthrough::PassthroughFs;
+ use super::read_only::PassthroughFsRo;
+@@ -27,6 +28,7 @@ pub(super) enum FsServer {
      ReadWrite(Server<AugmentFs<PassthroughFs>>),
      ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
      Null(Server<AugmentFs<NullFs>>),
@@ -461,7 +484,7 @@ index efdb4648..ba15fcaa 100644
  }
  
  impl FsServer {
-@@ -72,6 +74,15 @@ impl FsServer {
+@@ -63,6 +65,14 @@ impl FsServer {
                  #[cfg(target_os = "macos")]
                  map_sender,
              ),
@@ -470,54 +493,17 @@ index efdb4648..ba15fcaa 100644
 +                w,
 +                allow_idmap,
 +                shm_region,
-+                exit_code,
 +                #[cfg(target_os = "macos")]
 +                map_sender,
 +            ),
          }
      }
  }
-@@ -102,13 +113,15 @@ impl FsWorker {
-         passthrough_cfg: Option<passthrough::Config>,
-         read_only: bool,
-         virtual_entries: Vec<VirtualDirEntry<'static>>,
-+        external: Option<Arc<dyn ExternalFs>>,
-         stop_fd: EventFd,
-         exit_code: Arc<AtomicI32>,
-         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
-     ) -> Result<Self, io::Error> {
-         let inode_alloc = Arc::new(InodeAllocator::new());
--        let server = match passthrough_cfg {
--            Some(cfg) if read_only => {
-+        let server = match (external, passthrough_cfg) {
-+            (Some(fs), _) => FsServer::External(Server::new(External(fs))),
-+            (None, Some(cfg)) if read_only => {
-                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
-                 FsServer::ReadOnly(Server::new(AugmentFs::new(
-                     inner,
-@@ -116,7 +129,7 @@ impl FsWorker {
-                     virtual_entries,
-                 )))
-             }
--            Some(cfg) => {
-+            (None, Some(cfg)) => {
-                 let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
-                 FsServer::ReadWrite(Server::new(AugmentFs::new(
-                     inner,
-@@ -124,7 +137,7 @@ impl FsWorker {
-                     virtual_entries,
-                 )))
-             }
--            None => FsServer::Null(Server::new(AugmentFs::new(
-+            (None, None) => FsServer::Null(Server::new(AugmentFs::new(
-                 NullFs,
-                 &inode_alloc,
-                 virtual_entries,
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index 47d826d0..aeedce22 100644
+index 27e8e403..291a1cdd 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
-@@ -37,6 +37,8 @@ use devices::virtio::balloon::FreePageReportingMode;
+@@ -38,6 +38,8 @@ use devices::virtio::balloon::FreePageReportingMode;
  #[cfg(feature = "blk")]
  use devices::virtio::block::{DiskFormat, SyncMode};
  #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -526,30 +512,30 @@ index 47d826d0..aeedce22 100644
  use devices::virtio::fs::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent};
  #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
  pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
-@@ -771,6 +773,13 @@ impl<'a> FsDevice<'a> {
+@@ -858,6 +860,13 @@ impl<'vmm> FsDevice<'vmm> {
  
  #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
- impl<'a> FsDevice<'a> {
+ impl<'vmm> FsDevice<'vmm> {
 +    /// A read-only virtiofs device serving `fs` rather than a host directory.
-+    pub fn new_external(tag: &str, fs: Arc<dyn ExternalFs>) -> Result<Self, VmmError> {
++    pub fn new_external(tag: &str, fs: Arc<dyn ExternalFs>) -> Result<Self, ConfigurationError> {
 +        let device = Self::new_inner(tag, None, true)?;
 +        device.inner.lock().unwrap().set_external(fs);
 +        Ok(device)
 +    }
 +
-     fn new_inner(tag: &str, host_path: Option<String>, read_only: bool) -> Result<Self, VmmError> {
-         let exit_code = Arc::new(AtomicI32::new(i32::MAX));
-         let fs = devices::virtio::Fs::new(
+     fn new_inner(
+         tag: &str,
+         host_path: Option<PathBuf>,
 diff --git a/src/libkrun/src/api/mod.rs b/src/libkrun/src/api/mod.rs
-index 9d7c3fc8..70c88a90 100644
+index 817273ca..e2dd4407 100644
 --- a/src/libkrun/src/api/mod.rs
 +++ b/src/libkrun/src/api/mod.rs
-@@ -64,6 +64,8 @@ pub use devices::virtio::CrossDomainChannel;
+@@ -58,6 +58,8 @@ pub use devices::virtio::CrossDomainChannel;
  pub use devices::virtio::balloon::FreePageReportingMode;
  #[cfg(feature = "blk")]
  pub use devices::virtio::block::{DiskFormat, SyncMode};
 +#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 +pub use devices::virtio::fs::{ExternalAttr, ExternalEntry, ExternalFs};
- pub use error::VmmError;
- pub use logging::{LogLevel, LogOptions, LogStyle, init_log};
- pub use payload::{KernelFormat, Payload};
+ #[cfg(feature = "ffi")]
+ pub use error::LogError;
+ pub use error::{

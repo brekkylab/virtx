@@ -53,6 +53,49 @@ class SandboxPort:
         return cls(value["port"], value.get("url"), value.get("label"), value.get("on", "sandbox"))
 
 
+EgressTarget = Literal["host", "domain", "ip", "cidr"]
+"""What an ``EgressRule`` matches: one ``host`` by name, a ``domain`` and every name under it, an
+``ip`` address, or every address in a ``cidr`` block, such as ``203.0.113.0/24``."""
+
+
+@dataclass(frozen=True)
+class EgressRule:
+    """One rule of an ``EgressPolicy``: whether flows to ``value``, a ``target`` of its kind, are
+    allowed or denied."""
+
+    effect: Literal["allow", "deny"]
+    target: EgressTarget
+    value: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """As the wire has it."""
+        return {"effect": self.effect, "target": {self.target: self.value}}
+
+
+@dataclass(frozen=True)
+class EgressPolicy:
+    """Which flows to the internet a sandbox's processes may open, held at its VM's gateway, as
+    ``create_sandbox`` takes it. With one, its network is default-deny: a flow goes only where an
+    allow rule matches and no deny rule does, and an empty policy denies everything. A name
+    resolves only where an allowed ``host`` or ``domain`` covers it, and an address it resolved
+    to is reached; a bare address only where an allowed ``ip`` or ``cidr`` covers it.
+    ``EgressPolicy().allow("domain", "pypi.org").deny("host", "upload.pypi.org")``."""
+
+    rules: tuple[EgressRule, ...] = ()
+
+    def allow(self, target: EgressTarget, value: str) -> EgressPolicy:
+        """This policy, flows to ``value`` allowed as well."""
+        return EgressPolicy((*self.rules, EgressRule("allow", target, value)))
+
+    def deny(self, target: EgressTarget, value: str) -> EgressPolicy:
+        """This policy, flows to ``value`` denied as well, over any rule that allows them."""
+        return EgressPolicy((*self.rules, EgressRule("deny", target, value)))
+
+    def to_dict(self) -> dict[str, Any]:
+        """As the wire has it."""
+        return {"rules": [rule.to_dict() for rule in self.rules]}
+
+
 @dataclass(frozen=True)
 class PortSpec:
     """A sandbox's port to make it with, as ``create_sandbox`` takes it: its number, what it is
@@ -80,32 +123,21 @@ class PortSpec:
 
 
 @dataclass(frozen=True)
-class SandboxVolume:
-    """A volume, a ``Volume`` or its name, mounted at ``path`` in a sandbox."""
+class VolumeMount:
+    """Where a volume is mounted in a sandbox, ``path``, and which: a ``Volume`` or its name.
+    Without one it is an anonymous volume: a directory of the sandbox's own disk, outside the
+    overlay that is its root, which starts empty and goes with the sandbox."""
 
-    volume: str | Volume
     path: str
+    volume: str | Volume | None = None
     readonly: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """As the wire has it."""
+        if self.volume is None:
+            return {"path": self.path, "readonly": self.readonly}
         volume = self.volume.name if isinstance(self.volume, Volume) else self.volume
         return {"volume": volume, "path": self.path, "readonly": self.readonly}
-
-
-@dataclass(frozen=True)
-class SandboxResources:
-    """A sandbox's size as ``Sandbox.resize`` answers it: what its VM boots with from its next
-    boot on, and whether its VM is ``up`` now, the size it booted with until it boots again."""
-
-    vcpus: int
-    memory_mib: int
-    disk_gib: int
-    up: bool
-
-    @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> SandboxResources:
-        return cls(value["vcpus"], value["memory_mib"], value["disk_gib"], value["up"])
 
 
 def create_args(
@@ -119,8 +151,9 @@ def create_args(
     disk_gib: int | None = None,
     gpu: bool | None = None,
     gpu_memory_mib: int | None = None,
-    volumes: Iterable[SandboxVolume | Mapping[str, Any]] = (),
+    volumes: Iterable[VolumeMount | Mapping[str, Any]] = (),
     abins: Iterable[str] = (),
+    egress_policy: EgressPolicy | None = None,
 ) -> dict[str, Any]:
     """What making a sandbox takes, as the wire has it, without the members left out."""
     request = {
@@ -133,10 +166,25 @@ def create_args(
         "disk_gib": disk_gib,
         "gpu": gpu,
         "gpu_memory_mib": gpu_memory_mib,
-        "volumes": [v.to_dict() if isinstance(v, SandboxVolume) else dict(v) for v in volumes],
+        "volumes": [v.to_dict() if isinstance(v, VolumeMount) else dict(v) for v in volumes],
         "abins": list(abins),
+        "egress_policy": egress_policy.to_dict() if egress_policy is not None else None,
     }
     return {key: value for key, value in request.items() if value is not None}
+
+
+class SandboxState(str, Enum):
+    """Where a sandbox's VM is."""
+
+    UP = "up"
+    """Its VM runs."""
+
+    PARKED = "parked"
+    """Its VM was stopped while nothing used the sandbox, and boots again for the next job or
+    request to its files."""
+
+    EXITED = "exited"
+    """Its VM ended on its own, or with the sandbox: nothing boots it again."""
 
 
 @dataclass(frozen=True)
@@ -156,6 +204,29 @@ class Sandbox(Files):
     """The digest of the image it booted, as ``algorithm:hex``."""
 
     running: bool
+    """Whether it takes processes: ``False`` once its VM has exited, as ``state`` is
+    ``EXITED``."""
+
+    state: SandboxState
+    """Where its VM is, as it was answered: from an older server that says only ``running``,
+    ``UP`` or ``EXITED`` by it."""
+
+    tag: str | None = None
+    """The tag it was made by, spelled as it was asked for, as the tag was then, which may point
+    at another image since; ``None`` for one made by digest, and from an older server."""
+
+    vcpus: int | None = None
+    """How many vCPUs its VM boots with, from its next boot on; ``None`` from an older server."""
+
+    memory_mib: int | None = None
+    """Memory its VM boots with, in MiB, from its next boot on; ``None`` from an older server."""
+
+    disk_gib: int | None = None
+    """How much it may write over its image, in GiB, as large as its VM next boots with;
+    ``None`` from an older server."""
+
+    created_at: datetime | None = None
+    """When the server made it, in UTC; ``None`` from an older server."""
 
     ports: list[SandboxPort] = field(default_factory=list)
     """Its ports, on either side."""
@@ -175,9 +246,15 @@ class Sandbox(Files):
             value.get("name"),
             value["image"],
             value["running"],
-            [SandboxPort.from_dict(port) for port in value.get("ports", ())],
-            list(value.get("abins", ())),
-            value.get("error"),
+            SandboxState(value["state"]),
+            tag=value.get("tag"),
+            vcpus=value.get("vcpus"),
+            memory_mib=value.get("memory_mib"),
+            disk_gib=value.get("disk_gib"),
+            created_at=_time(value.get("created_at")),
+            ports=[SandboxPort.from_dict(port) for port in value.get("ports", ())],
+            abins=list(value.get("abins", ())),
+            error=value.get("error"),
         )
 
     @property
@@ -185,15 +262,31 @@ class Sandbox(Files):
         return {"sandbox": self.id}
 
     def exec(
-        self, cmd: Iterable[str], *, stdin: bool = False, timeout_ms: int | None = None
+        self,
+        cmd: Iterable[str],
+        *,
+        stdin: bool = False,
+        timeout_ms: int | None = None,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
     ) -> StartedJob[SandboxJob, SandboxJobEntry]:
         """Run ``cmd`` in it, its stdin open for ``SandboxJob.write_stdin`` if ``stdin``, killed
-        after ``timeout_ms`` if one is given. Awaited, the job; iterated, its output and how it
-        ended, as ``SandboxJob.log``'s; ``complete``, its exit code, as
+        after ``timeout_ms`` if one is given, with the variables ``env`` sets on top of the
+        sandbox's environment, in ``cwd`` if one is given, made first where it is not there. A
+        variable's name that is empty or holds ``=`` or NUL, a value that holds NUL, and a
+        ``cwd`` that is empty or holds NUL are refused. Awaited, the job; iterated, its output and
+        how it ended, as ``SandboxJob.log``'s; ``complete``, its exit code, as
         ``SandboxJob.complete``'s. Sent when first awaited, iterated or completed, whatever else
         is awaited before: iterated first, the job is started and its log read as one request,
         where the server answers so; awaited first, its log is a second request."""
-        request = args(sandbox=self.id, cmd=list(cmd), stdin=stdin or None, timeout_ms=timeout_ms)
+        request = args(
+            sandbox=self.id,
+            cmd=list(cmd),
+            stdin=stdin or None,
+            timeout_ms=timeout_ms,
+            env=dict(env) if env else None,
+            cwd=cwd,
+        )
 
         async def start() -> SandboxJob:
             output = await self.client._call("virtx_client_exec_sandbox", request)
@@ -226,17 +319,18 @@ class Sandbox(Files):
         vcpus: int | None = None,
         memory_mib: int | None = None,
         disk_gib: int | None = None,
-    ) -> SandboxResources:
+    ) -> Sandbox:
         """Resize it: its ``vcpus`` and ``memory_mib`` from its VM's next boot on, and its disk
         grown, never shrunk, to ``disk_gib`` as its VM next boots. A VM up and unused is stopped
         for its vCPUs or memory to change, and one in use is refused ``409``; its disk alone
-        stops nothing. What is left out stays as it is."""
+        stops nothing. What is left out stays as it is. Answers it as it is to be, with its
+        ``state`` now: one ``UP`` is the size it booted with until it boots again."""
         request = args(id=self.id, vcpus=vcpus, memory_mib=memory_mib, disk_gib=disk_gib)
         output = await self.client._call("virtx_client_resize_sandbox", request)
-        return SandboxResources.from_dict(output)
+        return Sandbox.from_dict(self.client, output)
 
     async def remove(self) -> None:
-        """Stop it, end its jobs, and forget it, with everything it wrote outside its volumes."""
+        """Stop it, end its jobs, and forget it, with everything it wrote outside its named volumes."""
         await self.client._call("virtx_client_remove_sandbox", args(id=self.id))
 
 

@@ -13,8 +13,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use virtx_core::{
-    ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJob, SandboxJobEndReason,
-    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxResources,
+    ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxExecArgs, SandboxJob,
+    SandboxJobEndReason, SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxState,
 };
 
 use super::client_ports::{ClientPortTaker, ClientPorts};
@@ -25,8 +25,8 @@ use super::{Error, Job};
 use crate::backend::{Backing, Held, Stored, Wanted};
 use crate::machine::wire::{CtrlResp, Taken};
 use crate::{
-    Digest, ImageHold, ImageStore, ImageStoreError, Machine, MachineConfig, MachineSpec, Ports,
-    Reference, Room, SandboxDisk, VolumeHold, VolumeMount, VolumeStore,
+    Digest, ImageHold, ImageStore, ImageStoreError, Machine, MachineConfig, MachineSpec,
+    MachineVolume, Ports, Reference, Room, SandboxDisk, VolumeHold, VolumeStore,
 };
 
 /// A machine's size where a sandbox leaves it to the server.
@@ -144,6 +144,34 @@ pub fn signal_number(name: &str) -> Option<i32> {
 /// and who waits for its job.
 type Starting = (Vec<String>, bool, oneshot::Sender<Result<Arc<Job>, String>>);
 
+/// How a sandbox was made: by the `name:tag` it was made by, where it was made by one, and
+/// when, as an RFC 3339 time in UTC.
+#[derive(Clone, Debug)]
+struct Made {
+    tag: Option<String>,
+    created_at: String,
+}
+
+impl Made {
+    /// As `record`, sandbox `id`'s under `dir`, says, or, from a server before it kept when, made
+    /// when `disk` was: the time then written into `record` on disk, so that it stays.
+    fn of(record: &mut Record, dir: &Path, id: &str, disk: &Path) -> Made {
+        if record.created_at.is_none() {
+            record.created_at = Some(made_at(disk));
+            if let Err(e) = record.write(dir, id) {
+                eprintln!(
+                    "sandbox {id}'s record under {} not written: {e}",
+                    dir.display()
+                );
+            }
+        }
+        Made {
+            tag: record.tag.clone(),
+            created_at: record.created_at.clone().unwrap_or_default(),
+        }
+    }
+}
+
 /// Where a sandbox's machine is.
 enum State {
     Up(Up),
@@ -186,6 +214,10 @@ pub struct Sandbox {
     name: Option<String>,
     /// What it was made with, its image by digest, as large as it was last resized to.
     args: Mutex<SandboxCreateArgs>,
+    /// The `name:tag` it was made by, where it was made by one, and when it was made, as an
+    /// RFC 3339 time in UTC.
+    tag: Option<String>,
+    created_at: String,
     /// The root it was made under, which [`runs`](super::runs) names it by beside its id.
     root: PathBuf,
     /// Where its upper disk and its record are.
@@ -209,7 +241,7 @@ pub struct Sandbox {
     /// Its volumes, held against removal for each of its machines and between them, until it
     /// is closed.
     volume_holds: Mutex<Vec<VolumeHold>>,
-    /// Each volume it mounts, by name, and whether read-only.
+    /// Each volume it mounts that is kept under a name, by it, and whether read-only.
     mounted: Vec<(String, bool)>,
     /// Where its disk and volumes are kept beyond this machine, if anywhere.
     backing: Backing,
@@ -278,8 +310,23 @@ impl Sandbox {
         }
         let mut at = HashSet::new();
         for volume in &args.volumes {
+            let anonymous = volume.volume.is_none();
             let why = match crate::mount_point(&volume.path) {
                 Err(why) => why,
+                Ok(_) if anonymous && volume.readonly => {
+                    "it starts empty, and read-only nothing could write to it"
+                }
+                // Where the agent mounts the kernel's own filesystems, which are no place of
+                // the sandbox's disk.
+                Ok(path)
+                    if anonymous
+                        && ["/proc", "/sys", "/dev"].iter().any(|kernel| {
+                            path.strip_prefix(kernel)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                        }) =>
+                {
+                    "none is at or under /proc, /sys or /dev"
+                }
                 Ok(path) => match at.insert(path) {
                     false => "another volume is there",
                     true => continue,
@@ -287,7 +334,8 @@ impl Sandbox {
             };
             return Err(Error::Invalid(format!(
                 "volumes: {} at {}: {why}",
-                volume.volume, volume.path
+                volume.volume.as_deref().unwrap_or("an anonymous volume"),
+                volume.path
             )));
         }
         check_size(args.vcpus, args.memory_mib, args.disk_gib)?;
@@ -295,6 +343,15 @@ impl Sandbox {
             return Err(Error::Invalid(
                 "gpu_memory_mib: 0 is a machine nothing runs on".into(),
             ));
+        }
+        if let Some(policy) = &args.egress_policy {
+            if !args.network {
+                return Err(Error::Invalid(
+                    "egress_policy: a policy is of a network, and this sandbox has none".into(),
+                ));
+            }
+            crate::machine::check_egress(policy)
+                .map_err(|e| Error::Invalid(format!("egress_policy: {e}")))?;
         }
         let gpu = args.gpu.unwrap_or(false);
         if gpu && !cfg!(feature = "gpu") {
@@ -417,28 +474,40 @@ impl Sandbox {
             }
         };
         if let Some(backend) = backend {
-            for asked in &args.volumes {
-                backend.bring_up(Stored::Volume(&asked.volume)).await?;
+            for named in args
+                .volumes
+                .iter()
+                .filter_map(|asked| asked.volume.as_ref())
+            {
+                backend.bring_up(Stored::Volume(named)).await?;
             }
         }
+        let made = Made {
+            tag: match &args.image {
+                ImageName::Tag { tag } => Some(tag.clone()),
+                ImageName::Digest { .. } => None,
+            },
+            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        };
         // What it boots as every time: the image by the digest it boots now.
         let mut args = args.clone();
         args.image = ImageName::Digest {
             digest: digest.to_string(),
         };
-        let (images, root, volumes, made) = (
+        let (images, root, volumes, asked) = (
             images.clone(),
             root.to_owned(),
             volumes.clone(),
             args.clone(),
         );
+        let record_made = made.clone();
         let backed = backing.clone();
         let id = id.map(str::to_owned);
         let built = move || {
             // Its disk under the id given it, which the check above may have raced.
             let upper = match id {
                 Some(id) => {
-                    let gib = made.disk_gib.unwrap_or(DEFAULT_DISK_GIB);
+                    let gib = asked.disk_gib.unwrap_or(DEFAULT_DISK_GIB);
                     let upper = Upper::create(&root.join(SANDBOX), &id, gib)?;
                     Some(upper.ok_or_else(|| exists(&id))?)
                 }
@@ -448,8 +517,9 @@ impl Sandbox {
                 &images,
                 &root,
                 &volumes,
-                &made,
+                &asked,
                 digest,
+                made,
                 vm,
                 park_after,
                 (upper, None),
@@ -470,6 +540,8 @@ impl Sandbox {
             match kept {
                 true => sandbox.keep(Record {
                     args,
+                    tag: record_made.tag,
+                    created_at: Some(record_made.created_at),
                     exited: false,
                     jobs: Vec::new(),
                 }),
@@ -487,10 +559,10 @@ impl Sandbox {
         Ok(sandbox)
     }
 
-    /// The sandbox `args` makes, of image `digest`, parked: over the upper disk `kept` gives,
-    /// where it gives one, and otherwise over one it makes; exited where the record `kept`
-    /// gives says so. Blocking work: merging the image's layers' metadata, and formatting an
-    /// upper disk.
+    /// The sandbox `args` makes, of image `digest`, as `made` says it was made, parked: over the
+    /// upper disk `kept` gives, where it gives one, and otherwise over one it makes; exited where
+    /// the record `kept` gives says so. Blocking work: merging the image's layers' metadata, and
+    /// formatting an upper disk.
     #[allow(clippy::too_many_arguments)]
     fn build(
         images: &ImageStore,
@@ -498,6 +570,7 @@ impl Sandbox {
         volumes: &VolumeStore,
         args: &SandboxCreateArgs,
         digest: Digest,
+        made: Made,
         vm: Vec<OsString>,
         park_after: Option<Duration>,
         kept: (Option<Upper>, Option<Record>),
@@ -516,10 +589,17 @@ impl Sandbox {
             .volumes
             .iter()
             .map(|asked| {
-                let volume = volumes.open(&asked.volume)?;
-                volume_holds.push(volume.hold()?);
-                Ok(VolumeMount {
-                    path: volume.path().to_owned(),
+                // An anonymous one is no volume of the store's: its machine's disk holds it.
+                let path = match &asked.volume {
+                    Some(named) => {
+                        let volume = volumes.open(named)?;
+                        volume_holds.push(volume.hold()?);
+                        Some(volume.path().to_owned())
+                    }
+                    None => None,
+                };
+                Ok(MachineVolume {
+                    path,
                     at: asked.path.clone(),
                     read_only: asked.readonly,
                 })
@@ -575,6 +655,8 @@ impl Sandbox {
             id: upper.id.clone(),
             name: args.name.clone(),
             args: Mutex::new(args.clone()),
+            tag: made.tag,
+            created_at: made.created_at,
             root: root.to_owned(),
             dir,
             record: Mutex::new(record),
@@ -595,7 +677,7 @@ impl Sandbox {
             abin: Mutex::new(abin),
             volume_holds: Mutex::new(volume_holds),
             mounted: (args.volumes.iter())
-                .map(|asked| (asked.volume.clone(), asked.readonly))
+                .filter_map(|asked| Some((asked.volume.clone()?, asked.readonly)))
                 .collect(),
             backing,
             config: Mutex::new(config),
@@ -646,11 +728,23 @@ impl Sandbox {
     /// The sandbox for its server to answer, each port with what it is for and how it is reached
     /// but no `url`, which is the server's to give.
     pub fn answer(&self) -> virtx_core::Sandbox {
+        let state = match &*self.state.lock().unwrap() {
+            State::Up(_) => SandboxState::Up,
+            State::Parked => SandboxState::Parked,
+            State::Exited => SandboxState::Exited,
+        };
+        let spec = self.config.lock().unwrap().spec.clone();
         virtx_core::Sandbox {
             id: self.id.clone(),
             name: self.name.clone(),
             image: self.image.to_string(),
-            running: !matches!(*self.state.lock().unwrap(), State::Exited),
+            tag: self.tag.clone(),
+            running: state != SandboxState::Exited,
+            state,
+            vcpus: Some(spec.vcpus),
+            memory_mib: Some(spec.ram_mib),
+            disk_gib: Some(self.disk_gib.load(Ordering::Relaxed)),
+            created_at: Some(self.created_at.clone()),
             ports: self.ports_opened.clone(),
             abins: self.abins.clone(),
             error: None,
@@ -686,14 +780,17 @@ impl Sandbox {
         }
     }
 
-    /// Start `cmd` in it, beside whatever else runs there, with a stdin to
-    /// [write](Sandbox::write_stdin) if `stdin`, and kill it after `timeout`.
-    pub async fn exec(
-        self: &Arc<Self>,
-        cmd: Vec<String>,
-        stdin: bool,
-        timeout: Option<Duration>,
-    ) -> Result<Arc<Job>, Error> {
+    /// Start a process in it as `args` says, beside whatever else runs there: with a stdin to
+    /// [write](Sandbox::write_stdin) if it asks for one, and killed once its `timeout_ms` runs out.
+    pub async fn exec(self: &Arc<Self>, args: SandboxExecArgs) -> Result<Arc<Job>, Error> {
+        let SandboxExecArgs {
+            cmd,
+            stdin,
+            timeout_ms,
+            env,
+            cwd,
+        } = args;
+        let timeout = timeout_ms.map(Duration::from_millis);
         // In use until the job runs, which keeps it in use from there.
         let _activity = self.activity();
         let machine = self.wake().await?;
@@ -705,7 +802,7 @@ impl Sandbox {
         };
         {
             let mut starting = starting.lock().unwrap();
-            machine.exec(cmd.clone(), stdin)?;
+            machine.exec(cmd.clone(), stdin, env, cwd)?;
             starting.push_back((cmd, stdin, waiter));
         }
         drop(starting);
@@ -829,16 +926,18 @@ impl Sandbox {
         &self.writing
     }
 
-    /// Each volume it mounts writable: where in the guest, spelled as the guest is given it,
-    /// and the volume's own directory.
-    pub(crate) fn mounts(&self) -> Vec<(String, PathBuf)> {
+    /// Each volume it mounts: where in the guest, spelled as the guest is given it, and the
+    /// volume's own directory, of one kept on this host and mounted writable.
+    pub(crate) fn mounts(&self) -> Vec<(String, Option<PathBuf>)> {
         self.config
             .lock()
             .unwrap()
             .volumes
             .iter()
-            .filter(|mount| !mount.read_only)
-            .filter_map(|mount| Some((crate::mount_point(&mount.at).ok()?, mount.path.clone())))
+            .filter_map(|mount| {
+                let dir = mount.path.clone().filter(|_| !mount.read_only);
+                Some((crate::mount_point(&mount.at).ok()?, dir))
+            })
             .collect()
     }
 
@@ -863,7 +962,7 @@ impl Sandbox {
     pub async fn resize(
         self: &Arc<Self>,
         args: &SandboxResizeArgs,
-    ) -> Result<SandboxResources, Error> {
+    ) -> Result<virtx_core::Sandbox, Error> {
         check_size(args.vcpus, args.memory_mib, args.disk_gib)?;
         // Not booted meanwhile, nor parked.
         let _turn = self.turn.lock().await;
@@ -910,12 +1009,7 @@ impl Sandbox {
         }
         self.disk_gib.store(disk_gib, Ordering::Relaxed);
         *self.args.lock().unwrap() = resized_args;
-        Ok(SandboxResources {
-            vcpus,
-            memory_mib,
-            disk_gib,
-            up: self.up().is_some(),
-        })
+        Ok(self.answer())
     }
 
     /// Have its guest put what it has written on its disk, so that the disk's file holds it:
@@ -1588,24 +1682,22 @@ impl Sandbox {
         let mut kept = Kept::default();
         for upper in Upper::kept(&dir) {
             let id = upper.id.clone();
-            let read = Record::read(&dir, &id);
-            let image = read
-                .as_ref()
-                .ok()
-                .and_then(|record| match &record.args.image {
-                    ImageName::Digest { digest } => Some(digest.clone()),
-                    ImageName::Tag { .. } => None,
-                });
-            let name = read
-                .as_ref()
-                .ok()
-                .and_then(|record| record.args.name.clone());
+            let mut read = Record::read(&dir, &id);
+            let made = match &mut read {
+                Ok(record) => Made::of(record, &dir, &id, &upper.path),
+                Err(_) => Made {
+                    tag: None,
+                    created_at: made_at(&upper.path),
+                },
+            };
+            let record = read.as_ref().ok().cloned();
             let known = read.and_then(|record| {
                 let digest = record.image()?;
+                let made = made.clone();
                 let (args, kept) = (record.args.clone(), (Some(upper), Some(record)));
                 let (vm, backing) = (vm.clone(), backing.clone());
                 Sandbox::build(
-                    images, root, volumes, &args, digest, vm, park_after, kept, backing,
+                    images, root, volumes, &args, digest, made, vm, park_after, kept, backing,
                 )
             });
             match known {
@@ -1616,8 +1708,8 @@ impl Sandbox {
                     if let Some(upper) = Upper::kept_one(&dir, &id) {
                         kept.unknown.push(Unknown {
                             id,
-                            name,
-                            image,
+                            record,
+                            made,
                             why: e.told(),
                             upper,
                         });
@@ -1657,21 +1749,23 @@ impl Sandbox {
                 "no sandbox {id} is kept here, or another server has it"
             ))
         })?;
-        let record = Record::read(&dir, id)?;
+        let mut record = Record::read(&dir, id)?;
         let digest = record.image()?;
         if let Some(backend) = backing.get() {
             backend.want(Wanted::Image(&digest)).await.map_err(failed)?;
-            for asked in &record.args.volumes {
-                backend.bring_up(Stored::Volume(&asked.volume)).await?;
+            for named in (record.args.volumes.iter()).filter_map(|asked| asked.volume.as_ref()) {
+                backend.bring_up(Stored::Volume(named)).await?;
             }
         }
         let (images, root, volumes) = (images.clone(), root.to_owned(), volumes.clone());
         let backing = backing.clone();
+        let id = id.to_owned();
         let built = move || {
+            let made = Made::of(&mut record, &dir, &id, &upper.path);
             let args = record.args.clone();
             let kept = (Some(upper), Some(record));
             Sandbox::build(
-                &images, &root, &volumes, &args, digest, vm, park_after, kept, backing,
+                &images, &root, &volumes, &args, digest, made, vm, park_after, kept, backing,
             )
         };
         Ok(Arc::new(tokio::task::spawn_blocking(built).await??))
@@ -1702,8 +1796,9 @@ pub struct Kept {
 #[derive(Debug)]
 pub struct Unknown {
     id: String,
-    name: Option<String>,
-    image: Option<String>,
+    /// Its record, where it reads.
+    record: Option<Record>,
+    made: Made,
     why: String,
     upper: Upper,
 }
@@ -1715,7 +1810,7 @@ impl Unknown {
 
     /// The name it was made with, as its record says, if it reads.
     pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.record.as_ref()?.args.name.as_deref()
     }
 
     /// Why it could not be known again, without this host's paths: a failure on this host's
@@ -1725,14 +1820,27 @@ impl Unknown {
         &self.why
     }
 
-    /// It as a sandbox is answered: its image as its record names it, empty where that is not
-    /// read, not `running`, with no ports, since none is open, and why in `error`.
+    /// It as a sandbox is answered, `exited`, why in `error`, with no ports, since none is
+    /// open: its image, tag and size as its record says, where it reads -- otherwise no image,
+    /// no size, and made when its disk was.
     pub fn answer(&self) -> virtx_core::Sandbox {
+        let args = self.record.as_ref().map(|record| &record.args);
+        let image = args.and_then(|args| match &args.image {
+            ImageName::Digest { digest } => Some(digest.clone()),
+            ImageName::Tag { .. } => None,
+        });
+        let spec = args.map(machine_spec);
         virtx_core::Sandbox {
             id: self.id.clone(),
-            name: self.name.clone(),
-            image: self.image.clone().unwrap_or_default(),
+            name: self.name().map(str::to_owned),
+            image: image.unwrap_or_default(),
+            tag: self.made.tag.clone(),
+            state: SandboxState::Exited,
             running: false,
+            vcpus: spec.as_ref().map(|spec| spec.vcpus),
+            memory_mib: spec.as_ref().map(|spec| spec.ram_mib),
+            disk_gib: args.map(|args| args.disk_gib.unwrap_or(DEFAULT_DISK_GIB)),
+            created_at: Some(self.made.created_at.clone()),
             ports: Vec::new(),
             abins: Vec::new(),
             error: Some(format!(
@@ -1746,6 +1854,24 @@ impl Unknown {
     pub fn remove(mut self) {
         self.upper.kept = false;
     }
+}
+
+/// `sandbox` as a `PATCH` answers it: with `up`, whether its VM is up now, for clients before
+/// its `state`.
+pub fn resize_answer(sandbox: &virtx_core::Sandbox) -> serde_json::Value {
+    let mut answer = serde_json::to_value(sandbox).expect("a sandbox serializes");
+    answer["up"] = (sandbox.state == SandboxState::Up).into();
+    answer
+}
+
+/// When the file at `path` was made, as an RFC 3339 time in UTC: where the host keeps no such
+/// time, when it was last written; the epoch where neither is read.
+fn made_at(path: &Path) -> String {
+    let metadata = fs::metadata(path);
+    let at = metadata
+        .and_then(|metadata| metadata.created().or_else(|_| metadata.modified()))
+        .unwrap_or(UNIX_EPOCH);
+    chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// Refuse a size no machine is given: `0` of anything, memory under what a machine boots in,
@@ -1791,6 +1917,8 @@ fn machine_spec(args: &SandboxCreateArgs) -> MachineSpec {
         network: args.network,
         // The embedder's, asked as each of its machines boots ([`Sandbox::wake`]).
         outward: None,
+        // The gateway's own filter, carried with the sandbox and reapplied on every boot.
+        egress_policy: args.egress_policy.clone(),
     }
 }
 
@@ -1826,7 +1954,33 @@ fn pick(taken: impl Fn(&str) -> bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use virtx_core::{EgressPolicy, EgressTarget};
+
     use super::*;
+
+    #[test]
+    fn an_egress_policy_is_refused_without_a_network_or_with_a_rule_that_does_not_read() {
+        let refused = |args: &SandboxCreateArgs| match Sandbox::check(args, &[]) {
+            Err(Error::Invalid(said)) => said,
+            other => panic!("{other:?}"),
+        };
+        let allowed = EgressPolicy::new().allow(EgressTarget::Domain("example.com".into()));
+        let held = SandboxCreateArgs::new("alpine:3.20").egress_policy(allowed.clone());
+        assert!(Sandbox::check(&held, &[]).is_ok());
+        let offline = SandboxCreateArgs {
+            network: false,
+            ..held.clone()
+        };
+        assert_eq!(
+            refused(&offline),
+            "egress_policy: a policy is of a network, and this sandbox has none"
+        );
+        let unread = held.egress_policy(allowed.deny(EgressTarget::Cidr("10.0.0.0/40".into())));
+        assert_eq!(
+            refused(&unread),
+            r#"egress_policy: "10.0.0.0/40" is not a CIDR block: an address, `/`, and a prefix length"#
+        );
+    }
 
     #[test]
     fn the_ended_jobs_past_the_limit_go_the_first_ended_first_and_none_that_runs() {

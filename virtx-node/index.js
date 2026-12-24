@@ -117,9 +117,9 @@ const SIGNATURES = {
   virtx_client_create_volume: WITH_ARGS,
   virtx_client_get_volume: WITH_ARGS,
   virtx_client_remove_volume: WITH_ARGS,
-  virtx_client_list_volume_mount: WITH_ARGS,
-  virtx_client_create_volume_mount: WITH_ARGS,
-  virtx_client_remove_volume_mount: WITH_ARGS,
+  virtx_client_list_volume_source: WITH_ARGS,
+  virtx_client_create_volume_source: WITH_ARGS,
+  virtx_client_remove_volume_source: WITH_ARGS,
   virtx_client_stat_file: WITH_ARGS,
   virtx_client_read_dir: WITH_ARGS,
   virtx_client_file_exists: WITH_ARGS,
@@ -342,8 +342,8 @@ function library() {
 }
 
 // The members whose value is the caller's own, its keys sent and answered as they are: a JSON
-// Web Token's claims, which a package's access names.
-const VERBATIM = new Set(['claims'])
+// Web Token's claims, which a package's access names, and the variables an exec sets.
+const VERBATIM = new Set(['claims', 'env'])
 
 // camelCase keys to the wire's snake_case, and back, through plain objects and arrays.
 function rekey(value, key) {
@@ -1006,7 +1006,7 @@ class ImageJob {
 }
 
 // A volume the server holds (`name`, `size`), and the client that reaches it: its files and the
-// mounts in it. Dropping it leaves the volume; `remove` removes it.
+// sources in it. Dropping it leaves the volume; `remove` removes it.
 class Volume extends Files {
   constructor(client, info) {
     super()
@@ -1017,23 +1017,23 @@ class Volume extends Files {
     return { volume: this.name }
   }
 
-  // The mounts in it, without their credentials.
-  mounts() {
-    return this.client._call('virtx_client_list_volume_mount', { volume: this.name })
+  // The sources in it, without their credentials.
+  sources() {
+    return this.client._call('virtx_client_list_volume_source', { volume: this.name })
   }
 
-  // Mounts `source` at `at` in it, a directory the mount creates.
-  mount(at, source) {
-    return this.client._call('virtx_client_create_volume_mount', {
+  // Adds `source` at `at` in it, a directory the source creates.
+  addSource(at, source) {
+    return this.client._call('virtx_client_create_volume_source', {
       volume: this.name,
       path: at,
       source,
     })
   }
 
-  // Takes away the mount at `at`, leaving its source as it is.
-  async unmount(at) {
-    await this.client._call('virtx_client_remove_volume_mount', { volume: this.name, path: at })
+  // Takes away the source at `at`, leaving what it reaches as it is.
+  async removeSource(at) {
+    await this.client._call('virtx_client_remove_volume_source', { volume: this.name, path: at })
   }
 
   // Deletes it and everything in it.
@@ -1071,10 +1071,10 @@ class Project {
   }
 }
 
-// A sandbox the server holds, as making it or asking for it answered (`id`, `image`, `running`,
-// `ports`), and the client that reaches it, to run processes in it and
-// read and write its files, its root as its processes see it. Dropping it leaves the sandbox;
-// `remove` removes it.
+// A sandbox the server holds, as making it or asking for it answered (`id`, `image`, `tag`,
+// `state`, `running`, `vcpus`, `memoryMib`, `diskGib`, `createdAt`, `ports`), and the client that
+// reaches it, to run processes in it and read and write its files, its root as its processes see
+// it. Dropping it leaves the sandbox; `remove` removes it.
 class Sandbox extends Files {
   constructor(client, info) {
     super()
@@ -1086,9 +1086,10 @@ class Sandbox extends Files {
   }
 
   // Starts `cmd` in it, its stdin open for `writeStdin` if `stdin`, killed after `timeoutMs` if
-  // given: the job, and its output as its `log`. Iterated before the code awaits anything else,
-  // the job is started and its log read as one request, where the server answers so; the job is
-  // started on its own at the next microtask otherwise, and its log is a second request.
+  // given, with the variables `env` sets, in `cwd` if given: the job, and its output as its
+  // `log`. Iterated before the code awaits anything else, the job is started and its log read as
+  // one request, where the server answers so; the job is started on its own at the next
+  // microtask otherwise, and its log is a second request.
   exec(cmd, options = {}) {
     const { client, id } = this
     const args = { ...options, sandbox: id, cmd }
@@ -1132,13 +1133,13 @@ class Sandbox extends Files {
   }
 
   // Resizes it: its `vcpus` and `memoryMib` from its VM's next boot on, and its disk grown, never
-  // shrunk, to `diskGib` as its VM next boots. Answers its size as it is to be, and whether its
-  // VM is `up` now.
+  // shrunk, to `diskGib` as its VM next boots. Answers it as it is to be, with its `state` now.
   async resize(options = {}) {
-    return this.client._call('virtx_client_resize_sandbox', { ...options, id: this.id })
+    const info = await this.client._call('virtx_client_resize_sandbox', { ...options, id: this.id })
+    return new Sandbox(this.client, info)
   }
 
-  // Stops it, ends its jobs and forgets it, with everything it wrote outside its volumes.
+  // Stops it, ends its jobs and forgets it, with everything it wrote outside its named volumes.
   async remove() {
     await this.client._call('virtx_client_remove_sandbox', { id: this.id })
   }

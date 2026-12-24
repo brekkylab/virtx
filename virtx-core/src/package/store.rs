@@ -53,8 +53,8 @@ pub struct PackagePutArgs {
     pub max: Option<SandboxResizeArgs>,
 
     /// Who beside the project's members may make a sandbox of it, any one way letting a request
-    /// in. Without any, its members alone may. With any, a volume `sandbox` mounts writable is
-    /// refused, since every sandbox made of it would share it.
+    /// in. Without any, its members alone may. With any, a named volume `sandbox` mounts writable
+    /// is refused, since every sandbox made of it would share it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access: Vec<PackageAccess>,
 
@@ -289,6 +289,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::sandbox::VolumeMount;
 
     #[test]
     fn a_way_in_is_tagged_by_its_type() {
@@ -357,7 +358,7 @@ mod tests {
         });
         let package: Package = serde_json::from_value(value).unwrap();
         let sandbox = SandboxCreateArgs::new("app:1")
-            .readonly_volume("v", "/v")
+            .volume(VolumeMount::new("/v").volume("v").readonly())
             .port(8000);
         assert_eq!(package.sandbox, sandbox);
         assert_eq!(package.max, Some(SandboxResizeArgs::default().vcpus(4)));

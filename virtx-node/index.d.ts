@@ -239,8 +239,8 @@ export interface VolumeInfo {
   size: number
 }
 
-/** A mount source's type, without its credentials. */
-export type MountType = 'notion' | 'gdrive' | 'onedrive'
+/** A remote source's type, without its credentials. */
+export type SourceType = 'notion' | 'gdrive' | 'onedrive'
 
 /** The pages a Notion integration can reach. */
 export interface NotionSource {
@@ -264,14 +264,14 @@ export interface OnedriveSource {
   refreshToken: string
 }
 
-/** What a mount shows, and the credentials to reach it. */
-export type MountSource = NotionSource | GdriveSource | OnedriveSource
+/** What a source in a volume reaches, and the credentials to reach it. */
+export type RemoteSource = NotionSource | GdriveSource | OnedriveSource
 
-/** One mount in a volume. Its credentials are not answered. */
-export interface VolumeMountListOutputItem {
-  /** Where it is mounted. */
+/** One remote source in a volume. Its credentials are not answered. */
+export interface VolumeSource {
+  /** Where it is in the volume. */
   path: string
-  mountType: MountType
+  sourceType: SourceType
 }
 
 /** What a file or directory is. */
@@ -328,21 +328,28 @@ export class Files {
 
 /**
  * A volume the server holds, as making it or asking for it answered, and the client that reaches
- * it: its files and the mounts in it. Dropping it leaves the volume; `remove` removes it.
+ * it: its files and the sources in it. Dropping it leaves the volume; `remove` removes it.
  */
 export class Volume extends Files implements VolumeInfo {
   private constructor()
   name: string
   size: number
-  /** The mounts in it, without their credentials. */
-  mounts(): Promise<VolumeMountListOutputItem[]>
-  /** Mount `source` at `path` in it, a directory the mount creates. */
-  mount(path: string, source: MountSource): Promise<VolumeMountListOutputItem>
-  /** Take away the mount at `path`, leaving its source as it is. */
-  unmount(path: string): Promise<void>
+  /** The sources in it, without their credentials. */
+  sources(): Promise<VolumeSource[]>
+  /** Add `source` at `path` in it, a directory the source creates. */
+  addSource(path: string, source: RemoteSource): Promise<VolumeSource>
+  /** Take away the source at `path`, leaving what it reaches as it is. */
+  removeSource(path: string): Promise<void>
   /** Delete it and everything in it. */
   remove(): Promise<void>
 }
+
+/**
+ * Where a sandbox's VM is: `up`, it runs; `parked`, stopped while nothing used the sandbox, and
+ * booted again by its next command or request to its files; `exited`, it ended on its own, or
+ * with the sandbox, and nothing boots it again.
+ */
+export type SandboxState = 'up' | 'parked' | 'exited'
 
 /** What the server answers about a sandbox. */
 export interface SandboxInfo {
@@ -351,8 +358,20 @@ export interface SandboxInfo {
   name?: string
   /** The digest of the image it was made from. */
   image: string
-  /** Whether it takes processes: `false` once its VM has exited on its own. */
+  /** The tag it was made by, spelled as it was asked for, as the tag was then; absent for one made by digest. */
+  tag?: string
+  /** Where its VM is. */
+  state: SandboxState
+  /** Whether it takes processes: `false` once its VM has exited, as `state` `exited` says. */
   running: boolean
+  /** How many vCPUs its VM boots with, from its next boot on; absent from an older server. */
+  vcpus?: number
+  /** Memory its VM boots with, in MiB, from its next boot on; absent from an older server. */
+  memoryMib?: number
+  /** How much it may write over its image, in GiB, as large as its VM next boots with; absent from an older server. */
+  diskGib?: number
+  /** When the server made it: an RFC 3339 time in UTC, as `Date.parse` reads one; absent from an older server. */
+  createdAt?: string
   /** Its ports, on either side, if it was given some, each forwarded with `PortForwarder.open`. */
   ports?: SandboxPort[]
   /** virtx's own programs it has at `/abin`, if it was made with some. */
@@ -371,7 +390,13 @@ export class Sandbox extends Files implements SandboxInfo {
   id: string
   name?: string
   image: string
+  tag?: string
+  state: SandboxState
   running: boolean
+  vcpus?: number
+  memoryMib?: number
+  diskGib?: number
+  createdAt?: string
   ports?: SandboxPort[]
   abins?: string[]
   error?: string
@@ -385,9 +410,11 @@ export class Sandbox extends Files implements SandboxInfo {
    * Resize it: its vCPUs and memory from its VM's next boot on, and its disk grown, never shrunk,
    * as its VM next boots. A VM up and unused is stopped for its vCPUs or memory to change, and
    * one in use is refused `409`; its disk alone stops nothing. What is left out stays as it is.
+   * Answers it as it is to be, with its `state` now: one `up` is the size it booted with until it
+   * boots again.
    */
-  resize(options?: SandboxResizeOptions): Promise<SandboxResources>
-  /** Stop it, end its jobs and forget it, with everything it wrote outside its volumes. */
+  resize(options?: SandboxResizeOptions): Promise<Sandbox>
+  /** Stop it, end its jobs and forget it, with everything it wrote outside its named volumes. */
   remove(): Promise<void>
 }
 
@@ -397,15 +424,6 @@ export interface SandboxResizeOptions {
   memoryMib?: number
   /** How much it may write over its image, in GiB, at most 1024: grown, never shrunk. */
   diskGib?: number
-}
-
-/** A sandbox's size as `Sandbox.resize` answers it: what its VM boots with from its next boot on. */
-export interface SandboxResources {
-  vcpus: number
-  memoryMib: number
-  diskGib: number
-  /** Whether its VM is up now, the size it booted with until it boots again. */
-  up: boolean
 }
 
 /** Which side of a sandbox a port is on: in the sandbox, where connections to it come from local, or on local, the machine a client forwards it from, where the sandbox's processes reach it at `10.0.2.2`. */
@@ -425,7 +443,30 @@ export interface SandboxPort {
 /** A sandbox's port to make it with: a number for a port in the sandbox that says nothing more, or one that says its side, `'sandbox'` unless it says otherwise, and what it is for, up to 128 characters. */
 export type PortSpec = number | { port: number; on?: PortSide; label?: string }
 
+/** What an egress rule matches: one host by name, a domain and every name under it, an IP address, or every address in a CIDR block, such as `203.0.113.0/24`. */
+export type EgressTarget = { host: string } | { domain: string } | { ip: string } | { cidr: string }
+
+/** One rule of an `EgressPolicy`: whether flows to its target are allowed or denied. */
+export interface EgressRule {
+  effect: 'allow' | 'deny'
+  target: EgressTarget
+}
+
+/** Which flows to the internet a sandbox's processes may open, held at its VM's gateway. With one, its network is default-deny: a flow goes only where an allow rule matches and no deny rule does, and an empty policy denies everything. A name resolves only where an allowed `host` or `domain` covers it, and an address it resolved to is reached; a bare address only where an allowed `ip` or `cidr` covers it. */
+export interface EgressPolicy {
+  rules: EgressRule[]
+}
+
 /** Whatever is left out the server picks. */
+/** Where a volume is mounted into a sandbox, and which: a `Volume` or its name. One without `volume` is an anonymous volume: a directory of the sandbox's own disk, outside the overlay that is its root, which starts empty and goes with it. */
+export interface VolumeMount {
+  /** Where it appears to processes: absolute. */
+  path: string
+  volume?: string | Volume
+  /** Mounted read-only, so a process's write in it fails. Refused of an anonymous volume. */
+  readonly?: boolean
+}
+
 export interface SandboxCreateOptions {
   /** A name to find it again by, with `findSandbox`, rather than keeping its id: letters, digits, `.`, `_` and `-`, not starting with `.` or `-`, at most 128, or it is refused with `400`; one another sandbox has is refused with `409`. */
   name?: string
@@ -438,10 +479,12 @@ export interface SandboxCreateOptions {
   diskGib?: number
   gpu?: boolean
   gpuMemoryMib?: number
-  /** Each volume, or its name, and where it is mounted. */
-  volumes?: { volume: string | Volume; path: string; readonly?: boolean }[]
+  /** Where each volume is mounted, in order. */
+  volumes?: VolumeMount[]
   /** virtx's own programs it gets at `/abin`, by name, each with its `SKILL.md` at `/abin/skills/{name}/`. */
   abins?: string[]
+  /** Its flows to the internet held to a policy at its VM's gateway: `{ rules: [{ effect: 'allow', target: { domain: 'pypi.org' } }] }`. Refused with `400` beside `network: false`. */
+  egressPolicy?: EgressPolicy
 }
 
 /** A way in to make a sandbox of a package, and reach it after, for one who is no member of its project: whoever sends a JSON Web Token `issuer` signed for `audience` carrying each of `claims`, their subject its `sub` of that issuer, its keys at `jwks` where given and otherwise where the issuer's discovery document says. Each request they send carries such a token. */
@@ -468,7 +511,7 @@ export interface PackageLimits {
 export interface PackageOptions extends Omit<SandboxCreateOptions, 'name'> {
   /** How large one its access let in may resize a sandbox they made of it. */
   max?: SandboxResizeOptions
-  /** Who beside the project's members may make one. With any, its volumes are mounted read-only. */
+  /** Who beside the project's members may make one. With any, its named volumes are mounted read-only. */
   access?: PackageAccess[]
   /** The web pages they may do so from, and reach it from, as `https://app.example`. */
   origins?: string[]
@@ -560,6 +603,14 @@ export interface SandboxExecOptions {
   stdin?: boolean
   /** Kill it after this long. */
   timeoutMs?: number
+  /**
+   * Variables set for it on top of the sandbox's environment, each name to its value, the names
+   * sent as they are. A name that is empty or holds `=` or NUL, and a value that holds NUL, are
+   * refused.
+   */
+  env?: Record<string, string>
+  /** Its working directory, made first where it is not there. The sandbox's default without it; an empty one, or one that holds NUL, is refused. */
+  cwd?: string
 }
 
 /**
@@ -755,7 +806,7 @@ export class Client {
   getVolume(name: string): Promise<Volume>
   /** Every package in the project. */
   listPackage(): Promise<Package[]>
-  /** Keep the package `name`, made or replaced in whole: each sandbox made of it made of `image` as `createSandbox` makes one. Its image and volumes have to be on the server already. */
+  /** Keep the package `name`, made or replaced in whole: each sandbox made of it made of `image` as `createSandbox` makes one. Its image and named volumes have to be on the server already. */
   putPackage(name: string, image: string | ImageName, options?: PackageOptions): Promise<Package>
   /** The package `package` names: by its id, or its name in the project. */
   getPackage(pkg: string): Promise<Package>

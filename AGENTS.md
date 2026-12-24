@@ -38,7 +38,7 @@ git submodule update --init 3rdparty/libkrun 3rdparty/rutabaga_gfx 3rdparty/smol
 The servers need more of the host than Rust, and Docker on every host, which builds the guest kernel:
 
 - **macOS**, Apple silicon: `brew install cmake lld llvm meson ninja`, and Docker running Linux containers (Docker Desktop or colima). lld links the guest's init, llvm's `llvm-ar` archives `virtx-abins/` (Apple's `ar` writes a symbol table `rust-lld` reads as empty), meson and ninja build the GPU libraries, and cmake and ninja the ONNX Runtime `docread` links. Without Docker, `LIBKRUNFW_KERNEL_C=<path>` names a `kernel.c` built elsewhere.
-- **Windows**, x86_64: the Windows Hypervisor Platform feature, MSVC build tools, clang and lld, and Docker in Linux-container mode. The `gpu` feature also needs `LIBCLANG_PATH` naming the directory `libclang.dll` is in, best set in `%USERPROFILE%\.cargo\config.toml` since the path is the machine's; no Vulkan SDK is needed. Smart App Control blocks every unsigned build script, failing with `os error 4551`, so it has to be off.
+- **Windows**, x86_64: the Windows Hypervisor Platform feature, MSVC build tools, clang and lld, and Docker in Linux-container mode. The `gpu` feature needs no Vulkan SDK. Smart App Control blocks every unsigned build script, failing with `os error 4551`, so it has to be off.
 
 ```bash
 cargo xtask init                                  # checks out the submodules, applies libkrun's, rutabaga_gfx's and smoltcp's patches and adds the guest's musl target; the servers need it

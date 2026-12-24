@@ -22,7 +22,7 @@ use crate::{
     package::{PackagePutArgs, PackageSandboxCreateArgs},
     project::{ProjectCreateArgs, Role},
     sandbox::{SandboxCreateArgs, SandboxExecArgs, SandboxResizeArgs},
-    volume::{MountSource, VolumeCreateArgs},
+    volume::{RemoteSource, VolumeCreateArgs},
 };
 
 /// What names a project or a volume: `{"name": "..."}`.
@@ -94,15 +94,15 @@ struct ImageJobLogArgs {
     after: Option<u64>,
 }
 
-/// What names a volume's mounts, or one of them, and what mounting one takes:
+/// What names a volume's sources, or one of them, and what adding one takes:
 /// `{"volume": "...", "path": "...", "source": {...}}`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Mount {
+struct SourceArgs {
     volume: String,
     #[serde(default)]
     path: String,
-    source: Option<MountSource>,
+    source: Option<RemoteSource>,
 }
 
 /// What starting a process takes: its sandbox beside what `SandboxExecArgs` holds.
@@ -114,6 +114,10 @@ struct Exec {
     #[serde(default)]
     stdin: bool,
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 /// What names a sandbox's jobs, or one of them, and what each request to one takes beside:
@@ -230,19 +234,22 @@ impl Client {
             ),
             "get_volume" => json(self.get_volume(read::<Name>(args)?.name).await),
             "remove_volume" => json(self.remove_volume(read::<Name>(args)?.name).await),
-            "list_volume_mount" => json(self.list_volume_mount(read::<Mount>(args)?.volume).await),
-            "create_volume_mount" => {
-                let Mount {
+            "list_volume_source" => json(
+                self.list_volume_source(read::<SourceArgs>(args)?.volume)
+                    .await,
+            ),
+            "create_volume_source" => {
+                let SourceArgs {
                     volume,
                     path,
                     source,
                 } = read(args)?;
                 let source = source.ok_or_else(|| missing("source"))?;
-                json(self.create_volume_mount(volume, path, source).await)
+                json(self.create_volume_source(volume, path, source).await)
             }
-            "remove_volume_mount" => {
-                let Mount { volume, path, .. } = read(args)?;
-                json(self.remove_volume_mount(volume, path).await)
+            "remove_volume_source" => {
+                let SourceArgs { volume, path, .. } = read(args)?;
+                json(self.remove_volume_source(volume, path).await)
             }
             "stat_file" => {
                 let FilePathArgs { root, path } = read(args)?;
@@ -374,11 +381,15 @@ impl Client {
                     cmd,
                     stdin,
                     timeout_ms,
+                    env,
+                    cwd,
                 } = read(args)?;
                 let args = SandboxExecArgs {
                     cmd,
                     stdin,
                     timeout_ms,
+                    env,
+                    cwd,
                 };
                 json(self.exec_sandbox(sandbox, &args).await)
             }
@@ -463,11 +474,15 @@ impl Client {
                     cmd,
                     stdin,
                     timeout_ms,
+                    env,
+                    cwd,
                 } = read(args)?;
                 let args = SandboxExecArgs {
                     cmd,
                     stdin,
                     timeout_ms,
+                    env,
+                    cwd,
                 };
                 values(self.exec_sandbox_with_log(&sandbox, &args))
             }
@@ -496,9 +511,9 @@ mod tests {
 
     #[test]
     fn a_request_s_arguments_read_with_their_defaults() {
-        let mount: Mount = serde_json::from_str(r#"{"volume": "v"}"#).unwrap();
-        assert_eq!((mount.volume.as_str(), mount.path.as_str()), ("v", ""));
-        assert!(mount.source.is_none());
+        let source: SourceArgs = serde_json::from_str(r#"{"volume": "v"}"#).unwrap();
+        assert_eq!((source.volume.as_str(), source.path.as_str()), ("v", ""));
+        assert!(source.source.is_none());
 
         let exec: Exec = serde_json::from_str(r#"{"sandbox": "s", "cmd": ["true"]}"#).unwrap();
         assert_eq!(

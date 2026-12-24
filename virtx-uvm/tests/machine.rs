@@ -3425,7 +3425,7 @@ async fn a_volume_whose_attributes_are_in_streams_is_mounted_with_them(home: Hom
         std::fs::write(files.join(stream), value).unwrap();
     }
     let args = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: false,

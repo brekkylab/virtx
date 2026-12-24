@@ -217,8 +217,8 @@ export interface VolumeInfo {
   size: number
 }
 
-/** A mount source's type, without its credentials. */
-export type MountType = 'notion' | 'gdrive' | 'onedrive'
+/** A remote source's type, without its credentials. */
+export type SourceType = 'notion' | 'gdrive' | 'onedrive'
 
 /** The pages a Notion integration can reach. */
 export interface NotionSource {
@@ -242,14 +242,14 @@ export interface OnedriveSource {
   refreshToken: string
 }
 
-/** What a mount shows, and the credentials to reach it. */
-export type MountSource = NotionSource | GdriveSource | OnedriveSource
+/** What a source in a volume reaches, and the credentials to reach it. */
+export type RemoteSource = NotionSource | GdriveSource | OnedriveSource
 
-/** One mount in a volume. Its credentials are not answered. */
-export interface VolumeMountListOutputItem {
-  /** Where it is mounted. */
+/** One remote source in a volume. Its credentials are not answered. */
+export interface VolumeSource {
+  /** Where it is in the volume. */
   path: string
-  mountType: MountType
+  sourceType: SourceType
 }
 
 /** What a file or directory is. */
@@ -306,18 +306,18 @@ export class Files {
 
 /**
  * A volume the server holds, as making it or asking for it answered, and the client that reaches
- * it: its files and the mounts in it. Dropping it leaves the volume; `remove` removes it.
+ * it: its files and the sources in it. Dropping it leaves the volume; `remove` removes it.
  */
 export class Volume extends Files implements VolumeInfo {
   private constructor()
   name: string
   size: number
-  /** The mounts in it, without their credentials. */
-  mounts(): Promise<VolumeMountListOutputItem[]>
-  /** Mount `source` at `path` in it, a directory the mount creates. */
-  mount(path: string, source: MountSource): Promise<VolumeMountListOutputItem>
-  /** Take away the mount at `path`, leaving its source as it is. */
-  unmount(path: string): Promise<void>
+  /** The sources in it, without their credentials. */
+  sources(): Promise<VolumeSource[]>
+  /** Add `source` at `path` in it, a directory the source creates. */
+  addSource(path: string, source: RemoteSource): Promise<VolumeSource>
+  /** Take away the source at `path`, leaving what it reaches as it is. */
+  removeSource(path: string): Promise<void>
   /** Delete it and everything in it. */
   remove(): Promise<void>
 }
@@ -421,7 +421,30 @@ export interface SandboxPort {
 /** A sandbox's port to make it with: a number for a port in the sandbox that says nothing more, or one that says its side, `'sandbox'` unless it says otherwise, and what it is for, up to 128 characters. */
 export type PortSpec = number | { port: number; on?: PortSide; label?: string }
 
+/** What an egress rule matches: one host by name, a domain and every name under it, an IP address, or every address in a CIDR block, such as `203.0.113.0/24`. */
+export type EgressTarget = { host: string } | { domain: string } | { ip: string } | { cidr: string }
+
+/** One rule of an `EgressPolicy`: whether flows to its target are allowed or denied. */
+export interface EgressRule {
+  effect: 'allow' | 'deny'
+  target: EgressTarget
+}
+
+/** Which flows to the internet a sandbox's processes may open, held at its VM's gateway. With one, its network is default-deny: a flow goes only where an allow rule matches and no deny rule does, and an empty policy denies everything. A name resolves only where an allowed `host` or `domain` covers it, and an address it resolved to is reached; a bare address only where an allowed `ip` or `cidr` covers it. */
+export interface EgressPolicy {
+  rules: EgressRule[]
+}
+
 /** Whatever is left out the server picks. */
+/** Where a volume is mounted into a sandbox, and which: a `Volume` or its name. One without `volume` is an anonymous volume: a directory of the sandbox's own disk, outside the overlay that is its root, which starts empty and goes with it. */
+export interface VolumeMount {
+  /** Where it appears to processes: absolute. */
+  path: string
+  volume?: string | Volume
+  /** Mounted read-only, so a process's write in it fails. Refused of an anonymous volume. */
+  readonly?: boolean
+}
+
 export interface SandboxCreateOptions {
   /** A name to find it again by, with `findSandbox`, rather than keeping its id: letters, digits, `.`, `_` and `-`, not starting with `.` or `-`, at most 128, or it is refused with `400`; one another sandbox has is refused with `409`. */
   name?: string
@@ -434,10 +457,12 @@ export interface SandboxCreateOptions {
   diskGib?: number
   gpu?: boolean
   gpuMemoryMib?: number
-  /** Each volume, or its name, and where it is mounted. One without `volume` is an anonymous volume: a directory of its own disk, outside the overlay that is its root, which starts empty and goes with it. */
-  volumes?: { volume?: string | Volume; path: string; readonly?: boolean }[]
+  /** Where each volume is mounted, in order. */
+  volumes?: VolumeMount[]
   /** virtx's own programs it gets at `/abin`, by name, each with its `SKILL.md` at `/abin/skills/{name}/`. */
   abins?: string[]
+  /** Its flows to the internet held to a policy at its VM's gateway: `{ rules: [{ effect: 'allow', target: { domain: 'pypi.org' } }] }`. Refused with `400` beside `network: false`. */
+  egressPolicy?: EgressPolicy
 }
 
 /** A way in to make a sandbox of a package, and reach it after, for one who is no member of its project: whoever sends a JSON Web Token `issuer` signed for `audience` carrying each of `claims`, their subject its `sub` of that issuer, its keys at `jwks` where given and otherwise where the issuer's discovery document says. Each request they send carries such a token. */

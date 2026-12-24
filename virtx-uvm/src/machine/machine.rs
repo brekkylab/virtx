@@ -60,7 +60,7 @@ pub struct MachineConfig {
 
     /// The volumes the guest sees, in the order they are mounted.
     #[serde(default)]
-    pub volumes: Vec<VolumeMount>,
+    pub volumes: Vec<MachineVolume>,
 
     /// The directory the guest sees at `/abin`, read-only: programs, and their `SKILL.md` under
     /// `skills/`. `None` is no `/abin`.
@@ -252,13 +252,19 @@ pub struct MachineSpec {
     /// process, with a [`network`](MachineSpec::network).
     #[serde(default)]
     pub outward: Option<serde_json::Value>,
+
+    /// Which flows to the internet its guest may open, enforced at this machine's gateway (its
+    /// resolver and its egress). `None` leaves a [`network`](MachineSpec::network) unfiltered;
+    /// a policy makes it default-deny. Ignored without a network.
+    #[serde(default)]
+    pub egress_policy: Option<virtx_core::EgressPolicy>,
 }
 
 /// A volume shown in the guest: one kept on this host, pointed at rather than carried, so its
 /// mounts' credentials stay in its `mounts.json` and out of the config; or an anonymous one,
 /// kept on the machine's upper disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VolumeMount {
+pub struct MachineVolume {
     /// Its own directory, as [`Volume::path`](crate::Volume::path) answers it. `None` is an
     /// anonymous volume: a directory of the upper disk outside the overlay, named there by
     /// [`at`](Self::at), so each boot over the disk finds what the last left in it.
@@ -452,6 +458,13 @@ impl Machine {
                 Some(CtrlResp::Log {
                     target, message, ..
                 }) => {
+                    // Of a volume's files, which this process's stderr has with its other
+                    // accounts: the rest is read only where the machine does not start.
+                    #[cfg(windows)]
+                    if target == crate::lx::LOG_TARGET {
+                        use std::io::Write as _;
+                        let _ = writeln!(io::stderr(), "{message}");
+                    }
                     if tail.len() == TAIL {
                         tail.pop_front();
                     }
@@ -1088,14 +1101,15 @@ mod tests {
                 gpu_memory_mib: None,
                 network: true,
                 outward: None,
+                egress_policy: None,
             },
             volumes: vec![
-                VolumeMount {
+                MachineVolume {
                     path: Some(PathBuf::from("/store/volume/data")),
                     at: "/data".to_string(),
                     read_only: true,
                 },
-                VolumeMount {
+                MachineVolume {
                     path: None,
                     at: "/var/lib/docker".to_string(),
                     read_only: false,

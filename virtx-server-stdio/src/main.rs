@@ -284,9 +284,9 @@ mod tests {
 
     use tower::ServiceExt as _;
     use virtx_core::{
-        Client, DirEntry, Error, FileRoot, ImageName, MountSource, MountType, PortForwarderArgs,
-        PortSide, PortSpec, Recipe, SandboxCreateArgs, SandboxExecArgs, SandboxResizeArgs,
-        SandboxVolume, Step,
+        Client, DirEntry, Error, FileRoot, ImageName, PortForwarderArgs, PortSide, PortSpec,
+        Recipe, RemoteSource, SandboxCreateArgs, SandboxExecArgs, SandboxResizeArgs, SourceType,
+        Step, VolumeMount,
     };
     use virtx_uvm::{FsTree, ImageStore};
 
@@ -578,43 +578,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mount_is_kept_at_a_path_until_it_is_removed() {
-        let server = Server::spawn("mount").await;
+    async fn a_source_is_kept_at_a_path_until_it_is_removed() {
+        let server = Server::spawn("source").await;
         server.client.create_volume(Some("v")).await.unwrap();
-        let mount = async |path: &str| {
-            let source = MountSource::Notion {
+        let add = async |path: &str| {
+            let source = RemoteSource::Notion {
                 api_key: "secret".into(),
             };
-            server.client.create_volume_mount("v", path, source).await
+            server.client.create_volume_source("v", path, source).await
         };
-        let mounts = async || {
-            let listed = server.client.list_volume_mount("v").await.unwrap();
+        let sources = async || {
+            let listed = server.client.list_volume_source("v").await.unwrap();
             listed
                 .into_iter()
-                .map(|m| (m.path, m.mount_type))
+                .map(|m| (m.path, m.source_type))
                 .collect::<Vec<_>>()
         };
 
-        let made = mount("notes").await.unwrap();
+        let made = add("notes").await.unwrap();
         assert_eq!(
-            (made.path, made.mount_type),
-            ("notes".into(), MountType::Notion)
+            (made.path, made.source_type),
+            ("notes".into(), SourceType::Notion)
         );
-        assert_eq!(mounts().await, [("notes".to_owned(), MountType::Notion)]);
-        assert_eq!(status(mount("notes").await), 409);
-        assert_eq!(status(mount("no/parent").await), 404);
+        assert_eq!(sources().await, [("notes".to_owned(), SourceType::Notion)]);
+        assert_eq!(status(add("notes").await), 409);
+        assert_eq!(status(add("no/parent").await), 404);
 
         server
             .client
-            .remove_volume_mount("v", "notes")
+            .remove_volume_source("v", "notes")
             .await
             .unwrap();
-        assert_eq!(mounts().await, []);
+        assert_eq!(sources().await, []);
         assert_eq!(
-            status(server.client.remove_volume_mount("v", "notes").await),
+            status(server.client.remove_volume_source("v", "notes").await),
             404
         );
-        assert_eq!(status(server.client.list_volume_mount("nobody").await), 404);
+        assert_eq!(
+            status(server.client.list_volume_source("nobody").await),
+            404
+        );
     }
 
     /// Refused before any machine is booted.
@@ -683,14 +686,14 @@ mod tests {
             404
         );
         let mut args = here();
-        args.volumes = vec![SandboxVolume {
+        args.volumes = vec![VolumeMount {
             volume: Some("missing".into()),
             path: "/data".into(),
             readonly: false,
         }];
         assert_eq!(refused(args).await, 404);
         server.client.create_volume(Some("data")).await.unwrap();
-        let at = |path: &str| SandboxVolume {
+        let at = |path: &str| VolumeMount {
             volume: Some("data".into()),
             path: path.into(),
             readonly: false,
@@ -713,7 +716,7 @@ mod tests {
             args.volumes = volumes;
             assert_eq!(refused(args).await, 400, "{spelled:?}");
         }
-        let anonymous = |path: &str, readonly: bool| SandboxVolume {
+        let anonymous = |path: &str, readonly: bool| VolumeMount {
             volume: None,
             path: path.into(),
             readonly,
@@ -1812,7 +1815,7 @@ mod tests {
             ("POST", "/images/jobs/push/"),
             ("POST", "/images/jobs/build/"),
             ("POST", "/volumes/"),
-            ("PUT", "/volumes/nobody/mounts/m"),
+            ("PUT", "/volumes/nobody/sources/m"),
             ("POST", "/sandboxes/"),
             ("POST", "/sandboxes/nobody/jobs/exec/"),
             ("POST", "/sandboxes/nobody/jobs/j/signal"),

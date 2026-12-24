@@ -25,8 +25,8 @@ use super::{Error, Job};
 use crate::backend::{Backing, Held, Stored, Wanted};
 use crate::machine::wire::{CtrlResp, Sample, Taken};
 use crate::{
-    Digest, ImageHold, ImageStore, ImageStoreError, Machine, MachineConfig, MachineSpec, Ports,
-    Reference, Room, SandboxDisk, VolumeHold, VolumeMount, VolumeStore,
+    Digest, ImageHold, ImageStore, ImageStoreError, Machine, MachineConfig, MachineSpec,
+    MachineVolume, Ports, Reference, Room, SandboxDisk, VolumeHold, VolumeStore,
 };
 
 /// A machine's size where a sandbox leaves it to the server.
@@ -346,6 +346,15 @@ impl Sandbox {
                 "gpu_memory_mib: 0 is a machine nothing runs on".into(),
             ));
         }
+        if let Some(policy) = &args.egress_policy {
+            if !args.network {
+                return Err(Error::Invalid(
+                    "egress_policy: a policy is of a network, and this sandbox has none".into(),
+                ));
+            }
+            crate::machine::check_egress(policy)
+                .map_err(|e| Error::Invalid(format!("egress_policy: {e}")))?;
+        }
         let gpu = args.gpu.unwrap_or(false);
         if gpu && !cfg!(feature = "gpu") {
             return Err(Error::Unsupported(
@@ -591,7 +600,7 @@ impl Sandbox {
                     }
                     None => None,
                 };
-                Ok(VolumeMount {
+                Ok(MachineVolume {
                     path,
                     at: asked.path.clone(),
                     read_only: asked.readonly,
@@ -1938,6 +1947,8 @@ fn machine_spec(args: &SandboxCreateArgs) -> MachineSpec {
         network: args.network,
         // The embedder's, asked as each of its machines boots ([`Sandbox::wake`]).
         outward: None,
+        // The gateway's own filter, carried with the sandbox and reapplied on every boot.
+        egress_policy: args.egress_policy.clone(),
     }
 }
 
@@ -1973,7 +1984,33 @@ fn pick(taken: impl Fn(&str) -> bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use virtx_core::{EgressPolicy, EgressTarget};
+
     use super::*;
+
+    #[test]
+    fn an_egress_policy_is_refused_without_a_network_or_with_a_rule_that_does_not_read() {
+        let refused = |args: &SandboxCreateArgs| match Sandbox::check(args, &[]) {
+            Err(Error::Invalid(said)) => said,
+            other => panic!("{other:?}"),
+        };
+        let allowed = EgressPolicy::new().allow(EgressTarget::Domain("example.com".into()));
+        let held = SandboxCreateArgs::new("alpine:3.20").egress_policy(allowed.clone());
+        assert!(Sandbox::check(&held, &[]).is_ok());
+        let offline = SandboxCreateArgs {
+            network: false,
+            ..held.clone()
+        };
+        assert_eq!(
+            refused(&offline),
+            "egress_policy: a policy is of a network, and this sandbox has none"
+        );
+        let unread = held.egress_policy(allowed.deny(EgressTarget::Cidr("10.0.0.0/40".into())));
+        assert_eq!(
+            refused(&unread),
+            r#"egress_policy: "10.0.0.0/40" is not a CIDR block: an address, `/`, and a prefix length"#
+        );
+    }
 
     #[test]
     fn the_ended_jobs_past_the_limit_go_the_first_ended_first_and_none_that_runs() {

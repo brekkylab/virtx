@@ -1609,7 +1609,7 @@ mod tests {
             (Method::POST, "images/jobs/push/"),
             (Method::POST, "images/jobs/build/"),
             (Method::POST, "volumes/"),
-            (Method::PUT, "volumes/nobody/mounts/m"),
+            (Method::PUT, "volumes/nobody/sources/m"),
             (Method::POST, "sandboxes/"),
             (Method::POST, "sandboxes/nobody/jobs/exec/"),
             (Method::POST, "sandboxes/nobody/jobs/j/signal"),

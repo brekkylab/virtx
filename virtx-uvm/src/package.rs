@@ -337,7 +337,7 @@ fn io_error(path: &Path, source: io::Error) -> SandboxError {
 
 #[cfg(test)]
 mod tests {
-    use virtx_core::{SandboxCreateArgs, SandboxResizeArgs};
+    use virtx_core::{SandboxCreateArgs, SandboxResizeArgs, VolumeMount};
 
     use super::*;
 
@@ -428,7 +428,9 @@ mod tests {
                 "p".into()
             })
             .unwrap();
-        let writable = PackagePutArgs::new(SandboxCreateArgs::new("app:1").volume("data", "/data"));
+        let writable = PackagePutArgs::new(
+            SandboxCreateArgs::new("app:1").volume(VolumeMount::new("/data").volume("data")),
+        );
         assert!(
             refused("app", writable.clone().access(local.clone()))
                 .starts_with("sandbox: volumes: data")
@@ -439,8 +441,8 @@ mod tests {
             .unwrap();
         let read_only = PackagePutArgs::new(
             SandboxCreateArgs::new("app:1")
-                .readonly_volume("data", "/data")
-                .anonymous_volume("/scratch"),
+                .volume(VolumeMount::new("/data").volume("data").readonly())
+                .volume("/scratch"),
         );
         store
             .steady()

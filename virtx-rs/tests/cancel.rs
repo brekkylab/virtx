@@ -3,7 +3,7 @@
 //! A file of its own, so its binary runs alone: it looks for machines by the fixture's home, and
 //! another test's machines running beside it would be found too.
 
-use std::{env, process::Command, process::Stdio, thread, time::Duration};
+use std::{env, thread, time::Duration};
 
 use virtx::{ImageJobEntry, Recipe, Step};
 
@@ -28,20 +28,13 @@ fn a_cancelled_build_takes_its_machine_with_it() {
     }
     // A machine's process names the home on its command line, in its rootfs's path.
     let home = env::var("VIRTX_HOME").expect("the fixture names its home");
-    let running = || {
-        Command::new("pgrep")
-            .arg("-f")
-            .arg(&home)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    };
-    assert!(running());
+    // It is in JSON there, which writes a Windows path's `\` as two.
+    let home = home.replace('\\', r"\\");
+    assert!(common::process_running(&home));
 
     job.remove().wait().unwrap();
     for _ in 0..50 {
-        if !running() {
+        if !common::process_running(&home) {
             return;
         }
         thread::sleep(Duration::from_millis(100));

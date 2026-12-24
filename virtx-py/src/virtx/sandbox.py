@@ -53,6 +53,49 @@ class SandboxPort:
         return cls(value["port"], value.get("url"), value.get("label"), value.get("on", "sandbox"))
 
 
+EgressTarget = Literal["host", "domain", "ip", "cidr"]
+"""What an ``EgressRule`` matches: one ``host`` by name, a ``domain`` and every name under it, an
+``ip`` address, or every address in a ``cidr`` block, such as ``203.0.113.0/24``."""
+
+
+@dataclass(frozen=True)
+class EgressRule:
+    """One rule of an ``EgressPolicy``: whether flows to ``value``, a ``target`` of its kind, are
+    allowed or denied."""
+
+    effect: Literal["allow", "deny"]
+    target: EgressTarget
+    value: str
+
+    def to_dict(self) -> dict[str, Any]:
+        """As the wire has it."""
+        return {"effect": self.effect, "target": {self.target: self.value}}
+
+
+@dataclass(frozen=True)
+class EgressPolicy:
+    """Which flows to the internet a sandbox's processes may open, held at its VM's gateway, as
+    ``create_sandbox`` takes it. With one, its network is default-deny: a flow goes only where an
+    allow rule matches and no deny rule does, and an empty policy denies everything. A name
+    resolves only where an allowed ``host`` or ``domain`` covers it, and an address it resolved
+    to is reached; a bare address only where an allowed ``ip`` or ``cidr`` covers it.
+    ``EgressPolicy().allow("domain", "pypi.org").deny("host", "upload.pypi.org")``."""
+
+    rules: tuple[EgressRule, ...] = ()
+
+    def allow(self, target: EgressTarget, value: str) -> EgressPolicy:
+        """This policy, flows to ``value`` allowed as well."""
+        return EgressPolicy((*self.rules, EgressRule("allow", target, value)))
+
+    def deny(self, target: EgressTarget, value: str) -> EgressPolicy:
+        """This policy, flows to ``value`` denied as well, over any rule that allows them."""
+        return EgressPolicy((*self.rules, EgressRule("deny", target, value)))
+
+    def to_dict(self) -> dict[str, Any]:
+        """As the wire has it."""
+        return {"rules": [rule.to_dict() for rule in self.rules]}
+
+
 @dataclass(frozen=True)
 class PortSpec:
     """A sandbox's port to make it with, as ``create_sandbox`` takes it: its number, what it is
@@ -80,13 +123,13 @@ class PortSpec:
 
 
 @dataclass(frozen=True)
-class SandboxVolume:
-    """A volume, a ``Volume`` or its name, mounted at ``path`` in a sandbox. With ``None`` it is
-    an anonymous volume: a directory of the sandbox's own disk, outside the overlay that is its
-    root, which starts empty and goes with the sandbox."""
+class VolumeMount:
+    """Where a volume is mounted in a sandbox, ``path``, and which: a ``Volume`` or its name.
+    Without one it is an anonymous volume: a directory of the sandbox's own disk, outside the
+    overlay that is its root, which starts empty and goes with the sandbox."""
 
-    volume: str | Volume | None
     path: str
+    volume: str | Volume | None = None
     readonly: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -108,8 +151,9 @@ def create_args(
     disk_gib: int | None = None,
     gpu: bool | None = None,
     gpu_memory_mib: int | None = None,
-    volumes: Iterable[SandboxVolume | Mapping[str, Any]] = (),
+    volumes: Iterable[VolumeMount | Mapping[str, Any]] = (),
     abins: Iterable[str] = (),
+    egress_policy: EgressPolicy | None = None,
 ) -> dict[str, Any]:
     """What making a sandbox takes, as the wire has it, without the members left out."""
     request = {
@@ -122,8 +166,9 @@ def create_args(
         "disk_gib": disk_gib,
         "gpu": gpu,
         "gpu_memory_mib": gpu_memory_mib,
-        "volumes": [v.to_dict() if isinstance(v, SandboxVolume) else dict(v) for v in volumes],
+        "volumes": [v.to_dict() if isinstance(v, VolumeMount) else dict(v) for v in volumes],
         "abins": list(abins),
+        "egress_policy": egress_policy.to_dict() if egress_policy is not None else None,
     }
     return {key: value for key, value in request.items() if value is not None}
 

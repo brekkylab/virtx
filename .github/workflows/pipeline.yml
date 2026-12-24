@@ -367,7 +367,6 @@ jobs:
         run: |
           where.exe pkg-config.exe 2>/dev/null || choco install -y --no-progress pkgconfiglite
           where.exe pkg-config.exe || { echo "::error::no pkg-config.exe: Chocolatey did not install it"; exit 1; }
-          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -410,12 +409,12 @@ jobs:
           targets: ${{ matrix.arch }}-unknown-linux-musl
           components: clippy, rustfmt
 
-      # The guest init's cross-linker, bindgen's libclang, and meson with Vulkan's headers for
-      # virglrenderer, which `--gpu` builds first.
+      # The guest init's cross-linker, and meson with Vulkan's headers for virglrenderer, which
+      # `--gpu` builds first.
       - name: Toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld llvm libclang-dev meson ninja-build pkg-config python3-venv libvulkan-dev
+          sudo apt-get install -y -qq clang lld llvm meson ninja-build pkg-config python3-venv libvulkan-dev
 
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -487,14 +486,12 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install lld llvm meson ninja
 
-      # pkg-config.exe for build-virglrenderer.ps1, which PowerShell runs (Git Bash's is not an .exe),
-      # and libclang for bindgen.
+      # pkg-config.exe for build-virglrenderer.ps1, which PowerShell runs (Git Bash's is not an .exe).
       - name: Toolchain (Windows)
         if: runner.os == 'Windows'
         run: |
           where.exe pkg-config.exe 2>/dev/null || choco install -y --no-progress pkgconfiglite
           where.exe pkg-config.exe || { echo "::error::no pkg-config.exe: Chocolatey did not install it"; exit 1; }
-          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
 
       # The GPU libraries `cargo xtask` builds for the servers' `gpu` feature.
       - uses: ./.github/actions/gpu-deps
@@ -975,12 +972,12 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           components: rustfmt, clippy
 
-      # What building the servers takes on this host: the guest init's cross-linker, bindgen's
-      # libclang, and meson with Vulkan's headers for virglrenderer.
+      # What building the servers takes on this host: the guest init's cross-linker, and meson
+      # with Vulkan's headers for virglrenderer.
       - name: Toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld llvm libclang-dev meson ninja-build pkg-config python3-venv libvulkan-dev
+          sudo apt-get install -y -qq clang lld llvm meson ninja-build pkg-config python3-venv libvulkan-dev
 
       - uses: Swatinem/rust-cache@v2.9.3
         with:

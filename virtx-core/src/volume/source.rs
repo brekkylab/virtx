@@ -2,10 +2,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// What a mount shows, and the credentials to reach it.
+/// What a source in a volume reaches, and the credentials to reach it.
 ///
 /// A refresh token is taken, not minted: the consent round trip belongs to whatever set the
-/// mount up. Where each service is reached is the server's own setting, never a request's,
+/// source up. Where each service is reached is the server's own setting, never a request's,
 /// since a token endpoint is sent the client secret.
 ///
 /// As JSON:
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 /// ```
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MountSource {
+pub enum RemoteSource {
     /// The pages a Notion integration can reach.
     Notion { api_key: String },
 
@@ -38,30 +38,30 @@ pub enum MountSource {
     },
 }
 
-impl MountSource {
-    pub fn mount_type(&self) -> MountType {
+impl RemoteSource {
+    pub fn source_type(&self) -> SourceType {
         match self {
-            Self::Notion { .. } => MountType::Notion,
-            Self::Gdrive { .. } => MountType::Gdrive,
-            Self::Onedrive { .. } => MountType::Onedrive,
+            Self::Notion { .. } => SourceType::Notion,
+            Self::Gdrive { .. } => SourceType::Gdrive,
+            Self::Onedrive { .. } => SourceType::Onedrive,
         }
     }
 }
 
 /// Only the type: a credential has no place in a log.
-impl fmt::Debug for MountSource {
+impl fmt::Debug for RemoteSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MountSource")
-            .field("type", &self.mount_type())
+        f.debug_struct("RemoteSource")
+            .field("type", &self.source_type())
             .field("credentials", &"[redacted]")
             .finish()
     }
 }
 
-/// A [`MountSource`]'s type, without its credentials.
+/// A [`RemoteSource`]'s type, without its credentials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MountType {
+pub enum SourceType {
     Notion,
     Gdrive,
     Onedrive,
@@ -76,27 +76,27 @@ mod tests {
         let sources = [
             (
                 r#"{"type": "notion", "api_key": "secret"}"#,
-                MountType::Notion,
+                SourceType::Notion,
             ),
             (
                 r#"{"type": "gdrive", "client_id": "i", "client_secret": "secret", "refresh_token": "secret"}"#,
-                MountType::Gdrive,
+                SourceType::Gdrive,
             ),
             (
                 r#"{"type": "onedrive", "client_id": "i", "refresh_token": "secret"}"#,
-                MountType::Onedrive,
+                SourceType::Onedrive,
             ),
         ];
-        for (json, mount_type) in sources {
-            let source: MountSource = serde_json::from_str(json).unwrap();
-            assert_eq!(source.mount_type(), mount_type);
+        for (json, source_type) in sources {
+            let source: RemoteSource = serde_json::from_str(json).unwrap();
+            assert_eq!(source.source_type(), source_type);
             assert!(!format!("{source:?}").contains("secret"), "{json}");
         }
     }
 
     #[test]
     fn a_onedrive_source_without_a_secret_is_written_without_one() {
-        let source = MountSource::Onedrive {
+        let source = RemoteSource::Onedrive {
             client_id: "i".into(),
             client_secret: None,
             refresh_token: "r".into(),
@@ -114,7 +114,10 @@ mod tests {
             r#"{"type": "dropbox", "token": "t"}"#,
             r#"{"type": "gdrive", "client_id": "i"}"#,
         ] {
-            assert!(serde_json::from_str::<MountSource>(json).is_err(), "{json}");
+            assert!(
+                serde_json::from_str::<RemoteSource>(json).is_err(),
+                "{json}"
+            );
         }
     }
 }

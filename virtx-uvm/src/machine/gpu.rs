@@ -64,9 +64,10 @@ pub(crate) fn device(memory_mib: Option<u32>) -> Result<GpuDevice> {
     #[cfg(windows)]
     crt_setenv("VKR_HEAP_SIZE_MAX", &window.to_string());
 
-    let device =
+    let mut device =
         GpuDevice::new(GpuCapset::VENUS).map_err(|e| Error::vmm("making the guest's GPU", e))?;
-    Ok(device.shm_size(window as usize))
+    device.set_shm_size(window);
+    Ok(device)
 }
 
 /// `name=value` in the C runtime's own environment, which is where virglrenderer's `getenv`

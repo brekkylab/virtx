@@ -1,116 +1,51 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: grf53 <grf0503@gmail.com>
 Date: Thu, 5 Nov 2026 14:22:20 +0900
-Subject: windows-virtiofs: five fixes in the Windows virtio-fs passthrough, LX symlink data first
-MIME-Version: 1.0
-Content-Type: text/plain; charset=UTF-8
-Content-Transfer-Encoding: 8bit
+Subject: windows-virtiofs: the guest's symlinks are LX symlinks on Windows, and a share's root may be a mount point
 
 ## Why virtx needs it
 
 A Windows host could not run a Linux rootfs over virtio-fs.
-readlink answered the LX symlink's version field with its target, symlink() needed a privilege and could not hold an absolute target, and rename left every cached inode at its old path.
+readlink answered an LX symlink's version field with its target, and symlink() needed a privilege and refused an absolute target, which a rootfs is full of.
 A share's root could not be a mount point, and a path with forward slashes reached NtCreateFile unconverted.
 
 ## What it changes
 
-Three bugs in the Windows virtio-fs passthrough, all invisible to a CI job that
-never boots a guest. The first is on the path every `execve` takes.
+All of it is in `src/devices/src/virtio/fs/windows/passthrough.rs`:
 
 - **`read_lx_symlink_by_handle` returned the reparse data from offset 8**, but
   an LX symlink's data opens with a 4-byte version field and the target follows
   it. `readlink("/bin/sh")` answered `\x02\x00\x00\x00/bin/busybox`, the guest
-  kernel looked that up, and the host rejected the name — surfacing in the guest
-  as the unmapped Windows error 123 wearing the Linux errno of the same number,
-  `ENOMEDIUM`.
+  kernel looked that up, and the host rejected the name.
 - **`symlink()` created a native NT symlink**, through
   `std::os::windows::fs::symlink_file`. That needs
   `SeCreateSymbolicLinkPrivilege`, so every guest `symlink(2)` failed with
-  `ERROR_PRIVILEGE_NOT_HELD` unless the VMM ran elevated — `apk add mesa` lost
-  21 files that way, every one of them an `.so.N` — and even with the privilege
+  `ERROR_PRIVILEGE_NOT_HELD` unless the VMM ran elevated, and even with the privilege
   a native symlink cannot hold `/bin/busybox`, since Windows resolves it
   against the current drive. It now writes an `IO_REPARSE_TAG_LX_SYMLINK`
   reparse point: no privilege, target stored verbatim, and the same
-  representation `read_lx_symlink_by_handle` already read. The link's owner and
-  mode land on the link itself, through upstream's no-follow `write_ads`.
+  representation `read_lx_symlink_by_handle` already read.
   Upstream's `check_symlink_target`, which refuses a link whose target leaves the share, is
   taken out with it: that guards a native symlink, which Windows follows, and an LX one the
   host follows nowhere, whatever it names.
-
-- **`rename` moved the file and left every cached inode pointing at the old
-  path.** An inode's stored path is how `getattr`, `open` and `setattr` reach
-  the file, so an inode the guest already held went on naming something that
-  was no longer there: `mv a b` followed by `stat b` answered ENOENT, while
-  `cat b` — which looks the name up afresh — read it fine. `do_lookup` already
-  repairs a path when it sees one, and `InodeData::update_path_if_changed`
-  exists for exactly this, with no caller that makes it happen on a rename.
-  Now the rename updates the moved inode and, for a directory, its whole
-  subtree. `apk` renames every file it unpacks into place, so this is on the
-  path of every package install; `MultikeyBTreeMap` gained a `values()` to
-  walk the subtree with.
-
-Two more, found the first time a machine was given shares rather than a bare
-guest. Both stop a machine before it has a guest to report from, and neither
-error says what it is about.
-
-- **`path_to_nt_wide` passed a Win32 path to the object manager verbatim.** The
-  conversion prepends `\??\` and nothing else, so a path spelled with forward
-  slashes — `Path::join("examples/sam3")` makes one, and every Win32 call takes
-  it — arrives at `NtCreateFile` as a name with a `/` in it. The object manager
-  is not Win32: there `/` is an ordinary character, so the path names a file
-  that is not there and the answer is `ERROR_INVALID_NAME`. Separators are
-  normalized on the way now, which loses nothing because a `/` cannot occur in
-  a Windows filename.
-
+- **`readlink` turned every `\` of a target into `/`**, an LX symlink's too, whose target is
+  the guest's own and may hold one. Only an NT symlink's is converted now.
+- **`path_to_nt_wide` passed a Win32 path to the object manager verbatim.** A path spelled
+  with forward slashes, as `Path::join("examples/sam3")` makes, arrived at `NtCreateFile` as a
+  name with a `/` in it, which there is an ordinary character, and the answer was
+  `ERROR_INVALID_NAME`. Separators are normalized on the way now, which loses nothing because a
+  `/` cannot occur in a Windows filename.
 - **The share root could not be a reparse point**, which is what every mount
   point on Windows is. `openat` opened the root with `FILE_OPEN_REPARSE_POINT`
-  and then refused anything carrying `FILE_ATTRIBUTE_REPARSE_POINT` — so a share
-  whose root is a mount point was refused. The root is
-  followed rather than opened as a link now, and the refusal is gone rather
-  than relaxed.
-
-  It is gone because it did not buy what its wording suggested. What it covered
-  was the *root*, which the host names when it boots a machine and a guest
-  never picks. What a guest can reach it never covered: `lookup` composes a
-  child path by joining strings and opens it absolutely,
-  `FILE_OPEN_REPARSE_POINT` applies only to the last component, and the object
-  manager follows every one before it — so a junction planted under a share is
-  a way out of it today, and is reported to the guest as a plain directory
-  besides, since `IO_REPARSE_TAG_MOUNT_POINT` is not treated as a symlink.
-  **Containment belongs in `lookup` and is not there.** Refusing the root only
-  made it look as though it were.
-
-Worth knowing while reading either: **an error raised in this file arrives
-under another name.** `linux_error` takes the errno off an `io::Error` and
-falls back to `libc::EIO` when there is none, which is 5 on Windows; that maps
-to `LINUX_EIO`, also 5, and `io::Error::from_raw_os_error(5)` formats as
-Windows' error 5. So the reparse refusal above — an `io::Error::new(Other, …)`
-with a message and no errno — reached the log as `ERROR_ACCESS_DENIED`, and the
-message it was carrying was dropped on the way.
+  and then refused anything carrying `FILE_ATTRIBUTE_REPARSE_POINT`. The root is
+  followed now: it is the path the host names when it boots a machine, and a guest
+  never picks it. What a guest can reach below it is `0015-windows-symlink-open.patch`'s.
 
 **libkrun on a Windows host**, which this and the other `windows-` patches are about.
-An x86_64 Windows host boots a microVM over the Windows Hypervisor Platform. The guest kernel there is `libkrunfw.dll`'s, which is 7.3.6 on x86_64 at the
-kernel commit `3rdparty/_scripts/build-libkrunfw.sh` pins.
-
-Everything libkrun needs is upstream — the Windows port merged as
-[libkrun#858](https://github.com/libkrun/libkrun/pull/858) on 2026-09-21 and the
-submodule is pinned past it — but upstream has no Windows CI job, and the pieces
-that turn a Linux rootfs into something NTFS can serve are not upstream's
-problem at all. Both gaps are carried here.
-
-libkrun's Windows port covers the `whp` crate, the x86_64 Windows arch backend,
-the WHP IOAPIC and MMIO device managers, Windows paths through virtio
-console/fs/blk/balloon/vsock/net, an IOCP-backed epoll and an Event-backed
-eventfd in `utils`, the `Vm`/`Vcpu` pair on WHP in
-`src/libkrun/src/vmm/windows/vstate.rs`, `KRUNFW_NAME = "libkrunfw.dll"`, and a
-clang cross-linker for the guest init.
-
-The 2.0 public Rust API was `std::os::fd` only. On Windows `ConsoleBuilder` takes
-`BorrowedHandle` where it takes `BorrowedFd` elsewhere, which is why
-`machine` (virtx-uvm/src/machine) owns that call rather than leaving it to
-a caller: the two spellings differ by little more than `AsFd` → `AsHandle`, and
-holding the difference in one place is what lets everything above it be written
-once.
+An x86_64 Windows host boots a microVM over the Windows Hypervisor Platform. The guest kernel
+there is `libkrunfw.dll`'s, at the kernel commit `3rdparty/_scripts/build-libkrunfw.sh` pins.
+The port is upstream's; upstream has no Windows CI job that boots a guest, which is what finds
+these.
 
 There is no external-kernel payload on Windows: `linux-loader` is under
 `cfg(unix)` upstream, because no `linux-loader` release builds for Windows. The
@@ -119,33 +54,15 @@ guest kernel comes from `libkrunfw.dll` and nothing here needs the other path.
 ## When it can go
 
 Each fix when upstream has it.
-Upstream has no Windows job that boots a guest, which is what finds these.
 ---
- src/devices/src/virtio/fs/multikey.rs         |   5 +
- .../src/virtio/fs/windows/passthrough.rs      | 292 ++++++++++--------
- 2 files changed, 160 insertions(+), 137 deletions(-)
+ .../src/virtio/fs/windows/passthrough.rs      | 265 +++++++-----------
+ 1 file changed, 106 insertions(+), 159 deletions(-)
 
-diff --git a/src/devices/src/virtio/fs/multikey.rs b/src/devices/src/virtio/fs/multikey.rs
-index e6d0bdaf..558b5f48 100644
---- a/src/devices/src/virtio/fs/multikey.rs
-+++ b/src/devices/src/virtio/fs/multikey.rs
-@@ -35,6 +35,11 @@ where
-         }
-     }
- 
-+    /// An iterator over every value in the map, in `K1` order.
-+    pub fn values(&self) -> impl Iterator<Item = &V> {
-+        self.main.values().map(|(_, v)| v)
-+    }
-+
-     /// Returns a reference to the value corresponding to the key.
-     ///
-     /// The key may be any borrowed form of `K1``, but the ordering on the borrowed form must match
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index 116fb326..baf07965 100644
+index 4649d8cc..2ff322f7 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
-@@ -43,7 +43,7 @@ use windows_sys::Win32::Storage::FileSystem::{
+@@ -51,7 +51,7 @@ use windows_sys::Win32::Storage::FileSystem::{
      SetFileInformationByHandle,
  };
  use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
@@ -154,7 +71,7 @@ index 116fb326..baf07965 100644
  use windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS;
  use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
  
-@@ -53,7 +53,7 @@ use super::super::super::bindings::{
+@@ -61,7 +61,7 @@ use super::super::super::bindings::{
      self, LINUX_O_APPEND, LINUX_O_CREAT, LINUX_O_DIRECTORY, LINUX_O_EXCL, LINUX_O_NOFOLLOW,
      LINUX_O_TRUNC, LINUX_RENAME_EXCHANGE, LINUX_RENAME_NOREPLACE,
  };
@@ -163,7 +80,7 @@ index 116fb326..baf07965 100644
  use super::super::filesystem::*;
  use super::super::fuse;
  use super::super::multikey::MultikeyBTreeMap;
-@@ -70,6 +70,8 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+@@ -94,6 +94,8 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
  const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
  // IO_STATUS_BLOCK.Information after NtCreateFile made a new file.
  const FILE_CREATED: usize = 2;
@@ -172,7 +89,7 @@ index 116fb326..baf07965 100644
  
  const S_ISUID: u32 = 0o04_000;
  const S_IXGRP: u32 = 0o00_010;
-@@ -109,9 +111,21 @@ impl Drop for HandleGuard {
+@@ -177,9 +179,21 @@ impl Drop for CreatedEntry {
  
  /// Convert a Win32 path to an NT object-manager path (`\??\C:\...`) as a
  /// null-terminated wide string.
@@ -196,7 +113,7 @@ index 116fb326..baf07965 100644
  
      // Already has \\?\ prefix convert to \??\
      if path_wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
-@@ -311,29 +325,6 @@ fn child_path(parent: &Path, name: &CStr) -> io::Result<PathBuf> {
+@@ -407,29 +421,6 @@ fn child_path(parent: &Path, name: &CStr) -> io::Result<PathBuf> {
      Ok(parent.join(cstr_to_path(name)))
  }
  
@@ -226,7 +143,7 @@ index 116fb326..baf07965 100644
  const FILETIME_UNIX_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
  const FILETIME_TICKS_PER_SEC: i64 = 10_000_000;
  const FILETIME_NSEC_PER_TICK: i64 = 100;
-@@ -606,15 +597,91 @@ fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
+@@ -803,15 +794,86 @@ fn read_lx_symlink_by_handle(handle: HANDLE) -> io::Result<Vec<u8>> {
      }
  
      let data_len = u16::from_le_bytes(buffer[4..6].try_into().unwrap()) as usize;
@@ -309,47 +226,29 @@ index 116fb326..baf07965 100644
 +
 +    if result.is_err() {
 +        // The empty file exists by now; a failed symlink must not leave it.
-+        let wide: Vec<u16> = path
-+            .as_os_str()
-+            .encode_wide()
-+            .chain(std::iter::once(0))
-+            .collect();
-+        unsafe { DeleteFileW(wide.as_ptr()) };
++        let _ = fs::remove_file(path);
 +    }
 +
 +    result
  }
  
- // ADS-backed override_stat helpers  (uid:gid:0mode)
-@@ -1171,29 +1238,31 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
+ /// The ownership and mode the WSL metadata extended attributes of `lx` hold, if any.
+@@ -1445,29 +1507,17 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
+     }
  }
  
- /// Validate that a path is not a reparse point (symlink / junction) before use.
-+/// Open a share's root.
-+///
-+/// The root is followed rather than opened as a link, and is allowed to be one. A mount point
-+/// is a reparse point on Windows -- a junction onto the volume behind it -- so a userspace
-+/// filesystem attached to the host and then handed to a guest arrives here as one, which is
-+/// how `virtx` shares a tree it holds in memory. `FILE_OPEN_REPARSE_POINT` would open the
-+/// junction itself, which is not a directory anything can be enumerated from.
-+///
-+/// It used to refuse a reparse point outright, and that check is gone rather than relaxed,
-+/// because it did not buy what its wording suggested. What it covered was the *root*, which
-+/// is the path an operator names when starting a session and is inside the trust boundary,
-+/// not something a guest picks. What a guest can reach -- a junction planted anywhere under
-+/// the share -- was never covered: `lookup` composes a child path by joining strings and
-+/// opens it absolutely, `FILE_OPEN_REPARSE_POINT` applies only to the last component, and the
-+/// object manager follows every one before it. A junction under the share is also reported to
-+/// the guest as a plain directory, since `IO_REPARSE_TAG_MOUNT_POINT` is not treated as a
-+/// symlink. Containment belongs there, in `lookup`, and does not exist yet; refusing the root
-+/// only made it look as though it did.
- pub fn openat(path: &str) -> io::Result<HANDLE> {
--    let p = Path::new(path);
+-/// Validate that a path is not a reparse point (symlink / junction) before use.
++/// Open a share's root, following it where it is a reparse point: a filesystem mounted on the
++/// host by a junction is shared by the path of its mount point, and `FILE_OPEN_REPARSE_POINT`
++/// would open the junction, which has no entries to list. The root is the path the VMM's
++/// caller names, not one the guest picks.
+ pub fn openat(p: &Path) -> io::Result<HANDLE> {
      let flags = OpenFlags {
          desired_access: FILE_READ_ATTRIBUTES,
          create_disposition: FILE_OPEN,
 -        create_options: FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
--    };
++        create_options: FILE_SYNCHRONOUS_IO_NONALERT,
+     };
 -    let h = open_handle(p, &flags)?;
 -
 -    let info = match get_file_info_by_handle(h) {
@@ -358,8 +257,7 @@ index 116fb326..baf07965 100644
 -            unsafe { CloseHandle(h) };
 -            return Err(e);
 -        }
-+        create_options: FILE_SYNCHRONOUS_IO_NONALERT,
-     };
+-    };
 -    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
 -        unsafe { CloseHandle(h) };
 -        return Err(linux_error(io::Error::other(
@@ -367,44 +265,63 @@ index 116fb326..baf07965 100644
 -        )));
 -    }
 -    Ok(h)
-+    open_handle(Path::new(path), &flags)
++    open_handle(p, &flags)
  }
  
  /// Set file attributes together with access and modification times in a
-@@ -1363,6 +1432,31 @@ impl PassthroughFs {
-         Ok(self.inode_data(inode)?.get_path())
+@@ -2221,7 +2271,7 @@ impl FileSystem for PassthroughFs {
+                 parent_inode: fuse::ROOT_ID,
+                 file_index: file_info.FileId as u64,
+                 volume_serial: self.root_volume_serial,
+-                // openat() refuses a reparse point as the shared root.
++                // openat() follows a mount point named as the shared root.
+                 is_mount_point: false,
+                 path: RwLock::new(Arc::new(root_path.clone())),
+                 wide_path: RwLock::new(Arc::new(path_to_wide(&root_path))),
+@@ -2782,19 +2832,12 @@ impl FileSystem for PassthroughFs {
+         let mut buf = match read_lx_symlink_by_handle(handle.as_raw()) {
+             Ok(buf) => buf,
+             _ => {
++                // An NT symlink spells its target with `\`, the guest with `/`.
+                 let target = fs::read_link(&*path).map_err(win_err_to_linux)?;
+-                target.to_string_lossy().into_owned().into_bytes()
++                target.to_string_lossy().replace('\\', "/").into_bytes()
+             }
+         };
+ 
+-        // Convert Windows path formatting back to a Linux-friendly format.
+-        // Windows symlinks use '\', but the FUSE Linux guest expects '/'
+-        buf.iter_mut().for_each(|b| {
+-            if *b == b'\\' {
+-                *b = b'/'
+-            }
+-        });
+-
+         // Cap to PATH_MAX (4096) to match Linux parity exactly.
+         // While Windows NT paths can be 32k, FUSE/Linux expects a max of 4096 bytes.
+         buf.truncate(4096);
+@@ -2802,19 +2845,6 @@ impl FileSystem for PassthroughFs {
+         Ok(buf)
      }
  
-+    /// Point every cached inode at where its file now lives.
-+    ///
-+    /// An inode's stored path is how every later operation reaches the file --
-+    /// `getattr`, `open` and `setattr` all resolve it -- so an inode the guest
-+    /// already holds has to follow the file across a rename, or it goes on
-+    /// naming something that is no longer there. `do_lookup` repairs a path
-+    /// when the guest looks the name up again, but nothing makes it: a `stat`
-+    /// on a handle the guest already has never goes through lookup, and
-+    /// answers ENOENT.
-+    ///
-+    /// A renamed directory takes its whole subtree with it, hence the prefix
-+    /// pass rather than a single entry.
-+    fn update_paths_after_rename(&self, old_path: &Path, new_path: &Path) {
-+        let inodes = self.inodes.read().unwrap();
-+
-+        for data in inodes.values() {
-+            let path = data.get_path();
-+            if *path == old_path {
-+                data.update_path_if_changed(new_path);
-+            } else if let Ok(rest) = path.strip_prefix(old_path) {
-+                data.update_path_if_changed(&new_path.join(rest));
-+            }
-+        }
-+    }
-+
-     fn do_lookup(&self, ctx: &Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
-         let name_bytes = name.to_bytes();
-         if name_bytes == b"." {
-@@ -2412,18 +2506,11 @@ impl FileSystem for PassthroughFs {
-     ) -> io::Result<Entry> {
+-    /*
+-     * Current implementation relies on standard Windows symlink APIs,
+-     * which enforce host-side path validation.
+-     *
+-     * The Limitation is that absolute paths from the guest (e.g., "/etc/passwd") are treated as drive-relative
+-     * on Windows, so they are refused with EINVAL.
+-     *
+-     * TODO:
+-     * To support true absolute guest symlinks, we need to bypass the Win32 API
+-     * and manually set an IO_REPARSE_TAG_LX_SYMLINK reparse point using
+-     * DeviceIoControl. This will allow storing arbitrary Linux-style paths
+-     * without host-side resolution.
+-     */
+     fn symlink(
+         &self,
+         ctx: Context,
+@@ -2829,18 +2859,10 @@ impl FileSystem for PassthroughFs {
+ 
          let parent_path = self.inode_path(parent)?;
          let link_path = child_path(parent_path.as_path(), name)?;
 -        let depth = parent_path
@@ -420,39 +337,13 @@ index 116fb326..baf07965 100644
 -            .or_else(|_| std::os::windows::fs::symlink_dir(&target, &link_path))
 -            .map_err(win_err_to_linux)?;
 +
-+        // The target is stored exactly as the guest gave it -- an unterminated
-+        // Linux path, never translated to a Windows one. Nothing on the host
-+        // resolves it; only the guest, through `readlink`.
++        // The target is stored as the guest gave it: only the guest resolves it, through
++        // `readlink`.
 +        write_lx_symlink(&link_path, linkname.to_bytes()).map_err(win_err_to_linux)?;
+         let cleanup = CreatedEntry::new(&link_path);
  
          if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
-             if let Some(secctx) = extensions.secctx {
-@@ -2565,6 +2652,9 @@ impl FileSystem for PassthroughFs {
-                 return Err(win_err_to_linux(e));
-             }
-             fs::rename(&tmp, &old_path).map_err(win_err_to_linux)?;
-+            // Both names still exist; each now holds what the other did.
-+            self.update_paths_after_rename(&old_path, &new_path);
-+            self.update_paths_after_rename(&new_path, &old_path);
-             return Ok(());
-         }
- 
-@@ -2580,10 +2670,13 @@ impl FileSystem for PassthroughFs {
-             if res == 0 {
-                 return Err(win_err_to_linux(io::Error::last_os_error()));
-             }
-+            self.update_paths_after_rename(&old_path, &new_path);
-             return Ok(());
-         }
- 
--        fs::rename(&old_path, &new_path).map_err(win_err_to_linux)
-+        fs::rename(&old_path, &new_path).map_err(win_err_to_linux)?;
-+        self.update_paths_after_rename(&old_path, &new_path);
-+        Ok(())
-     }
- 
-     fn link(
-@@ -3282,38 +3375,6 @@ mod tests {
+@@ -3847,38 +3869,6 @@ mod tests {
          assert!(check_name(c"a").is_ok());
      }
  
@@ -491,7 +382,7 @@ index 116fb326..baf07965 100644
      #[test]
      fn a_lookup_stays_within_the_shared_directory() {
          let share = Share::new("lookup");
-@@ -3371,46 +3432,6 @@ mod tests {
+@@ -3936,46 +3926,6 @@ mod tests {
          assert_eq!(fs::read(&share.outside).unwrap(), b"host");
      }
  
@@ -520,7 +411,7 @@ index 116fb326..baf07965 100644
 -        let share = Share::new("symlink-up");
 -        fs::write(share.root.join("top"), b"top").unwrap();
 -        let cfg = Config {
--            root_dir: share.root.to_str().unwrap().to_owned(),
+-            root_dir: share.root.clone(),
 -            semantics: PermissionSemantics::LinuxSimplified,
 -            ..Default::default()
 -        };
@@ -535,10 +426,10 @@ index 116fb326..baf07965 100644
 -        assert!(made.file_type().is_symlink());
 -    }
 -
-     #[test]
-     fn an_xattr_name_that_is_not_one_stream_is_refused() {
-         for name in [
-@@ -3745,10 +3766,7 @@ mod tests {
+     /// The value `fs` holds for xattr `name` of `inode`.
+     fn xattr(fs: &PassthroughFs, inode: Inode, name: &CStr) -> Option<Vec<u8>> {
+         let count = match fs.getxattr(CTX, inode, name, 0) {
+@@ -4415,10 +4365,7 @@ mod tests {
              .unwrap();
  
          assert_eq!(link.attr.st_mode & libc::S_IFMT as u32, S_IFLNK as u32);

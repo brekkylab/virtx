@@ -28,7 +28,7 @@ from .image import (
 from .job import StartedJob
 from .package import Package, PackageAccess, PackageLimits
 from .project import Project
-from .sandbox import EgressPolicy, PortSpec, Sandbox, SandboxVolume, create_args
+from .sandbox import EgressPolicy, PortSpec, Sandbox, VolumeMount, create_args
 from .volume import Volume
 
 T = TypeVar("T")
@@ -435,7 +435,7 @@ class Client:
         disk_gib: int | None = None,
         gpu: bool | None = None,
         gpu_memory_mib: int | None = None,
-        volumes: Iterable[SandboxVolume | Mapping[str, Any]] = (),
+        volumes: Iterable[VolumeMount | Mapping[str, Any]] = (),
         abins: Iterable[str] = (),
         egress_policy: EgressPolicy | None = None,
         max: Mapping[str, int] | None = None,
@@ -513,11 +513,11 @@ class Client:
         disk_gib: int | None = None,
         gpu: bool | None = None,
         gpu_memory_mib: int | None = None,
-        volumes: Iterable[SandboxVolume | Mapping[str, Any]] = (),
+        volumes: Iterable[VolumeMount | Mapping[str, Any]] = (),
         abins: Iterable[str] = (),
         egress_policy: EgressPolicy | None = None,
     ) -> Sandbox:
-        """Make a sandbox of ``image``, with ``volumes`` mounted into it, each a ``SandboxVolume``,
+        """Make a sandbox of ``image``, with ``volumes`` mounted into it, each a ``VolumeMount``,
         and virtx's programs named in ``abins`` at ``/abin``, each with its ``SKILL.md`` at
         ``/abin/skills/{name}/``. ``ports`` are its TCP ports, each a number for one in it, or a
         ``PortSpec`` to say its side and what it is for: one in it is opened in it, reserved as it

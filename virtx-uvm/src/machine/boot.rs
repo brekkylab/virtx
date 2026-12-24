@@ -27,8 +27,8 @@
 //!
 //! # Volumes
 //!
-//! A [`VolumeMount`] of a volume kept on this host is one share for the volume's own files, and
-//! one more for each remote store mounted in it, at its path under the volume's. They go on
+//! A [`MachineVolume`] of a volume kept on this host is one share for the volume's own files, and
+//! one more for each source in it, at its path under the volume's. They go on
 //! after both disks, since a share takes no name from the order, and the agent mounts each by
 //! its tag once the overlay is the root -- in the order given, so a store's lands over the
 //! directory the volume's own share holds for it. A store is served from this process,
@@ -76,14 +76,12 @@ use std::convert::Infallible;
 use std::fs::File;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use krun::{
-    AttachContext, AttachDevice, BalloonDevice, BlockDevice, ConsoleDevice, DiskFormat,
+    BalloonDevice, BlockDevice, ConsoleDevice, DeviceManager as _, DiskFormat,
     FreePageReportingMode, FsDevice, FsOverlay, MmioDeviceManager, Payload, RngDevice, VmmBuilder,
-    VmmError,
 };
 use oci_spec::image::Config;
 use serde::{Deserialize, Serialize};
@@ -208,7 +206,7 @@ static CTRLOUT: OnceLock<Mutex<File>> = OnceLock::new();
 /// `ctrlout`, give it `io`, `ioin` and `ioout`, as its I/O port, and run.
 ///
 /// **This does not return.** The VMM exits this process with the guest's own status, so what
-/// comes back is a machine that could not be built, or a failure of the event loop.
+/// comes back is a machine that could not be built or started.
 ///
 /// On macOS the calling binary needs the `com.apple.security.hypervisor` entitlement.
 pub(super) fn boot(
@@ -247,13 +245,12 @@ pub(super) fn boot(
     let mut shares = Vec::new();
     for (dir, at, tag) in [(&abin, ABIN_DIR, ABIN_TAG), (&alib, ALIB_DIR, ALIB_TAG)] {
         let Some(dir) = dir else { continue };
-        let host = utf8(dir, at)?;
         info.mounts.push(wire::Mount::Share {
             tag: tag.to_owned(),
             at: at.to_owned(),
         });
         shares.push(
-            FsDevice::new_read_only(tag, host)
+            FsDevice::new_read_only(tag, dir)
                 .map_err(|e| Error::vmm(format!("sharing {at}"), e))?,
         );
     }
@@ -294,18 +291,19 @@ pub(super) fn boot(
         };
 
         holds.push(volume.hold()?);
+        #[cfg(windows)]
+        volume.carry_over_attributes()?;
         let tag = format!("{MOUNT_TAG}{}", shares.len());
         let files = volume.files();
         let shared = format!("volume {} at {at}", volume.name());
-        let host = utf8(&files, &shared)?;
         info.mounts.push(wire::Mount::Share {
             tag: tag.clone(),
             at: at.clone(),
         });
         // Read-only at the device, which is the whole of what `read_only` promises.
         let share = match asked.read_only {
-            true => FsDevice::new_read_only(&tag, host),
-            false => FsDevice::new(&tag, host),
+            true => FsDevice::new_read_only(&tag, &files),
+            false => FsDevice::new(&tag, &files),
         }
         .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
         // No lookup kept past its use: with an entry timeout of 0, and no other, virtio-fs has
@@ -322,7 +320,7 @@ pub(super) fn boot(
             share
         };
         shares.push(share);
-        for mount in volume.mounts() {
+        for mount in volume.sources() {
             let served =
                 Served::new(Arc::new(Remote::new(&mount.source)?)).map_err(|e| Error::Io {
                     context: format!("serving the mount at {} in {}", mount.path, volume.name()),
@@ -344,9 +342,9 @@ pub(super) fn boot(
     // environment, and end the machine when it does. The init binary and this config are
     // injected into the root through the overlay below, and `apply` is what appends
     // `init=/init.krun` to the kernel cmdline.
-    let init = krun_init::Config::builder()
-        .args(&[&format!("/{AGENT_NAME}")])
-        .env(&env.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut init = krun_init::Config::builder();
+    init.arg(&format!("/{AGENT_NAME}"))
+        .env_vars(&env.iter().map(String::as_str).collect::<Vec<_>>());
 
     // Leaked, because the root borrows it for as long as the machine runs, which is the rest
     // of the process.
@@ -373,11 +371,11 @@ pub(super) fn boot(
     let mut overlay = FsOverlay::new();
     for dir in ROOT_DIRS {
         overlay
-            .add_dir(dir, DIR_MODE)
+            .add_dir(dir.as_bytes(), DIR_MODE)
             .map_err(|e| Error::vmm(format!("making /{dir} on the boot root"), e))?;
     }
     overlay
-        .add_file(AGENT_NAME, AGENT, 0o755, false)
+        .add_file(AGENT_NAME.as_bytes(), AGENT, 0o755, false)
         .map_err(|e| Error::vmm("putting the agent on the boot root", e))?;
     init.apply(&mut overlay, &mut payload)
         .map_err(Error::Init)?;
@@ -443,12 +441,10 @@ pub(super) fn boot(
 
     // Read-only at the device and not merely in the guest's mount flags: what is behind
     // it is the layer files, shared with every other root filesystem over them.
-    let rootfs = utf8(&machine.rootfs, "the root's image")?;
-    let mut lower = BlockDevice::new("vda", rootfs, DiskFormat::Vmdk)
+    let mut lower = BlockDevice::new("vda", &machine.rootfs, DiskFormat::Vmdk)
         .map_err(|e| Error::vmm("attaching the root's image", e))?;
     lower.set_read_only(true);
 
-    let upper_path = utf8(&machine.upper, "the upper disk")?;
     // A sandbox's disk as the embedder's disks open it ([`crate::disks`]): read and written
     // through what they make of it, if anything, rather than as the file is.
     let opened = match &machine.sandbox_disk {
@@ -458,8 +454,10 @@ pub(super) fn boot(
         None => None,
     };
     let upper_device = match &opened {
-        Some(disk) => BlockDevice::with_storage("vdb", upper_path, DiskFormat::Raw, disk.storage()),
-        None => BlockDevice::new("vdb", upper_path, DiskFormat::Raw),
+        Some(disk) => {
+            BlockDevice::with_storage("vdb", &machine.upper, DiskFormat::Raw, disk.storage())
+        }
+        None => BlockDevice::new("vdb", &machine.upper, DiskFormat::Raw),
     }
     .map_err(|e| Error::vmm("attaching the upper disk", e))?;
     // Told its machine has booted, as its agent says it is ready.
@@ -498,9 +496,6 @@ pub(super) fn boot(
             ),
         ));
     }
-    if machine.spec.network {
-        devices.add(ToldOnStop);
-    }
     // The whole of what having neither is: no device -- see `net`.
     if info.network.is_some() {
         devices.add(net::device(
@@ -521,8 +516,8 @@ pub(super) fn boot(
         devices.add(share);
     }
 
-    let vmm = VmmBuilder::new()
-        .vcpus(machine.spec.vcpus)
+    let mut vmm = VmmBuilder::new();
+    vmm.vcpus(machine.spec.vcpus)
         .map_err(|e| Error::vmm(format!("{} vCPUs", machine.spec.vcpus), e))?
         .ram_mib(machine.spec.ram_mib)
         .map_err(|e| Error::vmm(format!("{} MiB of memory", machine.spec.ram_mib), e))?;
@@ -530,8 +525,7 @@ pub(super) fn boot(
     // names, without which it halts and is ended only once it has been silent; aarch64 through
     // PSCI. The Windows guest kernel has no ACPI.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-    let vmm = vmm
-        .acpi(true)
+    vmm.acpi(true)
         .map_err(|e| Error::vmm("describing the machine in ACPI", e))?;
     // A machine snapshotted as its agent waits, or restored from such a snapshot: one snapshot
     // per shape beside the sandboxes' disks, which the first machine of it takes as it boots on
@@ -558,20 +552,21 @@ pub(super) fn boot(
     // Read only where a snapshot is taken, on x86_64 Linux.
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let _ = save_and_boot;
-    let vmm = vmm.payload(payload).devices(devices);
+    vmm.payload(payload)
+        .devices(devices)
+        .prefault_memory(prefault_memory());
+    if machine.spec.network {
+        vmm.on_exit(told_on_stop);
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let vmm = match &restore {
-        Some(dir) => {
-            if restored.is_some() {
-                snapshot::restoring(dir);
-                log::warn!(target: super::machine::RESTORING_TARGET, "{}", dir.display());
-            }
-            vmm.restore(dir)
+    if let Some(dir) = &restore {
+        if restored.is_some() {
+            snapshot::restoring(dir);
+            log::warn!(target: super::machine::RESTORING_TARGET, "{}", dir.display());
         }
-        None => vmm,
-    };
+        vmm.restore(dir);
+    }
     let vmm = vmm
-        .prefault_memory(prefault_memory())
         .build()
         .map_err(|e| Error::vmm("building the machine", e))?;
     let handle = vmm
@@ -722,8 +717,10 @@ pub(super) fn boot(
     // Held for as long as the machine runs -- which is the rest of the process, whose end is
     // what lets them go.
     let _held = holds;
-    vmm.run();
-    Err(Error::EventLoop)
+    match vmm.run_and_exit() {
+        Ok(never) => match never {},
+        Err(e) => Err(Error::vmm("starting the machine", e)),
+    }
 }
 
 /// `info` with the host's wall clock now.
@@ -779,7 +776,7 @@ static TOLD_UNSENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// Tell the host what the embedder's code in this process told it, from a thread of its own, so
 /// the network's thread that told it never waits on the host reading: dropped while
 /// [`TOLD_WAITING`] wait already, and lost where it is not a machine's process. What waits as
-/// the machine stops is written first, for up to [`TOLD_ON_STOP`] ([`ToldOnStop`]).
+/// the machine stops is written first, for up to [`TOLD_ON_STOP`] ([`told_on_stop`]).
 pub(crate) fn tell_host(message: serde_json::Value) {
     use std::sync::atomic::Ordering::SeqCst;
     static TOLD: OnceLock<Option<std::sync::mpsc::SyncSender<serde_json::Value>>> = OnceLock::new();
@@ -804,22 +801,13 @@ pub(crate) fn tell_host(message: serde_json::Value) {
     }
 }
 
-/// What the embedder's code told, written to the host as the machine stops, for up to
-/// [`TOLD_ON_STOP`]: libkrun ends the process then, which would drop what the writer thread
+/// Wait for what the embedder's code told to be written to the host as the machine stops, for up
+/// to [`TOLD_ON_STOP`]: libkrun ends the process then, which would drop what the writer thread
 /// has not written yet.
-struct ToldOnStop;
-
-impl<'a> AttachDevice<'a> for ToldOnStop {
-    fn attach(self: Box<Self>, ctx: &mut AttachContext) -> std::result::Result<(), VmmError> {
-        ctx.push_exit_observer(Arc::new(Mutex::new(|| {
-            let deadline = Instant::now() + TOLD_ON_STOP;
-            while TOLD_UNSENT.load(std::sync::atomic::Ordering::SeqCst) > 0
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        })));
-        Ok(())
+fn told_on_stop() {
+    let deadline = Instant::now() + TOLD_ON_STOP;
+    while TOLD_UNSENT.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -899,16 +887,6 @@ fn published(ports: &[u16]) -> Result<Vec<(u16, TcpListener)>> {
     Ok(published)
 }
 
-/// The path of `what`, such as `/abin`, as libkrun takes it, which is a `&str`. Refused rather
-/// than lossily converted: a name with a replacement character in it opens some other file or
-/// none.
-fn utf8<'a>(path: &'a Path, what: &str) -> Result<&'a str> {
-    path.to_str().ok_or_else(|| Error::Io {
-        context: format!("the path of {what} is not valid UTF-8, which libkrun cannot name"),
-        source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
-    })
-}
-
 /// The directory `name` beside this executable, such as `alib/`, if there is one, with its
 /// programs made executable in the guest.
 fn beside(name: &str) -> Option<std::path::PathBuf> {
@@ -926,16 +904,12 @@ fn beside(name: &str) -> Option<std::path::PathBuf> {
 /// `browser`'s Chromium. `alib/`'s directories hold libraries, which the guest's loader maps
 /// whatever their mode, and many of them, so only its top level is marked.
 ///
-/// libkrun's virtiofs on Windows answers `0644` for a regular file unless an alternate data
-/// stream beside it, in libkrun's own `uid:gid:0mode` form, says otherwise -- and NTFS keeps no
-/// mode for an unpacked release to have brought. Every boot, so a directory replaced since is
-/// marked again. A file it fails on is said and skipped, as a host with no `alib/` is a machine
-/// without it.
+/// libkrun's virtiofs on Windows answers `0644` for a regular file unless its WSL extended
+/// attributes say otherwise -- and NTFS keeps no mode for an unpacked release to have brought.
+/// Every boot, so a directory replaced since is marked again. A file it fails on is said and
+/// skipped, as a host with no `alib/` is a machine without it.
 #[cfg(windows)]
-fn executable(dir: &Path, deep: bool) {
-    const OVERRIDE_STAT: &str = ":user.containers.override_stat";
-    const ROOT_EXECUTABLE: &str = "0:0:0100755";
-
+fn executable(dir: &std::path::Path, deep: bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -946,9 +920,7 @@ fn executable(dir: &Path, deep: bool) {
         if !path.is_file() {
             continue;
         }
-        let mut stream = path.clone().into_os_string();
-        stream.push(OVERRIDE_STAT);
-        if let Err(e) = std::fs::write(std::path::PathBuf::from(stream), ROOT_EXECUTABLE) {
+        if let Err(e) = crate::lx::set_owner_and_mode(&path, 0, 0, 0o100_755) {
             log::warn!(
                 "{} will not be executable in the guest: {e}",
                 path.display()

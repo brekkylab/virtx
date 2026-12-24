@@ -25,8 +25,9 @@ use futures_util::{
 };
 use http::{HeaderMap, Method, Request, StatusCode, header};
 use virtx_core::{
-    ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxJobEnd, SandboxJobEndReason,
-    SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxState, SandboxVolume, Step,
+    EgressPolicy, EgressTarget, ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxExecArgs,
+    SandboxJobEnd, SandboxJobEndReason, SandboxJobEntry, SandboxPort, SandboxResizeArgs,
+    SandboxState, Step, VolumeMount,
 };
 use virtx_uvm::backend::{Backing, Held, Refusal, Stored, Wanted};
 use virtx_uvm::disks::{Disks, DynStorage, Held as DiskHeld, MachineDisk, set_disks};
@@ -34,8 +35,8 @@ use virtx_uvm::outward::{self, Outward};
 use virtx_uvm::runs::{self, Ran};
 use virtx_uvm::{
     Admission, BuildError, DEFAULT_DISK_GIB, Files, ImageStore, Machine, MachineConfig,
-    MachineError, MachineSpec, NoRoom, Reference, RegistryClient, Room, Sandbox, SandboxError,
-    SandboxJob, StorageBackend, VolumeError, VolumeMount, VolumeStore, build_step,
+    MachineError, MachineSpec, MachineVolume, NoRoom, Reference, RegistryClient, Room, Sandbox,
+    SandboxError, SandboxJob, StorageBackend, VolumeError, VolumeStore, build_step,
 };
 
 /// What this binary is spawned with to be a machine.
@@ -163,8 +164,10 @@ async fn run(
     cmd: &[&str],
     timeout: Option<Duration>,
 ) -> Result<(Vec<String>, i32), SandboxError> {
-    let cmd = cmd.iter().map(|arg| arg.to_string()).collect();
-    let job = sandbox.exec(cmd, false, timeout).await?;
+    let cmd: Vec<String> = cmd.iter().map(|arg| arg.to_string()).collect();
+    let mut args = SandboxExecArgs::new(cmd);
+    args.timeout_ms = timeout.map(|timeout| timeout.as_millis() as u64);
+    let job = sandbox.exec(args).await?;
     let mut events = std::pin::pin!(Arc::clone(job.log()).events(&HeaderMap::new()));
     let mut lines = Vec::new();
     while let Some(Ok(event)) = events.next().await {
@@ -366,14 +369,10 @@ async fn a_kept_sandbox_is_known_again_past_its_server_parked_with_what_it_wrote
     let gone = home.sandbox(&small(), None).await;
     let write = ["sh", "-c", "echo kept > /root/kept"];
     assert_eq!(run(&kept, &write, None).await.unwrap().1, 0);
-    let running = kept
-        .exec(vec!["sleep".into(), "600".into()], false, None)
-        .await;
+    let running = kept.exec(SandboxExecArgs::new(["sleep", "600"])).await;
     let running = running.unwrap();
     let sleeping = running.get().id;
-    let deleted = gone
-        .exec(vec!["sleep".into(), "600".into()], false, None)
-        .await;
+    let deleted = gone.exec(SandboxExecArgs::new(["sleep", "600"])).await;
     let deleted = deleted.unwrap();
     assert!(
         home.kept().is_empty(),
@@ -609,12 +608,12 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
     assert!(backing.set(Arc::clone(&told) as Arc<dyn StorageBackend>));
     let mut args = small();
     args.volumes = vec![
-        SandboxVolume {
+        VolumeMount {
             volume: Some("rw".into()),
             path: "/rw".into(),
             readonly: false,
         },
-        SandboxVolume {
+        VolumeMount {
             volume: Some("ro".into()),
             path: "/ro".into(),
             readonly: true,
@@ -748,13 +747,51 @@ async fn a_job_writes_its_output_and_ends_with_its_code_or_its_timeout(home: Hom
     close(sandbox).await;
 }
 
+async fn a_job_runs_with_the_variables_and_in_the_directory_it_is_given(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    // Its variables over the guest's, `HOME` among them, in a directory made first.
+    let script = r#"echo "$GREETING $HOME"; pwd"#;
+    let args = SandboxExecArgs::new(["sh", "-c", script])
+        .env("GREETING", "hi there")
+        .env("HOME", "/work")
+        .cwd("/work/a/b");
+    let job = sandbox.exec(args).await.unwrap();
+    let mut events = std::pin::pin!(Arc::clone(job.log()).events(&HeaderMap::new()));
+    let mut said = Vec::new();
+    while let Some(Ok(event)) = events.next().await {
+        match entry(&event) {
+            SandboxJobEntry::Stdout(line) => said.push(line),
+            SandboxJobEntry::End(end) => {
+                assert_eq!(end.code, 0);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(said, ["hi there /work", "/work/a/b"]);
+    // The next job has the guest's own again.
+    let unset = ["sh", "-c", r#"echo "[$GREETING]"; pwd"#];
+    let (lines, code) = run(&sandbox, &unset, None).await.unwrap();
+    assert_eq!((&lines[0][..], code), ("[]", 0));
+    assert_ne!(lines[1], "/work/a/b");
+    // A directory that cannot be made is why it did not start.
+    let args = SandboxExecArgs::new(["true"]).cwd("/proc/version/x");
+    let started = sandbox.exec(args).await;
+    assert!(
+        matches!(started, Err(SandboxError::NotStarted(_))),
+        "{:?}",
+        started.err()
+    );
+    close(sandbox).await;
+}
+
 async fn a_removed_job_is_killed_and_its_sandbox_kept(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     // It says `started` once its child in the background is there.
     let cmd = ["sh", "-c", "sleep 30 & echo started; sleep 30"]
         .map(String::from)
         .to_vec();
-    let job = sandbox.exec(cmd, false, None).await.unwrap();
+    let job = sandbox.exec(SandboxExecArgs::new(cmd)).await.unwrap();
     let mut events = std::pin::pin!(Arc::clone(job.log()).events(&HeaderMap::new()));
     let first = events.next().await.unwrap().unwrap();
     assert_eq!(entry(&first), SandboxJobEntry::Stdout("started".into()));
@@ -862,7 +899,10 @@ async fn a_job_s_stdin_is_written_until_it_is_closed(home: Home) {
     let cmd = ["sh", "-c", "tr a-z A-Z; echo done"]
         .map(String::from)
         .to_vec();
-    let job = sandbox.exec(cmd, true, None).await.unwrap();
+    let job = sandbox
+        .exec(SandboxExecArgs::new(cmd).stdin(true))
+        .await
+        .unwrap();
     let id = job.get().id;
     sandbox
         .write_stdin(&id, "hello\n".into(), false)
@@ -896,7 +936,7 @@ async fn a_job_s_stdin_is_written_until_it_is_closed(home: Home) {
     let cmd = ["sh", "-c", "sleep 1; cat; echo eof"]
         .map(String::from)
         .to_vec();
-    let job = sandbox.exec(cmd, false, None).await.unwrap();
+    let job = sandbox.exec(SandboxExecArgs::new(cmd)).await.unwrap();
     let refused = sandbox.write_stdin(&job.get().id, "x".into(), false).await;
     assert!(
         matches!(refused, Err(SandboxError::JobEnded(_))),
@@ -912,7 +952,10 @@ async fn a_job_s_stdin_is_written_until_it_is_closed(home: Home) {
 async fn stdin_a_job_does_not_read_holds_back_its_writer_and_nothing_else(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let cmd = ["sleep", "600"].map(String::from).to_vec();
-    let sleeper = sandbox.exec(cmd, true, None).await.unwrap();
+    let sleeper = sandbox
+        .exec(SandboxExecArgs::new(cmd).stdin(true))
+        .await
+        .unwrap();
     let id = sleeper.get().id;
     // Far past what its pipe holds: not written while nothing reads it.
     let writing = {
@@ -950,7 +993,10 @@ async fn a_stdin_its_process_closes_refuses_writes_and_says_how_much_went_in(hom
 
     // An empty write asks whether the stdin still has a reader.
     let cmd = ["sh", "-c", "cat >/dev/null"].map(String::from).to_vec();
-    let reading = sandbox.exec(cmd, true, None).await.unwrap();
+    let reading = sandbox
+        .exec(SandboxExecArgs::new(cmd).stdin(true))
+        .await
+        .unwrap();
     let id = reading.get().id;
     sandbox
         .write_stdin(&id, String::new(), false)
@@ -963,7 +1009,10 @@ async fn a_stdin_its_process_closes_refuses_writes_and_says_how_much_went_in(hom
     let cmd = ["sh", "-c", "exec 0<&-; echo closed; sleep 300"]
         .map(String::from)
         .to_vec();
-    let closed = sandbox.exec(cmd, true, None).await.unwrap();
+    let closed = sandbox
+        .exec(SandboxExecArgs::new(cmd).stdin(true))
+        .await
+        .unwrap();
     let id = closed.get().id;
     let mut events = std::pin::pin!(Arc::clone(closed.log()).events(&HeaderMap::new()));
     let first = events.next().await.unwrap().unwrap();
@@ -977,7 +1026,10 @@ async fn a_stdin_its_process_closes_refuses_writes_and_says_how_much_went_in(hom
     let cmd = ["sh", "-c", "head -c 1 >/dev/null; exec 0<&-; sleep 300"]
         .map(String::from)
         .to_vec();
-    let cut = sandbox.exec(cmd, true, None).await.unwrap();
+    let cut = sandbox
+        .exec(SandboxExecArgs::new(cmd).stdin(true))
+        .await
+        .unwrap();
     let id = cut.get().id;
     let of = 1u64 << 20;
     let refused = sandbox
@@ -1003,7 +1055,10 @@ async fn writes_past_what_the_guest_holds_are_turned_away_and_leave_its_stdin_op
     ]
     .map(String::from)
     .to_vec();
-    let counter = sandbox.exec(cmd, true, None).await.unwrap();
+    let counter = sandbox
+        .exec(SandboxExecArgs::new(cmd).stdin(true))
+        .await
+        .unwrap();
     let id = counter.get().id;
     // Writes given up on unanswered: the first past what its pipe holds, the rest held in the
     // guest behind it, until one finds no room.
@@ -1059,8 +1114,10 @@ async fn writes_past_what_the_guest_holds_are_turned_away_and_leave_its_stdin_op
 async fn a_job_s_end_says_why_the_server_ended_it_and_only_then(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let start = async |cmd: &[&str], timeout: Option<Duration>| {
-        let cmd = cmd.iter().map(|arg| arg.to_string()).collect();
-        sandbox.exec(cmd, false, timeout).await.unwrap()
+        let cmd: Vec<String> = cmd.iter().map(|arg| arg.to_string()).collect();
+        let mut args = SandboxExecArgs::new(cmd);
+        args.timeout_ms = timeout.map(|timeout| timeout.as_millis() as u64);
+        sandbox.exec(args).await.unwrap()
     };
     // The last entry of `job`'s log, read to its end.
     let end = async |job: &SandboxJob| {
@@ -1126,7 +1183,7 @@ async fn a_job_s_end_says_why_the_server_ended_it_and_only_then(home: Home) {
     // so, apart from its own removal.
     let deleting = home.sandbox(&small(), None).await;
     let cmd = ["sleep", "300"].map(String::from).to_vec();
-    let job = deleting.exec(cmd, false, None).await.unwrap();
+    let job = deleting.exec(SandboxExecArgs::new(cmd)).await.unwrap();
     let reading = tokio::spawn({
         let job = Arc::clone(&job);
         async move { end(&job).await }
@@ -1147,8 +1204,8 @@ async fn a_command_its_memory_runs_out_of_ends_oom_and_one_killed_otherwise_does
     let sandbox = home.sandbox(&small(), None).await;
     // How `cmd` ended, read from its log to its end.
     let ended = async |cmd: &[&str]| {
-        let cmd = cmd.iter().map(|arg| arg.to_string()).collect();
-        let job = sandbox.exec(cmd, false, None).await.unwrap();
+        let cmd: Vec<String> = cmd.iter().map(|arg| arg.to_string()).collect();
+        let job = sandbox.exec(SandboxExecArgs::new(cmd)).await.unwrap();
         let mut events = std::pin::pin!(Arc::clone(job.log()).events(&HeaderMap::new()));
         let mut last = None;
         while let Some(Ok(event)) = events.next().await {
@@ -1256,7 +1313,7 @@ fn machine() -> (String, String) {
 async fn a_machine_holds_no_descriptor_for_a_volume_s_file_its_guest_is_done_with(home: Home) {
     home.volumes.create("data").unwrap();
     let args = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: false,
@@ -1529,7 +1586,7 @@ async fn a_sandbox_is_parked_when_asked_unless_in_use_or_parked_anyway(home: Hom
 
     // A job boots it again, over what it wrote; while one runs, it is refused.
     let cmd = ["sleep", "30"].map(String::from).to_vec();
-    let job = sandbox.exec(cmd, false, None).await.unwrap();
+    let job = sandbox.exec(SandboxExecArgs::new(cmd)).await.unwrap();
     assert!(sandbox.is_up());
     assert!(matches!(sandbox.park().await, Err(SandboxError::InUse(_))));
     assert!(sandbox.is_up());
@@ -1729,7 +1786,7 @@ async fn a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_w
     let writes =
         "i=0; while :; do i=$((i+1)); head -c 65536 /dev/urandom > /root/w.$((i % 64)); done";
     let writing = sandbox
-        .exec(vec!["sh".into(), "-c".into(), writes.into()], false, None)
+        .exec(SandboxExecArgs::new(["sh", "-c", writes]))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1762,7 +1819,7 @@ async fn a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_w
     // Each copy, as another machine reads it: its journal replayed as a mount does, and then
     // clean, with what was written before it.
     let checking = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("copies".into()),
             path: "/copies".into(),
             readonly: false,
@@ -1810,7 +1867,7 @@ async fn a_machine_paused_past_the_silence_bound_runs_on(home: Home) {
     .await
     .unwrap();
     let waiting = sandbox
-        .exec(vec!["sleep".into(), "120".into()], false, None)
+        .exec(SandboxExecArgs::new(["sleep", "120"]))
         .await
         .unwrap();
     let machine = sandbox.machine().await.unwrap();
@@ -1950,7 +2007,7 @@ async fn a_resized_sandbox_boots_so_with_its_disk_grown_and_is_kept_so(home: Hom
     said(&sandbox, write).await;
 
     // In use: its vCPUs and memory refused, and its disk grown at its next boot, left up.
-    let sleeping = sandbox.exec(vec!["sleep".into(), "600".into()], false, None);
+    let sleeping = sandbox.exec(SandboxExecArgs::new(["sleep", "600"]));
     let sleeping = sleeping.await.unwrap().get().id;
     let refused = sandbox.resize(&resize(Some(3), None, None)).await;
     assert!(
@@ -2038,7 +2095,7 @@ async fn a_sandbox_s_args_are_what_it_was_made_with_as_last_resized(home: Home) 
     home.volumes.create("data").unwrap();
     let asked = SandboxCreateArgs {
         name: Some("named".to_owned()),
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: true,
@@ -2333,6 +2390,37 @@ async fn a_sandbox_s_machine_measures_itself_where_the_server_watches(home: Home
     );
 }
 
+/// A sandbox's egress policy is held at its machine's gateway: a name it allows resolves and what
+/// it resolved to is reached, a name it does not is no name, and an address goes only where a
+/// rule or a lookup lets it.
+async fn a_sandbox_s_egress_policy_is_held_at_its_gateway(home: Home) {
+    let policy = EgressPolicy::new()
+        .allow(EgressTarget::Host("dns.google".into()))
+        .allow(EgressTarget::Cidr("1.1.1.0/24".into()));
+    let args = small().egress_policy(policy);
+    let sandbox = home.sandbox(&args, None).await;
+    // Public addresses by number first, before any lookup pins one: Quad9's is no rule's.
+    let script = "nc -z -w 5 9.9.9.9 443; echo $?; nc -z -w 5 1.1.1.1 443; echo $?; \
+        nc -z -w 5 dns.google 443; echo $?; nc -z -w 5 example.com 443; echo $?";
+    let (lines, _) = run(&sandbox, &["sh", "-c", script], None).await.unwrap();
+    let codes: Vec<_> = lines
+        .iter()
+        .filter(|line| line.parse::<i32>().is_ok())
+        .collect();
+    assert_eq!(codes.len(), 4, "{lines:?}");
+    assert_ne!(
+        codes[0], "0",
+        "an address no rule allows is reached: {lines:?}"
+    );
+    assert_eq!(
+        codes[1], "0",
+        "an address a CIDR allows is not reached: {lines:?}"
+    );
+    assert_eq!(codes[2], "0", "an allowed name is not reached: {lines:?}");
+    assert_ne!(codes[3], "0", "a name no rule allows is reached: {lines:?}");
+    close(sandbox).await;
+}
+
 /// Each way through a port, the guest's listener on its loopback alone for the way in.
 async fn a_sandbox_s_published_ports_carry_megabytes_each_way(home: Home) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2585,7 +2673,7 @@ async fn an_image_s_working_directory_under_a_volume_is_made_in_the_volume(home:
     let volume = home.volumes.create("data").unwrap();
     let image = small_working_in(&home, "/data/app");
     let mounting = |readonly| SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".into()),
             path: "/data".into(),
             readonly,
@@ -2626,6 +2714,7 @@ async fn built_in(
         gpu_memory_mib: None,
         network: false,
         outward: None,
+        egress_policy: None,
     };
     let mut said = Vec::new();
     let step = Step::run(command);
@@ -2873,6 +2962,7 @@ async fn a_build_s_machine_takes_no_snapshot(home: Home) {
         gpu_memory_mib: None,
         network: false,
         outward: None,
+        egress_policy: None,
     };
     let started = std::time::SystemTime::now();
     let step = virtx_core::Step::Run("echo built > /built".into());
@@ -3205,7 +3295,7 @@ async fn a_signal_ends_a_job_with_every_process_it_started(home: Home) {
     let cmd = ["sh", "-c", "sleep 60 & echo started; sleep 60"]
         .map(String::from)
         .to_vec();
-    let job = sandbox.exec(cmd, false, None).await.unwrap();
+    let job = sandbox.exec(SandboxExecArgs::new(cmd)).await.unwrap();
     // Once it has started its child.
     let mut events = std::pin::pin!(Arc::clone(job.log()).events(&HeaderMap::new()));
     let first = events.next().await.unwrap().unwrap();
@@ -3259,7 +3349,7 @@ async fn sandboxes_made_at_once_each_run_their_own(home: Home) {
 async fn a_sandbox_closed_twice_at_once_ends_once(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
     let cmd = ["sleep", "30"].map(String::from).to_vec();
-    let job = sandbox.exec(cmd, false, None).await.unwrap();
+    let job = sandbox.exec(SandboxExecArgs::new(cmd)).await.unwrap();
     tokio::join!(close(Arc::clone(&sandbox)), close(Arc::clone(&sandbox)));
     assert_eq!(sandbox.answer().state, SandboxState::Exited);
     assert!(!job.get().running);
@@ -3288,8 +3378,9 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
             gpu_memory_mib: None,
             network: false,
             outward: None,
+            egress_policy: None,
         },
-        volumes: vec![VolumeMount {
+        volumes: vec![MachineVolume {
             path: Some(volume.path().to_path_buf()),
             at: "/data".into(),
             read_only: false,
@@ -3321,7 +3412,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
 async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Home) {
     home.volumes.create("data").unwrap();
     let mounting = |readonly| SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".into()),
             path: "/data".into(),
             readonly,
@@ -3353,7 +3444,7 @@ async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Hom
 async fn a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode(home: Home) {
     home.volumes.create("data").unwrap();
     let args = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".to_owned()),
             path: "/data".to_owned(),
             readonly: false,
@@ -3378,6 +3469,65 @@ async fn a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode(home: Home)
     close(reader).await;
 }
 
+/// A volume an earlier virtx made on Windows, whose files' owners, modes and xattrs are in streams
+/// of theirs, is mounted with them, by two machines at once, and keeps what the guest changes.
+#[cfg(windows)]
+async fn a_volume_whose_attributes_are_in_streams_is_mounted_with_them(home: Home) {
+    let volume = home.volumes.create("data").unwrap();
+    let files = volume.files();
+    std::fs::create_dir(files.join("dir")).unwrap();
+    std::fs::write(files.join("dir/tool"), "#!/bin/sh\necho ran\n").unwrap();
+    std::fs::write(files.join("secret"), "secret").unwrap();
+    for (stream, value) in [
+        ("dir:user.containers.override_stat", "1000:1000:040750"),
+        (
+            "dir/tool:user.containers.override_stat",
+            "1000:1000:0100755",
+        ),
+        ("dir/tool:user.note", "noted"),
+        ("secret:user.containers.override_stat", "0:0:0100600"),
+    ] {
+        std::fs::write(files.join(stream), value).unwrap();
+    }
+    let args = SandboxCreateArgs {
+        volumes: vec![VolumeMount {
+            volume: Some("data".to_owned()),
+            path: "/data".to_owned(),
+            readonly: false,
+        }],
+        ..SandboxCreateArgs::new(DEBIAN)
+    };
+    let (one, other) = tokio::join!(home.sandbox(&args, None), home.sandbox(&args, None));
+    // `getxattr(2)`, which the image has no program for.
+    let seen = "cd /data && stat -c '%n %u:%g %a' dir dir/tool secret && dir/tool \
+        && perl -e '($p, $k, $b) = (\"dir/tool\", \"user.note\", \"\\0\" x 64); \
+           $n = syscall(191, $p, $k, $b, 64); \
+           print substr($b, 0, $n), \"\\n\"'";
+    for sandbox in [&one, &other] {
+        let (lines, code) = run(sandbox, &["sh", "-c", seen], None).await.unwrap();
+        assert_eq!(
+            lines,
+            [
+                "dir 1000:1000 750",
+                "dir/tool 1000:1000 755",
+                "secret 0:0 600",
+                "ran",
+                "noted"
+            ]
+        );
+        assert_eq!(code, 0);
+    }
+    let change = ["chmod", "640", "/data/secret"];
+    assert_eq!(run(&one, &change, None).await.unwrap().1, 0);
+    close(one).await;
+    close(other).await;
+    let after = home.sandbox(&args, None).await;
+    let stat = ["stat", "-c", "%a", "/data/secret"];
+    let changed = (vec!["640".to_owned()], 0);
+    assert_eq!(run(&after, &stat, None).await.unwrap(), changed);
+    close(after).await;
+}
+
 /// A machine with more virtio-mmio devices than the 16 legacy interrupt lines hold boots, and
 /// each answers: five volumes over the seven devices this sandbox has without them, the last
 /// two of the twelve on lines past 15.
@@ -3389,7 +3539,7 @@ async fn a_sandbox_mounting_many_volumes_reaches_each(home: Home) {
     let args = SandboxCreateArgs {
         volumes: names
             .iter()
-            .map(|name| SandboxVolume {
+            .map(|name| VolumeMount {
                 volume: Some(name.to_string()),
                 path: format!("/{name}"),
                 readonly: false,
@@ -3646,7 +3796,7 @@ async fn gpu_sandboxes_made_at_once_each_compute_their_own(home: Home) {
 async fn a_parked_sandbox_holds_its_volume_against_removal(home: Home) {
     home.volumes.create("data").unwrap();
     let mounting = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".into()),
             path: "/data".into(),
             readonly: false,
@@ -3674,7 +3824,7 @@ async fn a_parked_sandbox_holds_its_volume_against_removal(home: Home) {
 async fn a_volume_mounted_over_etc_is_left_without_a_resolver_file(home: Home) {
     home.volumes.create("etc").unwrap();
     let mounting = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("etc".into()),
             path: "/etc".into(),
             readonly: false,
@@ -3695,9 +3845,7 @@ async fn a_volume_mounted_over_etc_is_left_without_a_resolver_file(home: Home) {
 /// write under it as under the rest of the root.
 async fn an_anonymous_volume_takes_an_overlay_which_the_root_refuses(home: Home) {
     use http_body_util::BodyExt as _;
-    let sandbox = home
-        .sandbox(&small().anonymous_volume("/media"), None)
-        .await;
+    let sandbox = home.sandbox(&small().volume("/media"), None).await;
     let said = async |cmd: &str, dir: &str| run(&sandbox, &["sh", "-c", cmd, dir], None).await;
     // Alpine's image has directories in `/media`.
     let is = "ls -A $0; awk -v at=$0 '$2 == at {print $3}' /proc/mounts";
@@ -3751,9 +3899,7 @@ async fn an_anonymous_volume_takes_an_overlay_which_the_root_refuses(home: Home)
 /// to it, and the mode and owner a job gave it, are kept across its machine's stops, its disk's
 /// growing and its server's ending, and go with the sandbox.
 async fn an_anonymous_volume_keeps_what_it_holds_as_the_rest_of_its_disk_does(home: Home) {
-    let mut args = small()
-        .anonymous_volume("/tmp")
-        .anonymous_volume("/made/here");
+    let mut args = small().volume("/tmp").volume("/made/here");
     args.disk_gib = Some(1);
     let sandbox = home.making(&args, None, true).await.unwrap();
     let said = async |sandbox: &Arc<Sandbox>, cmd: &str| -> Vec<String> {
@@ -3808,9 +3954,9 @@ async fn an_anonymous_volume_is_mounted_in_order_with_the_named_ones(home: Home)
     let outer = home.volumes.create("outer").unwrap();
     let inner = home.volumes.create("inner").unwrap();
     let args = small()
-        .volume("outer", "/outer")
-        .anonymous_volume("/outer/scratch")
-        .volume("inner", "/outer/scratch/inner");
+        .volume(VolumeMount::new("/outer").volume("outer"))
+        .volume("/outer/scratch")
+        .volume(VolumeMount::new("/outer/scratch/inner").volume("inner"));
     let sandbox = home.sandbox(&args, None).await;
     let write = "for at in /outer /outer/scratch /outer/scratch/inner; do \
         echo $at > $at/file || exit 1; done; \
@@ -3860,13 +4006,13 @@ async fn a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused(home: Hom
     home.volumes.create("data").unwrap();
     for (args, why) in [
         (
-            small().anonymous_volume("/etc/hostname"),
+            small().volume("/etc/hostname"),
             "an anonymous volume at /etc/hostname: File exists (os error 17)",
         ),
         (
             small()
-                .readonly_volume("data", "/data")
-                .anonymous_volume("/data/scratch"),
+                .volume(VolumeMount::new("/data").volume("data").readonly())
+                .volume("/data/scratch"),
             "an anonymous volume at /data/scratch: Read-only file system (os error 30)",
         ),
     ] {
@@ -3890,8 +4036,8 @@ async fn an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume(h
     let data = home.volumes.create("data").unwrap();
     std::fs::create_dir(data.files().join("scratch")).unwrap();
     let args = small()
-        .readonly_volume("data", "/data")
-        .anonymous_volume("/data/scratch");
+        .volume(VolumeMount::new("/data").volume("data").readonly())
+        .volume("/data/scratch");
     let sandbox = home.sandbox(&args, None).await;
     let write = "echo here > /data/scratch/file && cat /data/scratch/file; touch /data/file 2>&1";
     let (said, code) = run(&sandbox, &["sh", "-c", write], None).await.unwrap();
@@ -3911,7 +4057,7 @@ async fn an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume(h
 /// job has cleared the way.
 async fn a_sandbox_boots_without_an_anonymous_volume_whose_way_a_job_blocked(home: Home) {
     let park = Some(Duration::from_millis(500));
-    let sandbox = home.sandbox(&small().anonymous_volume("/a/b"), park).await;
+    let sandbox = home.sandbox(&small().volume("/a/b"), park).await;
     let said = async |cmd: &str| run(&sandbox, &["sh", "-c", cmd], None).await.unwrap();
     let block = "echo kept > /a/b/kept && mv /a /moved && touch /a";
     assert_eq!(said(block).await, (vec![], 0));
@@ -4078,7 +4224,7 @@ async fn of_two_conditional_writes_to_a_mounted_volume_s_file_one_lands(home: Ho
 
     home.volumes.create("data").unwrap();
     let mounting = SandboxCreateArgs {
-        volumes: vec![SandboxVolume {
+        volumes: vec![VolumeMount {
             volume: Some("data".into()),
             path: "/data".into(),
             readonly: false,
@@ -4408,6 +4554,7 @@ fn main() -> ExitCode {
         a_fork_bomb_out_of_memory_leaves_the_sandbox_answering,
         a_job_writes_its_output_and_ends_with_its_code_or_its_timeout,
         an_idle_sandbox_s_machine_stops_and_boots_again_with_what_it_wrote,
+        a_job_runs_with_the_variables_and_in_the_directory_it_is_given,
         a_removed_job_is_killed_and_its_sandbox_kept,
         a_job_ends_with_its_process_not_with_what_it_left_running,
         a_job_s_stdin_is_written_until_it_is_closed,
@@ -4430,6 +4577,7 @@ fn main() -> ExitCode {
         a_sandbox_s_disk_is_made_whole_by_the_embedder_before_it_is_grown,
         a_sandbox_s_args_are_what_it_was_made_with_as_last_resized,
         a_sandbox_without_a_network_reaches_nothing_off_its_machine,
+        a_sandbox_s_egress_policy_is_held_at_its_gateway,
         a_sandbox_s_published_ports_carry_megabytes_each_way,
         a_sandbox_s_port_on_local_is_reached_while_it_is_taken,
         a_sandbox_s_iptables_adds_the_rules_a_container_engine_does,
@@ -4487,7 +4635,7 @@ fn main() -> ExitCode {
             a_guest_that_powers_itself_off_ends_its_machine_and_its_jobs
         ]);
     }
-    // A Windows host keeps a volume's file's owner and mode in a stream of the file, and a macOS
+    // A Windows host keeps a volume's file's owner and mode in its extended attributes, and a macOS
     // host in an xattr. On a Linux host they are the host file's own: a server that does not run
     // as 1000:1000 needs CAP_CHOWN for the guest's `chown`, which GitHub's runners do not give
     // it, and the host's kernel clears the setuid bit when one without CAP_FSETID writes the file.
@@ -4496,6 +4644,10 @@ fn main() -> ExitCode {
             a_volume_s_file_emptied_by_a_write_keeps_its_owner_and_mode
         ]);
     }
+    #[cfg(windows)]
+    beside.extend(tests![
+        a_volume_whose_attributes_are_in_streams_is_mounted_with_them
+    ]);
     let filter = filter(env::args().skip(1));
     let chosen = |tests: Vec<(&'static str, Test)>| {
         let chosen = tests

@@ -11,14 +11,14 @@ Mapping the kernel from its file page by page made a machine's boot wait on page
 
 When upstream copies the kernel, or maps it populated.
 ---
- src/libkrun/src/vmm/builder.rs | 48 +++++++++++++++++++++++++++++++---
- 1 file changed, 44 insertions(+), 4 deletions(-)
+ src/libkrun/src/vmm/builder.rs | 44 ++++++++++++++++++++++++++++++----
+ 1 file changed, 40 insertions(+), 4 deletions(-)
 
 diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
-index 4862a96b..8af054f4 100644
+index 3e618746..911ed7e8 100644
 --- a/src/libkrun/src/vmm/builder.rs
 +++ b/src/libkrun/src/vmm/builder.rs
-@@ -596,11 +596,21 @@ pub enum Payload {
+@@ -603,11 +603,21 @@ pub enum Payload {
          not(feature = "tee"),
          not(target_os = "windows")
      ))]
@@ -41,7 +41,7 @@ index 4862a96b..8af054f4 100644
      ))]
      KernelCopy,
      #[cfg(not(target_os = "windows"))]
-@@ -644,8 +654,25 @@ pub fn choose_payload(vm_resources: &VmResources) -> Result<Payload, StartMicrov
+@@ -651,8 +661,25 @@ pub fn choose_payload(vm_resources: &VmResources) -> Result<Payload, StartMicrov
          #[cfg(feature = "tee")]
          return Ok(Payload::Tee);
  
@@ -68,7 +68,7 @@ index 4862a96b..8af054f4 100644
  
          #[cfg(any(
              target_arch = "aarch64",
-@@ -1825,7 +1852,13 @@ pub fn load_payload(
+@@ -1852,7 +1879,13 @@ pub fn load_payload(
          #[cfg(any(
              target_arch = "aarch64",
              target_arch = "riscv64",
@@ -83,18 +83,14 @@ index 4862a96b..8af054f4 100644
          ))]
          Payload::KernelCopy => {
              let (kernel_entry_addr, kernel_host_addr, kernel_guest_addr, kernel_size) =
-@@ -2138,7 +2171,14 @@ pub fn create_guest_memory(
+@@ -2165,7 +2198,10 @@ pub fn create_guest_memory(
              let fw: Option<(u64, usize)> = None;
              arch::arch_memory_regions(mem_size, None, 0, external_kernel.initramfs_size, fw)
          }
 -        #[cfg(target_os = "windows")]
 +        #[cfg(any(
 +            target_os = "windows",
-+            all(
-+                target_os = "linux",
-+                not(feature = "tee"),
-+                not(feature = "vhost-user")
-+            )
++            all(target_os = "linux", not(feature = "tee"), not(feature = "vhost-user"))
 +        ))]
          Payload::KernelCopy => arch::arch_memory_regions(mem_size, None, 0, 0, None),
          #[cfg(feature = "tee")]

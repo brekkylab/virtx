@@ -1,4 +1,4 @@
-// Images, volumes and their mounts, sandboxes, and the jobs of images and sandboxes,
+// Images, volumes and their sources, sandboxes, and the jobs of images and sandboxes,
 // against the fixture's `virtx-stdio`, and its `virtx-server-tcp` where a port is forwarded.
 
 import assert from 'node:assert/strict'
@@ -234,6 +234,31 @@ describe('against virtx-stdio', () => {
     assert.deepEqual(end.end, { code: 137, reason: 'timeout' })
     const ended = await sleep.get()
     assert.deepEqual([ended.code, ended.reason], [137, 'timeout'])
+    await sandbox.remove()
+  })
+
+  test('an egress policy is sent with its rules, and refused without a network', async () => {
+    await alpine(client)
+    const egressPolicy = { rules: [{ effect: 'allow', target: { domain: 'example.com' } }] }
+    const sandbox = await client.createSandbox(ALPINE, { egressPolicy })
+    await sandbox.remove()
+    await assert.rejects(client.createSandbox(ALPINE, { network: false, egressPolicy }), {
+      status: 400,
+    })
+  })
+
+  test('a process runs with the variables and in the directory it is given', async () => {
+    await alpine(client)
+    const sandbox = await client.createSandbox(ALPINE)
+    // Each variable's name goes as it is, a camelCase one too.
+    const env = { GREETING: 'hi', camelName: 'kept' }
+    const script = 'echo "$GREETING $camelName"; pwd'
+    const job = await sandbox.exec(['sh', '-c', script], { env, cwd: '/work' })
+    const log = await Array.fromAsync(job.log())
+    assert.deepEqual(
+      log.filter((entry) => 'stdout' in entry).map((entry) => entry.stdout),
+      ['hi kept', '/work'],
+    )
     await sandbox.remove()
   })
 

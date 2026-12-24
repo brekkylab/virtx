@@ -289,6 +289,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::sandbox::VolumeMount;
 
     #[test]
     fn a_way_in_is_tagged_by_its_type() {
@@ -357,7 +358,7 @@ mod tests {
         });
         let package: Package = serde_json::from_value(value).unwrap();
         let sandbox = SandboxCreateArgs::new("app:1")
-            .readonly_volume("v", "/v")
+            .volume(VolumeMount::new("/v").volume("v").readonly())
             .port(8000);
         assert_eq!(package.sandbox, sandbox);
         assert_eq!(package.max, Some(SandboxResizeArgs::default().vcpus(4)));

@@ -37,7 +37,7 @@ use virtx_core::{
     PackageSandboxCreateArgs, ProjectCreateArgs, ProjectListOutputItem,
     ProjectMemberListOutputItem, ProjectMemberSetArgs, Role, SandboxCreateArgs, SandboxExecArgs,
     SandboxExecItem, SandboxResizeArgs, SandboxSignalArgs, SandboxStdinArgs, Step,
-    VolumeCreateArgs, VolumeListOutputItem, VolumeMountCreateArgs, VolumeMountListOutputItem,
+    VolumeCreateArgs, VolumeListOutputItem, VolumeSource, VolumeSourceCreateArgs,
 };
 use virtx_uvm::backend::{Backing, Refusal, Stored, TagError};
 use virtx_uvm::{
@@ -104,6 +104,9 @@ pub struct Home {
     image_jobs: Mutex<HashMap<String, (Arc<ImageJobOf>, Stop)>>,
     /// Set once its project is to be removed: no sandbox or image job is added after.
     closed: AtomicBool,
+    /// Set once this server lets go of it ([`Home::leave_all`]): no sandbox or image job is
+    /// added after.
+    leaving: AtomicBool,
     /// Where its project's data is kept beyond this machine, once it is given one
     /// ([`Home::backed_by`]): its sandboxes and its files take it from here.
     backing: Backing,
@@ -169,6 +172,7 @@ impl Home {
             naming: Mutex::default(),
             image_jobs: Mutex::default(),
             closed: AtomicBool::default(),
+            leaving: AtomicBool::default(),
             backing,
         })
     }
@@ -229,17 +233,17 @@ impl Home {
             id,
         )
         .await?;
-        let closed = {
+        let shut = {
             let mut sandboxes = self.sandboxes.lock().unwrap();
-            let closed = self.closed.load(Ordering::SeqCst);
-            if !closed {
+            let shut = self.shut();
+            if shut.is_none() {
                 sandboxes.insert(id.to_owned(), Arc::clone(&sandbox));
             }
-            closed
+            shut
         };
-        if closed {
+        if let Some(refused) = shut {
             tokio::task::spawn_blocking(move || sandbox.leave()).await?;
-            return Err(forbidden("this project is being removed"));
+            return Err(refused);
         }
         Ok(sandbox.answer())
     }
@@ -280,20 +284,20 @@ impl Home {
 
         let id = sandbox.id().to_owned();
         let answer = sandbox.answer();
-        let closed = {
+        let shut = {
             let mut sandboxes = self.sandboxes.lock().unwrap();
-            let closed = self.closed.load(Ordering::SeqCst);
-            if !closed {
+            let shut = self.shut();
+            if shut.is_none() {
                 sandboxes.insert(id.clone(), Arc::clone(&sandbox));
             }
-            closed
+            shut
         };
-        if closed {
+        if let Some(refused) = shut {
             tokio::task::spawn_blocking(move || sandbox.close()).await?;
             if let Some(backend) = self.backing.get() {
                 let _ = backend.remove(Stored::Disk(&id)).await;
             }
-            return Err(forbidden("this project is being removed"));
+            return Err(refused);
         }
         Ok(answer)
     }
@@ -471,11 +475,17 @@ impl Home {
 
     /// Cancel every image job here, and let go of every sandbox as this server ends, side by
     /// side, each kept for the next server over this home ([`Sandbox::leave`]): blocks until
-    /// each machine has stopped and synced what it wrote.
+    /// each machine has stopped and synced what it wrote. No sandbox or image job is added here
+    /// after, each refused `503` for the next server to take.
     pub fn leave_all(&self) {
-        for (_, (job, stop)) in self.image_jobs.lock().unwrap().drain() {
+        // Set under the jobs' lock, before the sandboxes are taken under theirs: a sandbox or
+        // job added meanwhile is either left here or sees it set.
+        let mut jobs = self.image_jobs.lock().unwrap();
+        self.leaving.store(true, Ordering::SeqCst);
+        for (_, (job, stop)) in jobs.drain() {
             cancel_now(&job, &stop);
         }
+        drop(jobs);
         let left: Vec<_> = self
             .sandboxes
             .lock()
@@ -488,6 +498,25 @@ impl Home {
                 scope.spawn(|| sandbox.leave());
             }
         });
+    }
+
+    /// Why no sandbox or image job is added here now, if one is not: `403` once its project is
+    /// to be removed, `503` once this server has let go of it.
+    fn shut(&self) -> Option<Refused> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Some(forbidden("this project is being removed"));
+        }
+        if self.leaving.load(Ordering::SeqCst) {
+            return Some(
+                refused(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "capacity",
+                    "this server is stopping",
+                )
+                .after(LEAVING_RETRY),
+            );
+        }
+        None
     }
 
     /// Remove sandbox `id`, its disk kept beyond this machine first, and take away its grant:
@@ -813,10 +842,10 @@ pub fn router() -> Router {
         .route("/images/prune", post(image_prune))
         .route("/volumes/", get(volume_list).post(volume_create))
         .route("/volumes/{name}", get(volume_get).delete(volume_remove))
-        .route("/volumes/{name}/mounts/", get(volume_mount_list))
+        .route("/volumes/{name}/sources/", get(volume_source_list))
         .route(
-            "/volumes/{name}/mounts/{*path}",
-            put(volume_mount_create).delete(volume_mount_remove),
+            "/volumes/{name}/sources/{*path}",
+            put(volume_source_create).delete(volume_source_remove),
         )
         .route("/volumes/{name}/files", any(volume_files))
         .route("/volumes/{name}/files/", any(volume_files))
@@ -1106,9 +1135,9 @@ where
     Fut: Future<Output = Result<Digest, Failure>> + Send + 'static,
 {
     let mut jobs = home.image_jobs.lock().unwrap();
-    // Under the jobs' lock, which closing the home cancels them under after.
-    if home.closed.load(Ordering::SeqCst) {
-        return Err(forbidden("this project is being removed"));
+    // Under the jobs' lock, which closing or leaving the home cancels them under after.
+    if let Some(refused) = home.shut() {
+        return Err(refused);
     }
     let id = pick(|id| jobs.contains_key(id));
     let job = Job::new(
@@ -1262,6 +1291,7 @@ const BUILD_MACHINE: MachineSpec = MachineSpec {
     gpu_memory_mib: None,
     network: true,
     outward: None,
+    egress_policy: None,
 };
 
 async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whole) -> Answer {
@@ -1568,45 +1598,44 @@ async fn take(home: &Home, name: &str) -> Result<Option<virtx_uvm::backend::Held
     }
 }
 
-async fn volume_mount_list(
+async fn volume_source_list(
     Extension(home): Extension<Arc<Home>>,
     Segments(name): Segments<String>,
 ) -> Answer {
     bring_up(&home, &name).await?;
     let volume = home.volumes.open(&name)?;
     let listed: Vec<_> = volume
-        .mounts()
+        .sources()
         .iter()
-        .map(|mount| VolumeMountListOutputItem {
-            path: mount.path.clone(),
-            mount_type: mount.source.mount_type(),
+        .map(|source| VolumeSource {
+            path: source.path.clone(),
+            source_type: source.source.source_type(),
         })
         .collect();
     Ok(json(&listed))
 }
 
-async fn volume_mount_create(
+async fn volume_source_create(
     Extension(home): Extension<Arc<Home>>,
     Segments((name, path)): Segments<(String, String)>,
     Whole(request): Whole,
 ) -> Answer {
-    let args: VolumeMountCreateArgs = body(&request)?;
-    let mount_type = args.source.mount_type();
+    let args: VolumeSourceCreateArgs = body(&request)?;
+    let source_type = args.source.source_type();
     let _taken = take(&home, &name).await?;
-    home.volumes.open(&name)?.mount(path.clone(), args.source)?;
-    let location = format!("/volumes/{name}/mounts/{path}");
-    Ok(created(
-        location,
-        &VolumeMountListOutputItem { path, mount_type },
-    ))
+    home.volumes
+        .open(&name)?
+        .add_source(path.clone(), args.source)?;
+    let location = format!("/volumes/{name}/sources/{path}");
+    Ok(created(location, &VolumeSource { path, source_type }))
 }
 
-async fn volume_mount_remove(
+async fn volume_source_remove(
     Extension(home): Extension<Arc<Home>>,
     Segments((name, path)): Segments<(String, String)>,
 ) -> Answer {
     let _taken = take(&home, &name).await?;
-    home.volumes.open(&name)?.unmount(&path)?;
+    home.volumes.open(&name)?.remove_source(&path)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1754,8 +1783,7 @@ async fn sandbox_exec(
         return Err(invalid("cmd: an exec names a command"));
     }
     let sandbox = home.sandbox(&id)?;
-    let timeout = args.timeout_ms.map(Duration::from_millis);
-    let job = sandbox.exec(args.cmd, args.stdin, timeout).await?;
+    let job = sandbox.exec(args).await?;
     let answered = job.get();
     let location = format!("/sandboxes/{id}/jobs/{}", answered.id);
     if !accepts_event_stream(&headers) {
@@ -1804,6 +1832,10 @@ async fn sandbox_job_signal(
 /// The seconds a write to a job's stdin turned away for now asks to wait: room comes as its
 /// process reads.
 const STDIN_FULL_RETRY: u16 = 1;
+
+/// The `Retry-After` of a sandbox or job refused by a server that is stopping: about when the
+/// next one over its home is up.
+const LEAVING_RETRY: u16 = 5;
 
 /// Write to the stdin of a job started with one, and close it if `eof`: answered once it is in
 /// the process's stdin, which takes a pipe's worth before the process reads any. Refused `409`,
@@ -2234,8 +2266,8 @@ impl From<VolumeError> for Refused {
             | VolumeError::InvalidPath(_)
             | VolumeError::Refused(_)
             | VolumeError::Source(_) => invalid(e),
-            VolumeError::Unknown(_) | VolumeError::NoMount { .. } => not_found(e),
-            VolumeError::AlreadyExists(_) | VolumeError::MountExists(_) => {
+            VolumeError::Unknown(_) | VolumeError::NoSource { .. } => not_found(e),
+            VolumeError::AlreadyExists(_) | VolumeError::SourceExists(_) => {
                 refused(StatusCode::CONFLICT, "exists", e)
             }
             VolumeError::InUse(_) => refused(StatusCode::CONFLICT, "in_use", e),
@@ -2349,6 +2381,168 @@ impl From<tokio::task::JoinError> for Refused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_followed_image_job_does_not_keep_the_server_from_leaving_its_home() {
+        let root = tempfile::tempdir().unwrap();
+        let images = ImageStore::new(root.path().join("images")).unwrap();
+        let registry = Arc::new(RegistryServer::new(images.clone(), "/images").unwrap());
+        let home = Arc::new(Home::new(ProjectId::new(), images, registry, root.path()).unwrap());
+        let job = image_job(&home, ImageJobKind::Build, "app".into(), None, |mut log| {
+            log("building".into());
+            std::future::pending()
+        })
+        .unwrap_or_else(|_| panic!("starting the local image job"));
+        let location = job
+            .headers()
+            .get(http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let left = Arc::clone(&home);
+        let server = tokio::spawn(crate::serve::run_until(
+            listener,
+            router().layer(Extension(Arc::clone(&home))),
+            async { stopped.await.unwrap() },
+            Duration::from_millis(50),
+            Some(Box::new(move || left.leave_all())),
+        ));
+        let mut following = reqwest::get(format!("http://{address}{location}/events"))
+            .await
+            .unwrap();
+        assert_eq!(following.status(), StatusCode::OK);
+        assert!(following.chunk().await.unwrap().is_some());
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server leaves its home and returns with the log still followed")
+            .unwrap()
+            .unwrap();
+        let tail = tokio::time::timeout(Duration::from_secs(5), following.text())
+            .await
+            .expect("leaving the home ends the job log")
+            .unwrap();
+        assert!(tail.contains("cancelled"), "{tail}");
+    }
+
+    /// A request whose body is still arriving when the grace ends is answered after the binary
+    /// has left every home: it must not start work `leave_all` will never end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_in_flight_past_the_grace_starts_no_job_after_the_homes_are_left() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let root = tempfile::tempdir().unwrap();
+        let images = ImageStore::new(root.path().join("images")).unwrap();
+        let registry = Arc::new(RegistryServer::new(images.clone(), "/images").unwrap());
+        let home = Arc::new(Home::new(ProjectId::new(), images, registry, root.path()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let left = Arc::clone(&home);
+        let server = tokio::spawn(crate::serve::run_until(
+            listener,
+            router().layer(Extension(Arc::clone(&home))),
+            async { stopped.await.unwrap() },
+            Duration::from_millis(50),
+            Some(Box::new(move || left.leave_all())),
+        ));
+        let body = br#"{"reference":"127.0.0.1:1/nothing:latest"}"#;
+        let (first, rest) = body.split_at(body.len() / 2);
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let head = format!(
+            "POST /images/jobs/pull/ HTTP/1.1\r\nhost: {address}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(first).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server leaves its home and returns")
+            .unwrap()
+            .unwrap();
+        client.write_all(rest).await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer))
+            .await
+            .expect("the request is answered")
+            .unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        let status = answer.lines().next().unwrap_or_default();
+        assert!(status.contains(" 503 "), "{answer}");
+        assert!(home.image_jobs.lock().unwrap().is_empty());
+    }
+
+    /// The binary's order after a signal: the server, awaited on the runtime's own thread as
+    /// `main` awaits it, leaves its homes, ending each job, and returns, and the runtime is
+    /// dropped as `#[tokio::main]` returns. A follower still gets the end.
+    #[test]
+    fn a_follower_gets_its_job_s_end_before_the_binary_s_runtime_is_dropped() {
+        use std::io::{Read as _, Write as _};
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (home, listener, location) = runtime.block_on(async {
+            let images = ImageStore::new(root.path().join("images")).unwrap();
+            let registry = Arc::new(RegistryServer::new(images.clone(), "/images").unwrap());
+            let home =
+                Arc::new(Home::new(ProjectId::new(), images, registry, root.path()).unwrap());
+            let job = image_job(&home, ImageJobKind::Build, "app".into(), None, |mut log| {
+                log("building".into());
+                std::future::pending()
+            })
+            .unwrap_or_else(|_| panic!("starting the local image job"));
+            let location = job.headers()[http::header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            (home, listener, location)
+        });
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let follower = std::thread::spawn(move || {
+            let mut client = std::net::TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                client,
+                "GET {location}/events HTTP/1.1\r\nhost: {address}\r\n\r\n"
+            )
+            .unwrap();
+            let mut seen = Vec::new();
+            let mut buffer = [0; 4096];
+            while !String::from_utf8_lossy(&seen).contains("building") {
+                let read = client.read(&mut buffer).unwrap();
+                assert_ne!(read, 0, "the log closed before its first line");
+                seen.extend_from_slice(&buffer[..read]);
+            }
+            stop.send(()).unwrap();
+            loop {
+                match client.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => seen.extend_from_slice(&buffer[..read]),
+                }
+            }
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        let left = Arc::clone(&home);
+        runtime
+            .block_on(crate::serve::run_until(
+                listener,
+                router().layer(Extension(Arc::clone(&home))),
+                async { stopped.await.unwrap() },
+                Duration::from_millis(50),
+                Some(Box::new(move || left.leave_all())),
+            ))
+            .unwrap();
+        drop(runtime);
+        let seen = follower.join().unwrap();
+        assert!(seen.contains("cancelled"), "{seen}");
+    }
 
     #[test]
     fn a_refusal_s_status_is_the_one_it_is_answered_with() {

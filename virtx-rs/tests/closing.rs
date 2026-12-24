@@ -1,6 +1,6 @@
 //! A client of `virtx-stdio` closed takes its sandboxes' machines with it.
 
-use std::{process::Command, process::Stdio, thread, time::Duration};
+use std::{thread, time::Duration};
 
 use virtx::SandboxCreateArgs;
 
@@ -18,22 +18,13 @@ fn a_client_closed_takes_its_sandboxes_machines_with_it() {
         .unwrap();
     // A machine's process names its sandbox's upper disk, `<id>.ext4`, on its command line.
     let upper = format!("{}.ext4", sandbox.id());
-    let running = || {
-        Command::new("pgrep")
-            .arg("-f")
-            .arg(&upper)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    };
-    assert!(running());
+    assert!(common::process_running(&upper));
 
     // The sandbox holds the session too: the last hold let go of ends it.
     drop(sandbox);
     client.close().wait().unwrap();
     for _ in 0..50 {
-        if !running() {
+        if !common::process_running(&upper) {
             return;
         }
         thread::sleep(Duration::from_millis(100));

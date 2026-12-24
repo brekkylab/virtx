@@ -1,9 +1,9 @@
 //! Volumes: storage the server keeps under a name, apart from any VM, and the remote sources
-//! mounted in one.
+//! in one.
 
 use serde::{Deserialize, Serialize};
 
-use super::{MountSource, MountType};
+use super::{RemoteSource, SourceType};
 
 /// A volume, as the server answers it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,23 +25,23 @@ pub struct VolumeCreateArgs {
     pub name: Option<String>,
 }
 
-/// A mount in a volume, as the server answers it. Its credentials are not answered.
+/// A remote source in a volume, as the server answers it. Its credentials are not answered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VolumeMountListOutputItem {
-    /// Where it is mounted.
+pub struct VolumeSource {
+    /// Where it is in the volume.
     pub path: String,
 
     /// What kind of source it is.
-    pub mount_type: MountType,
+    pub source_type: SourceType,
 }
 
-/// What mounting a source takes: `PUT /volumes/{name}/mounts/{path}`'s body. The mount is a
-/// directory it creates at that path, not the root, not inside another mount: its parent must
+/// What adding a source takes: `PUT /volumes/{name}/sources/{path}`'s body. The source is a
+/// directory it creates at that path, not the root, not inside another source: its parent must
 /// exist and it must not. Its files are then reached under that path, as the source allows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VolumeMountCreateArgs {
-    pub source: MountSource,
+pub struct VolumeSourceCreateArgs {
+    pub source: RemoteSource,
 }
 
 #[cfg(test)]
@@ -51,21 +51,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_mount_source_is_tagged_by_its_type() {
-        let source = MountSource::Gdrive {
+    fn a_remote_source_is_tagged_by_its_type() {
+        let source = RemoteSource::Gdrive {
             client_id: "id".into(),
             client_secret: "secret".into(),
             refresh_token: "token".into(),
         };
         let value = serde_json::to_value(&source).unwrap();
         assert_eq!(value["type"], "gdrive");
-        let decoded: MountSource = serde_json::from_value(value).unwrap();
+        let decoded: RemoteSource = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, source);
         assert!(!format!("{source:?}").contains("secret"));
     }
 
     #[test]
-    fn a_volume_and_a_mount_are_read_past_members_they_do_not_know() {
+    fn a_volume_and_a_source_are_read_past_members_they_do_not_know() {
         let value = json!({"name": "data", "size": 4096, "cell": "c1"});
         assert_eq!(
             serde_json::from_value::<VolumeListOutputItem>(value).unwrap(),
@@ -75,12 +75,12 @@ mod tests {
             }
         );
 
-        let value = json!({"path": "/notes", "mount_type": "notion", "cell": "c1"});
+        let value = json!({"path": "/notes", "source_type": "notion", "cell": "c1"});
         assert_eq!(
-            serde_json::from_value::<VolumeMountListOutputItem>(value).unwrap(),
-            VolumeMountListOutputItem {
+            serde_json::from_value::<VolumeSource>(value).unwrap(),
+            VolumeSource {
                 path: "/notes".into(),
-                mount_type: MountType::Notion,
+                source_type: SourceType::Notion,
             }
         );
     }
@@ -88,10 +88,10 @@ mod tests {
     #[test]
     fn a_onedrive_source_needs_no_client_secret() {
         let value = json!({"type": "onedrive", "client_id": "id", "refresh_token": "token"});
-        let decoded: MountSource = serde_json::from_value(value).unwrap();
+        let decoded: RemoteSource = serde_json::from_value(value).unwrap();
         assert_eq!(
             decoded,
-            MountSource::Onedrive {
+            RemoteSource::Onedrive {
                 client_id: "id".into(),
                 client_secret: None,
                 refresh_token: "token".into(),

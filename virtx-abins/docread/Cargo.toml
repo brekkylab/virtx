@@ -22,6 +22,11 @@ clap = { workspace = true }
 # not in it. The other default features are left off: OCR's and ASR's models, and the network
 # (`ureq`, for URLs and remote images).
 docling = { version = "=2.86.14", default-features = false, features = ["pdf"] }
+# Its own crates, held to its version: it asks for them by `^`, and a newer one is not built for
+# it.
+docling-core = { version = "=2.86.14", default-features = false }
+docling-onnx = { version = "=2.86.14", default-features = false }
+docling-pdf = { version = "=2.86.14", default-features = false }
 
 # ONNX Runtime, which the models run on. `disable-linking` because `ort-sys` would otherwise
 # download a prebuilt one, and there is none for musl: `build.rs` builds it and links it in.

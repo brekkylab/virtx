@@ -4,7 +4,7 @@ use std::{env, future, pin::Pin};
 
 use futures_core::Stream;
 use virtx::{
-    ImageJobEnd, ImageJobEntry, ImageJobKind, ImageName, MountSource, Recipe, RegistryAuth,
+    ImageJobEnd, ImageJobEntry, ImageJobKind, ImageName, Recipe, RegistryAuth, RemoteSource,
     SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJobEnd, SandboxJobEndReason,
     SandboxJobEntry, SandboxResizeArgs, SandboxState, Source, Step,
 };
@@ -406,19 +406,19 @@ fn a_push_that_fails_ends_its_log_and_complete_with_its_error_and_shows_no_crede
 }
 
 #[test]
-fn a_mount_at_a_path_taken_is_refused() {
+fn a_source_at_a_path_taken_is_refused() {
     let client = common::client();
     let volume = client
-        .create_volume(Some(&common::unique("mounted")))
+        .create_volume(Some(&common::unique("sourced")))
         .wait()
         .unwrap();
-    let source = || MountSource::Notion {
+    let source = || RemoteSource::Notion {
         api_key: "secret".into(),
     };
-    volume.mount("notion", source()).wait().unwrap();
-    let again = volume.mount("notion", source()).wait().unwrap_err();
-    volume.unmount("notion").wait().unwrap();
-    assert!(volume.mounts().wait().unwrap().is_empty());
+    volume.add_source("notion", source()).wait().unwrap();
+    let again = volume.add_source("notion", source()).wait().unwrap_err();
+    volume.remove_source("notion").wait().unwrap();
+    assert!(volume.sources().wait().unwrap().is_empty());
     volume.remove().wait().unwrap();
     assert_eq!(again.status(), Some(409), "{again}");
 }
@@ -555,6 +555,41 @@ fn a_sandbox_is_found_by_its_name_which_no_other_has_until_it_is_removed() {
         assert_ne!(again.id(), made.id());
         again.remove().wait().unwrap();
     }
+}
+
+#[test]
+fn a_process_runs_with_the_variables_and_in_the_directory_it_is_given() {
+    let client = common::client();
+    common::alpine(&client);
+    let sandbox = client
+        .create_sandbox(&SandboxCreateArgs::new(ALPINE))
+        .wait()
+        .unwrap();
+    let args = SandboxExecArgs::new(["sh", "-c", r#"echo "$GREETING"; pwd"#])
+        .env("GREETING", "hi")
+        .cwd("/work");
+    let said = [
+        SandboxJobEntry::Stdout("hi".into()),
+        SandboxJobEntry::Stdout("/work".into()),
+        SandboxJobEntry::End(SandboxJobEnd::exited(0)),
+    ];
+
+    let job = sandbox.exec(&args).wait().unwrap();
+    let read: Vec<_> = common::entries(job.log(None))
+        .into_iter()
+        .map(|entry| entry.entry)
+        .collect();
+    assert_eq!(read, said);
+
+    let mut items = sandbox.exec_with_log(&args);
+    let mut read = Vec::new();
+    while let Some(item) = items.wait_next() {
+        if let SandboxExecItem::Log(entry) = item.unwrap() {
+            read.push(entry.entry);
+        }
+    }
+    assert_eq!(read, said);
+    sandbox.remove().wait().unwrap();
 }
 
 #[test]

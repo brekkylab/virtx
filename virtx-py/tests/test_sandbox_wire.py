@@ -1,4 +1,4 @@
-from virtx import PortSpec, SandboxVolume
+from virtx import PortSpec, VolumeMount
 from virtx.sandbox import create_args
 
 
@@ -28,7 +28,7 @@ def test_create_args_writes_ports_and_named_volumes() -> None:
         network=False,
         ports=[80, PortSpec(5432, on="local")],
         vcpus=2,
-        volumes=[SandboxVolume("data", "/data"), {"volume": "v", "path": "/v"}],
+        volumes=[VolumeMount("/data", "data"), {"volume": "v", "path": "/v"}],
         abins=["browser"],
     ) == {
         "image": {"type": "tag", "tag": "alpine:3.20"},

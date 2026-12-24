@@ -36,8 +36,8 @@ class VirtxError extends Error {
 }
 
 // The members whose value is the caller's own, its keys sent and answered as they are: a JSON
-// Web Token's claims, which a package's access names.
-const VERBATIM = new Set(['claims'])
+// Web Token's claims, which a package's access names, and the variables an exec sets.
+const VERBATIM = new Set(['claims', 'env'])
 
 // camelCase keys to the wire's snake_case, and back, through plain objects and arrays.
 function rekey(value, key) {
@@ -568,7 +568,7 @@ class ImageJob {
 }
 
 // A volume the server holds (`name`, `size`), and the client that reaches it: its files and the
-// mounts in it. Dropping it leaves the volume; `remove` removes it.
+// sources in it. Dropping it leaves the volume; `remove` removes it.
 class Volume extends Files {
   constructor(client, info) {
     super()
@@ -579,23 +579,23 @@ class Volume extends Files {
     return { volume: this.name }
   }
 
-  // The mounts in it, without their credentials.
-  mounts() {
-    return this.client._call('virtx_client_list_volume_mount', { volume: this.name })
+  // The sources in it, without their credentials.
+  sources() {
+    return this.client._call('virtx_client_list_volume_source', { volume: this.name })
   }
 
-  // Mounts `source` at `at` in it, a directory the mount creates.
-  mount(at, source) {
-    return this.client._call('virtx_client_create_volume_mount', {
+  // Adds `source` at `at` in it, a directory the source creates.
+  addSource(at, source) {
+    return this.client._call('virtx_client_create_volume_source', {
       volume: this.name,
       path: at,
       source,
     })
   }
 
-  // Takes away the mount at `at`, leaving its source as it is.
-  async unmount(at) {
-    await this.client._call('virtx_client_remove_volume_mount', { volume: this.name, path: at })
+  // Takes away the source at `at`, leaving what it reaches as it is.
+  async removeSource(at) {
+    await this.client._call('virtx_client_remove_volume_source', { volume: this.name, path: at })
   }
 
   // Deletes it and everything in it.
@@ -648,9 +648,10 @@ class Sandbox extends Files {
   }
 
   // Starts `cmd` in it, its stdin open for `writeStdin` if `stdin`, killed after `timeoutMs` if
-  // given: the job, and its output as its `log`. Iterated before the code awaits anything else,
-  // the job is started and its log read as one request, where the server answers so; the job is
-  // started on its own at the next microtask otherwise, and its log is a second request.
+  // given, with the variables `env` sets, in `cwd` if given: the job, and its output as its
+  // `log`. Iterated before the code awaits anything else, the job is started and its log read as
+  // one request, where the server answers so; the job is started on its own at the next
+  // microtask otherwise, and its log is a second request.
   exec(cmd, options = {}) {
     const { client, id } = this
     const args = { ...options, sandbox: id, cmd }

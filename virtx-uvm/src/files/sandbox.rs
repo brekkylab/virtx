@@ -148,7 +148,7 @@ impl Filesystem for Files {
     /// are asked, not the guest: the guest may still hold what it saw at the path a moment ago,
     /// before a write through the volume's files or another sandbox's moved another file there.
     /// A path those files do not [answer for](crate::Volume::answers), through a link in the
-    /// volume, by a name they refuse or in a mount of the volume's own, is asked of the guest,
+    /// volume, by a name they refuse or in a source of the volume's own, is asked of the guest,
     /// which sees it.
     async fn stat_latest(&self, path: &str) -> io::Result<Meta> {
         if let Some((dir, within)) = mounted(&self.mounts, &at(path)) {

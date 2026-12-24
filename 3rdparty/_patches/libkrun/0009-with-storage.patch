@@ -29,19 +29,19 @@ file still names the disk.
 
 When upstream's block device takes its storage from the embedder.
 ---
- src/devices/src/virtio/block/device.rs     | 17 +++++++++++------
+ src/devices/src/virtio/block/device.rs     | 22 ++++++++++++----------
  src/devices/src/virtio/block/mod.rs        |  3 +++
  src/devices/src/virtio/block/test_utils.rs |  2 +-
  src/devices/src/virtio/mod.rs              |  2 +-
  src/libkrun/src/api/device_builders.rs     | 17 +++++++++++++++++
  src/libkrun/src/api/mod.rs                 |  2 +-
- 6 files changed, 34 insertions(+), 9 deletions(-)
+ 6 files changed, 35 insertions(+), 13 deletions(-)
 
 diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
-index 0016c546..8f4492d1 100644
+index cd4f4b27..64f37f7e 100644
 --- a/src/devices/src/virtio/block/device.rs
 +++ b/src/devices/src/virtio/block/device.rs
-@@ -267,7 +267,8 @@ pub struct Block {
+@@ -270,7 +270,8 @@ pub struct Block {
  impl Block {
      /// Create a new virtio block device that operates on the given file.
      ///
@@ -51,7 +51,7 @@ index 0016c546..8f4492d1 100644
      #[allow(clippy::too_many_arguments)]
      pub fn new(
          id: String,
-@@ -280,6 +281,7 @@ impl Block {
+@@ -283,6 +284,7 @@ impl Block {
          sync_mode: SyncMode,
          parallel_reads: bool,
          read_pool_size: Option<NonZeroUsize>,
@@ -59,7 +59,7 @@ index 0016c546..8f4492d1 100644
      ) -> io::Result<Block> {
          let disk_image = OpenOptions::new()
              .read(true)
-@@ -295,14 +297,17 @@ impl Block {
+@@ -298,29 +300,29 @@ impl Block {
  
          #[cfg(target_os = "macos")]
          let file_opts = file_opts.relaxed_sync(sync_mode == SyncMode::Relaxed);
@@ -80,21 +80,24 @@ index 0016c546..8f4492d1 100644
                          !is_disk_read_only,
                      )?;
                  qcow2.open_implicit_dependencies()?;
-@@ -310,12 +315,12 @@ impl Block {
+                 FormatAccess::new(qcow2)
              }
              DiskFormat::Raw => {
-                 let raw =
+-                let raw =
 -                    Raw::<Box<dyn DynStorage>>::open_image(Box::new(file), !is_disk_read_only)?;
-+                    Raw::<Box<dyn DynStorage>>::open_image(file, !is_disk_read_only)?;
++                let raw = Raw::<Box<dyn DynStorage>>::open_image(file, !is_disk_read_only)?;
                  FormatAccess::new(raw)
              }
              DiskFormat::Vmdk => {
-                 let vmdk = Vmdk::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::builder(
+-                let vmdk = Vmdk::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::builder(
 -                    Box::new(file),
-+                    file,
-                 )
-                 .open(PermissiveImplicitOpenGate::default())?;
+-                )
+-                .open(PermissiveImplicitOpenGate::default())?;
++                let vmdk = Vmdk::<Box<dyn DynStorage>, Arc<imago::FormatAccess<_>>>::builder(file)
++                    .open(PermissiveImplicitOpenGate::default())?;
                  FormatAccess::new(vmdk)
+             }
+         };
 diff --git a/src/devices/src/virtio/block/mod.rs b/src/devices/src/virtio/block/mod.rs
 index 341e83e1..f28fc196 100644
 --- a/src/devices/src/virtio/block/mod.rs
@@ -123,7 +126,7 @@ index af2eb16d..9a470305 100644
  
  pub fn invoke_handler_for_queue_event(b: &mut Block) {
 diff --git a/src/devices/src/virtio/mod.rs b/src/devices/src/virtio/mod.rs
-index dfe99a2d..f6e2ce90 100644
+index 8505ef43..33c81909 100644
 --- a/src/devices/src/virtio/mod.rs
 +++ b/src/devices/src/virtio/mod.rs
 @@ -43,7 +43,7 @@ pub mod vsock;
@@ -136,10 +139,10 @@ index dfe99a2d..f6e2ce90 100644
  pub use self::device::*;
  #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index aeedce22..07161aa0 100644
+index 291a1cdd..25ea8c4c 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
-@@ -1658,6 +1658,7 @@ pub struct BlockDevice {
+@@ -1775,6 +1775,7 @@ pub struct BlockDevice {
      sync_mode: SyncMode,
      parallel_reads: bool,
      read_pool_size: Option<NonZeroUsize>,
@@ -147,7 +150,7 @@ index aeedce22..07161aa0 100644
  }
  
  #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "feature = \"blk\""))]
-@@ -1677,9 +1678,24 @@ impl BlockDevice {
+@@ -1798,9 +1799,24 @@ impl BlockDevice {
              sync_mode: SyncMode::default(),
              parallel_reads: false,
              read_pool_size: None,
@@ -160,10 +163,10 @@ index aeedce22..07161aa0 100644
 +    #[cfg_attr(feature = "ffi", ffier(skip))]
 +    pub fn with_storage(
 +        id: &str,
-+        disk_image_path: &str,
++        disk_image_path: &Path,
 +        format: DiskFormat,
 +        storage: Box<dyn devices::virtio::DynStorage>,
-+    ) -> Result<Self, VmmError> {
++    ) -> Result<Self, ConfigurationError> {
 +        let mut device = Self::new(id, disk_image_path, format)?;
 +        device.storage = Some(storage);
 +        Ok(device)
@@ -172,19 +175,19 @@ index aeedce22..07161aa0 100644
      /// Set whether the block device is read-only.
      pub fn set_read_only(&mut self, read_only: bool) {
          self.is_read_only = read_only;
-@@ -1734,6 +1750,7 @@ impl<'a> AttachDevice<'a> for BlockDevice {
+@@ -1861,6 +1877,7 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
              self.sync_mode,
              self.parallel_reads,
              self.read_pool_size,
 +            self.storage,
          )
-         .map_err(|e| VmmError::Internal(format!("block: {e}")))?;
+         .map_err(os_error("create the block device"))?;
  
 diff --git a/src/libkrun/src/api/mod.rs b/src/libkrun/src/api/mod.rs
-index 70c88a90..bce70836 100644
+index e2dd4407..dbd4f896 100644
 --- a/src/libkrun/src/api/mod.rs
 +++ b/src/libkrun/src/api/mod.rs
-@@ -63,7 +63,7 @@ pub use devices::virtio::CrossDomainChannel;
+@@ -57,7 +57,7 @@ pub use devices::virtio::CrossDomainChannel;
  #[cfg(not(feature = "tee"))]
  pub use devices::virtio::balloon::FreePageReportingMode;
  #[cfg(feature = "blk")]
@@ -192,4 +195,4 @@ index 70c88a90..bce70836 100644
 +pub use devices::virtio::block::{DiskFormat, DynStorage, SyncMode};
  #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
  pub use devices::virtio::fs::{ExternalAttr, ExternalEntry, ExternalFs};
- pub use error::VmmError;
+ #[cfg(feature = "ffi")]

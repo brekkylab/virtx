@@ -203,13 +203,20 @@ pub struct SandboxCreateArgs {
     /// The volumes mounted into it, named and anonymous, in order, so a later path may be inside
     /// an earlier one. Two at one path are refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub volumes: Vec<SandboxVolume>,
+    pub volumes: Vec<VolumeMount>,
 
     /// virtx's own programs it gets at `/abin`, by name, each with its `SKILL.md` at
     /// `/abin/skills/{name}/`. Without any it has no `/abin`; a name the server has no program
     /// by is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abins: Vec<String>,
+
+    /// Which flows to the internet its processes may open, enforced at the VM's gateway. `None`
+    /// leaves [`network`](Self::network) unfiltered; a policy makes it default-deny, so only a
+    /// flow an [`Allow`](EgressEffect::Allow) rule matches goes (see [`EgressPolicy`]). Refused
+    /// together with `network: false`, which already reaches nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_policy: Option<EgressPolicy>,
 }
 
 impl SandboxCreateArgs {
@@ -217,12 +224,12 @@ impl SandboxCreateArgs {
     /// one field, so they chain.
     ///
     /// ```
-    /// # use virtx_core::SandboxCreateArgs;
+    /// # use virtx_core::{SandboxCreateArgs, VolumeMount};
     /// let args = SandboxCreateArgs::new("jq:latest")
     ///     .name("dev")
     ///     .port(8000)
-    ///     .readonly_volume("data", "/data")
-    ///     .anonymous_volume("/var/lib/docker")
+    ///     .volume(VolumeMount::new("/data").volume("data").readonly())
+    ///     .volume("/var/lib/docker")
     ///     .abin("index");
     ///
     /// assert_eq!(args.name.as_deref(), Some("dev"));
@@ -243,6 +250,7 @@ impl SandboxCreateArgs {
             gpu_memory_mib: None,
             volumes: Vec::new(),
             abins: Vec::new(),
+            egress_policy: None,
         }
     }
 
@@ -292,31 +300,10 @@ impl SandboxCreateArgs {
         self
     }
 
-    /// Mount the volume `name` at `path` in it, after those given before.
-    pub fn volume(mut self, name: impl Into<String>, path: impl Into<String>) -> Self {
-        self.volumes.push(SandboxVolume {
-            volume: Some(name.into()),
-            path: path.into(),
-            readonly: false,
-        });
-        self
-    }
-
-    /// Mount the volume `name` read-only at `path` in it, as [`volume`](Self::volume) does.
-    pub fn readonly_volume(self, name: impl Into<String>, path: impl Into<String>) -> Self {
-        let mut args = self.volume(name, path);
-        args.volumes.last_mut().unwrap().readonly = true;
-        args
-    }
-
-    /// Mount an anonymous volume at `path` in it, after those given before: a directory of its
-    /// own disk outside its root's overlay, as [`SandboxVolume::volume`] says.
-    pub fn anonymous_volume(mut self, path: impl Into<String>) -> Self {
-        self.volumes.push(SandboxVolume {
-            volume: None,
-            path: path.into(),
-            readonly: false,
-        });
+    /// Mount `mount` in it, after those given before: a path alone is an anonymous volume
+    /// there.
+    pub fn volume(mut self, mount: impl Into<VolumeMount>) -> Self {
+        self.volumes.push(mount.into());
         self
     }
 
@@ -325,6 +312,93 @@ impl SandboxCreateArgs {
         self.abins.push(name.into());
         self
     }
+
+    /// Filter its flows to the internet by `policy`, enforced at the VM's gateway: with one set,
+    /// its network is default-deny (see [`EgressPolicy`]).
+    pub fn egress_policy(mut self, policy: EgressPolicy) -> Self {
+        self.egress_policy = Some(policy);
+        self
+    }
+}
+
+/// Which flows to the internet a sandbox's processes may open, enforced at the VM's gateway, not
+/// by any proxy or tool the guest could sidestep.
+///
+/// It is **default-deny**: a flow goes only where an [`Allow`](EgressEffect::Allow) rule matches
+/// its destination and no [`Deny`](EgressEffect::Deny) rule does; a `Deny` wins over an `Allow`
+/// that also matches, whatever their order. A domain rule is matched by name, through the
+/// gateway's own resolver: a name an [`Allow`](EgressEffect::Allow) [`Domain`](EgressTarget::Domain)
+/// or [`Host`](EgressTarget::Host) covers resolves, and a connection to an address it resolved to
+/// goes; every other name fails to resolve, and a connection to a bare address goes only where an
+/// [`Ip`](EgressTarget::Ip) or [`Cidr`](EgressTarget::Cidr) rule allows it. An empty policy denies
+/// everything; no policy at all (`None`) leaves the network unfiltered.
+///
+/// Names are looked up over UDP alone: the nameserver takes no TCP under a policy, so a name
+/// whose answer does not fit a datagram does not resolve. An address an allowed name resolved to
+/// is reached on any port, by whatever name shares it, for an hour or its record's TTL, whichever
+/// is longer; a [`Deny`](EgressEffect::Deny) [`Host`](EgressTarget::Host) or
+/// [`Domain`](EgressTarget::Domain) stops the name resolving, not a flow to an address another
+/// rule lets through. A host or domain that is empty, or a CIDR that does not read, is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressPolicy {
+    /// The rules, each allowing or denying flows to a target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<EgressRule>,
+}
+
+impl EgressPolicy {
+    /// An empty policy, which denies every flow until rules are added.
+    pub fn new() -> EgressPolicy {
+        EgressPolicy { rules: Vec::new() }
+    }
+
+    /// Allow flows to `target`, beside the rules set before.
+    pub fn allow(mut self, target: EgressTarget) -> EgressPolicy {
+        self.rules.push(EgressRule {
+            effect: EgressEffect::Allow,
+            target,
+        });
+        self
+    }
+
+    /// Deny flows to `target` (overriding any allow it also matches), beside the rules set before.
+    pub fn deny(mut self, target: EgressTarget) -> EgressPolicy {
+        self.rules.push(EgressRule {
+            effect: EgressEffect::Deny,
+            target,
+        });
+        self
+    }
+}
+
+/// One rule of an [`EgressPolicy`]: whether flows to `target` are allowed or denied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRule {
+    pub effect: EgressEffect,
+    pub target: EgressTarget,
+}
+
+/// Whether a rule allows or denies the flows it matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressEffect {
+    Allow,
+    Deny,
+}
+
+/// What a rule matches: a destination a flow may or may not reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressTarget {
+    /// One host, by name, exactly: `example.com` and no name under it.
+    Host(String),
+    /// A domain and every name under it: `example.com` matches `example.com`, `api.example.com`
+    /// and deeper.
+    Domain(String),
+    /// A single IP address.
+    Ip(std::net::IpAddr),
+    /// Every address in a CIDR block, written `addr/len`, as `203.0.113.0/24` or `2001:db8::/32`.
+    Cidr(String),
 }
 
 /// What resizing a sandbox takes: `PATCH /sandboxes/{id}`'s body, each member optional and left
@@ -532,10 +606,14 @@ impl<'de> Deserialize<'de> for PortSpec {
     }
 }
 
-/// A volume mounted into a sandbox: one kept under a name, or an anonymous one.
-/// Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
+/// Where a volume is mounted into a sandbox, and which: one kept under a name, or an anonymous
+/// one. Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SandboxVolume {
+pub struct VolumeMount {
+    /// Where it appears to processes: absolute. An anonymous volume's is refused at or under
+    /// `/proc`, `/sys` and `/dev`.
+    pub path: String,
+
     /// Which volume, by name. Without one it is an anonymous volume: a directory of the
     /// sandbox's own disk, outside its root's overlay, where what an overlay cannot hold can
     /// be, as another overlay's layers and a container engine's storage. It starts empty over
@@ -543,14 +621,47 @@ pub struct SandboxVolume {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
 
-    /// Where it appears to processes: absolute. An anonymous volume's is refused at or under
-    /// `/proc`, `/sys` and `/dev`.
-    pub path: String,
-
     /// Mount it read-only, so a process's write in it fails. Refused of an anonymous volume,
     /// which nothing else could write.
     #[serde(default)]
     pub readonly: bool,
+}
+
+impl VolumeMount {
+    /// An anonymous volume at `path`, until [`volume`](Self::volume) names one.
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            volume: None,
+            readonly: false,
+        }
+    }
+
+    /// The volume `name` there.
+    pub fn volume(mut self, name: impl Into<String>) -> Self {
+        self.volume = Some(name.into());
+        self
+    }
+
+    /// Mounted read-only.
+    pub fn readonly(mut self) -> Self {
+        self.readonly = true;
+        self
+    }
+}
+
+/// An anonymous volume at the path.
+impl From<&str> for VolumeMount {
+    fn from(path: &str) -> Self {
+        Self::new(path)
+    }
+}
+
+/// An anonymous volume at the path.
+impl From<String> for VolumeMount {
+    fn from(path: String) -> Self {
+        Self::new(path)
+    }
 }
 
 #[cfg(test)]
@@ -600,8 +711,10 @@ mod tests {
         let read: SandboxCreateArgs = serde_json::from_value(value).unwrap();
         assert_eq!(read, SandboxCreateArgs::new("img:latest"));
 
-        let mut value =
-            serde_json::to_value(SandboxCreateArgs::new("img:latest").volume("a", "/a")).unwrap();
+        let mut value = serde_json::to_value(
+            SandboxCreateArgs::new("img:latest").volume(VolumeMount::new("/a").volume("a")),
+        )
+        .unwrap();
         value["volumes"][0]["cell"] = json!("c1");
         assert_eq!(
             crate::unknown_member::<SandboxCreateArgs>(value.to_string().as_bytes()),
@@ -649,9 +762,9 @@ mod tests {
             .disk_gib(8)
             .gpu(true)
             .gpu_memory_mib(256)
-            .volume("a", "/a")
-            .readonly_volume("b", "/a/b")
-            .anonymous_volume("/c");
+            .volume(VolumeMount::new("/a").volume("a"))
+            .volume(VolumeMount::new("/a/b").volume("b").readonly())
+            .volume("/c");
         let mut expected = SandboxCreateArgs::new("img:latest");
         expected.name = Some("work".into());
         expected.network = false;
@@ -662,17 +775,17 @@ mod tests {
         expected.gpu = Some(true);
         expected.gpu_memory_mib = Some(256);
         expected.volumes = vec![
-            SandboxVolume {
+            VolumeMount {
                 volume: Some("a".into()),
                 path: "/a".into(),
                 readonly: false,
             },
-            SandboxVolume {
+            VolumeMount {
                 volume: Some("b".into()),
                 path: "/a/b".into(),
                 readonly: true,
             },
-            SandboxVolume {
+            VolumeMount {
                 volume: None,
                 path: "/c".into(),
                 readonly: false,
@@ -686,8 +799,8 @@ mod tests {
     #[test]
     fn a_volume_without_a_name_is_anonymous_and_written_without_one() {
         let args = SandboxCreateArgs::new("img:latest")
-            .volume("data", "/data")
-            .anonymous_volume("/var/lib/docker");
+            .volume(VolumeMount::new("/data").volume("data"))
+            .volume("/var/lib/docker");
         let written = serde_json::to_value(&args).unwrap();
         assert_eq!(
             written["volumes"],

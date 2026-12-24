@@ -7,8 +7,11 @@
 //! ran in any one second of it, the time they waited in it, the memory held as it ended and the
 //! most held at once in it -- which, while the machine is up, the server hears on its [`Watch`]
 //! with the sandbox it came from ([`Measured`]), and the sandbox keeps the last of
-//! ([`Sandbox::usage`](crate::Sandbox::usage)). A server that never watches boots its machines as
-//! before: nothing is measured, and no thread wakes for it.
+//! ([`Sandbox::usage`](crate::Sandbox::usage)). Once it has read its host a first time, a second
+//! it cannot read it in, as one out of file descriptors cannot, is counted with the next it can,
+//! and a window ends only at one it can, so a machine that reads nothing says nothing, not zero. A
+//! server that never watches boots its machines as before: nothing is measured, and no thread
+//! wakes for it.
 //!
 //! The time is the vCPUs' alone, the threads libkrun names `fc_vcpu`: the process's other
 //! threads -- the network's, the disks', the VMM's -- are its host's work for the guest, not the

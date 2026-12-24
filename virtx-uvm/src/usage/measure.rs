@@ -19,6 +19,11 @@ use super::{GuestMemory, Sample};
 /// one whose agent has gone quiet has none.
 const SAID_WITHIN: Duration = Duration::from_secs(2);
 
+/// How many ticks in a row cannot be read before the machine's log says so: more than a thread
+/// ending as the threads are listed makes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const WARNED_AFTER: u32 = 5;
+
 /// What the agent has said of the guest's memory: the last, and when, and the most used it said
 /// in the window so far, no more than the memory the machine was given. Kept by the machine's
 /// process as it reads the agent, and taken by its samples as each window ends.
@@ -65,7 +70,7 @@ impl Said {
 
 /// The process's memory as its host counts it, in bytes: held now, and the most held at once
 /// since the host's peak was last reset, or what is held now where the host cannot tell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Memory {
     pub(super) resident: u64,
     pub(super) peak: u64,
@@ -90,28 +95,26 @@ impl Ran {
     }
 }
 
-/// What the vCPUs ran from their `last` readings to `now`'s, each vCPU at its own place in both,
-/// summed over those read at both; `last` becomes the latest each was read at. One not read now
-/// keeps the last it was read at, so what it runs meanwhile is counted when it is read again, and
-/// what it ran before its first reading never is. The time waited is none where no vCPU was read
-/// at both or one was read without it.
-fn ran_since(last: &mut [Option<Ran>], now: &[Option<Ran>]) -> Ran {
-    let (mut ns, mut waited_ns, mut uncounted) = (0u64, None, false);
-    for (last, now) in last.iter_mut().zip(now) {
-        let Some(now) = *now else { continue };
-        if let Some(then) = last.replace(now) {
-            let ran = now.since(then);
-            ns = ns.saturating_add(ran.ns);
-            match ran.waited_ns {
-                Some(waited) => waited_ns = Some(waited_ns.unwrap_or(0u64).saturating_add(waited)),
-                None => uncounted = true,
-            }
-        }
-    }
-    Ran {
-        ns,
-        waited_ns: waited_ns.filter(|_| !uncounted),
-    }
+/// What the vCPUs ran from one reading of them, `then`, to a later, `now`, each vCPU at its own
+/// place in both, summed over them. The time waited is none where any was read without it.
+fn ran_since(then: &[Ran], now: &[Ran]) -> Ran {
+    (then.iter().zip(now))
+        .map(|(then, now)| now.since(*then))
+        .reduce(|sum, ran| Ran {
+            ns: sum.ns.saturating_add(ran.ns),
+            waited_ns: (sum.waited_ns.zip(ran.waited_ns)).map(|(a, b)| a.saturating_add(b)),
+        })
+        .unwrap_or(Ran {
+            ns: 0,
+            waited_ns: None,
+        })
+}
+
+/// All a tick reads of its host: what each vCPU has run, and the memory held.
+#[derive(Debug)]
+struct Reading {
+    vcpus: Vec<Ran>,
+    memory: Memory,
 }
 
 /// Whether a thread named `name` is one of the guest's vCPUs.
@@ -185,6 +188,49 @@ impl Window {
     }
 }
 
+/// The window being added up, and what each vCPU had run when last read, `at`, which the next
+/// reading is counted from.
+#[derive(Debug)]
+struct Measuring {
+    window: Window,
+    last: Vec<Ran>,
+    at: Instant,
+}
+
+impl Measuring {
+    /// From the vCPUs' first reading, taken `at`.
+    fn new(at: Instant, first: Vec<Ran>) -> Measuring {
+        Measuring {
+            window: Window::new(at),
+            last: first,
+            at,
+        }
+    }
+
+    /// A tick at `now`, with what it read, or `None` where any of it could not be read: no tick
+    /// then, the next that reads counting from the last that did over all the time between. The
+    /// window and the memory held, once it is `window_of` long, the next starting there: so each
+    /// begins and ends at a reading, with nothing in it unread or run before it.
+    fn tick(
+        &mut self,
+        now: Instant,
+        read: Option<Reading>,
+        window_of: Duration,
+    ) -> Option<(Window, Memory)> {
+        let Reading { vcpus, memory } = read?;
+        self.window
+            .tick(ran_since(&self.last, &vcpus), now - self.at);
+        self.window.held(memory);
+        (self.last, self.at) = (vcpus, now);
+        (now.duration_since(self.window.started) >= window_of).then(|| {
+            (
+                std::mem::replace(&mut self.window, Window::new(now)),
+                memory,
+            )
+        })
+    }
+}
+
 /// Measure this process from a thread of its own, the [`Sample`] of each `window` handed to
 /// `send` with what the agent [`Said`] of the guest's memory in it, for as long as the process
 /// runs; `ask` has the agent start saying it, from a thread of its own, so a guest that reads
@@ -206,23 +252,42 @@ pub(crate) fn start(
     let spawned = std::thread::Builder::new()
         .name("samples".into())
         .spawn(move || {
-            let vcpus = host::Vcpus::find();
-            host::reset_peak();
-            let mut last = Instant::now();
-            let mut read = vcpus.read();
-            let mut window = Window::new(last);
+            let read = |vcpus: &host::Vcpus| {
+                Some(Reading {
+                    vcpus: vcpus.read()?,
+                    memory: host::memory()?,
+                })
+            };
+            let mut missed = 0;
+            let mut was_read = |read: bool| {
+                missed = if read { 0 } else { missed + 1 };
+                if missed == WARNED_AFTER {
+                    log::warn!("a machine cannot read its host: no sample of it until it can");
+                }
+            };
+            let (vcpus, mut measuring) = loop {
+                if let Some(vcpus) = host::Vcpus::find() {
+                    let now = Instant::now();
+                    if let Some(first) = read(&vcpus) {
+                        // What was held and said before is no window's.
+                        host::reset_peak();
+                        said.lock().unwrap().take(now);
+                        was_read(true);
+                        break (vcpus, Measuring::new(now, first.vcpus));
+                    }
+                }
+                was_read(false);
+                std::thread::sleep(super::TICK);
+            };
             loop {
                 std::thread::sleep(super::TICK);
                 let now = Instant::now();
-                window.tick(ran_since(&mut read, &vcpus.read()), now - last);
-                last = now;
-                let memory = host::memory().unwrap_or_default();
-                window.held(memory);
-                if now.duration_since(window.started) >= window_of {
+                let read = read(&vcpus);
+                was_read(read.is_some());
+                if let Some((window, memory)) = measuring.tick(now, read, window_of) {
                     host::reset_peak();
                     let guest = said.lock().unwrap().take(now);
                     send(window.sample(now, wall_ms(), memory, guest));
-                    window = Window::new(now);
                 }
             }
         });
@@ -378,73 +443,71 @@ mod tests {
         );
     }
 
-    /// What the vCPUs ran is what each ran between its own readings, summed: one that could not
-    /// be read is counted when it is read again, from the last it was read at, and what any ran
-    /// before its first reading is never counted, however long it has run. The time waited is
-    /// none where none was read twice or one was read without it.
+    /// What the vCPUs ran between two readings is what each ran, summed, and so the time waited,
+    /// none where any was read without it or there is none.
     #[test]
-    fn what_the_vcpus_ran_is_what_each_ran_between_its_own_readings() {
-        let ran = |ns, waited_ns| Some(Ran { ns, waited_ns });
-        let mut last = vec![None, None];
+    fn what_the_vcpus_ran_is_what_each_ran_summed() {
+        let ran = |ns, waited_ns| Ran { ns, waited_ns };
+        let then = [ran(3_600_000, Some(100)), ran(7_200_000, Some(200))];
         assert_eq!(
             ran_since(
-                &mut last,
-                &[ran(3_600_000, Some(100)), ran(7_200_000, Some(200))]
-            ),
-            Ran {
-                ns: 0,
-                waited_ns: None
-            },
-            "where each starts"
-        );
-        assert_eq!(
-            ran_since(
-                &mut last,
+                &then,
                 &[ran(3_600_500, Some(110)), ran(7_200_300, Some(220))]
             ),
-            Ran {
-                ns: 800,
-                waited_ns: Some(30)
-            }
+            ran(800, Some(30))
         );
         assert_eq!(
-            ran_since(&mut last, &[ran(3_601_000, Some(120)), None]),
-            Ran {
-                ns: 500,
-                waited_ns: Some(10)
-            },
-            "the one read alone"
-        );
-        assert_eq!(
-            ran_since(&mut last, &[None, None]),
-            Ran {
-                ns: 0,
-                waited_ns: None
-            },
-            "none read"
-        );
-        assert_eq!(
-            ran_since(
-                &mut last,
-                &[ran(3_601_000, Some(120)), ran(7_201_000, Some(250))]
-            ),
-            Ran {
-                ns: 700,
-                waited_ns: Some(30)
-            },
-            "the other from the last it was read at"
-        );
-        assert_eq!(
-            ran_since(
-                &mut last,
-                &[ran(3_602_000, None), ran(7_202_000, Some(260))]
-            ),
-            Ran {
-                ns: 2000,
-                waited_ns: None
-            },
+            ran_since(&then, &[ran(3_600_500, None), ran(7_200_300, Some(220))]),
+            ran(800, None),
             "one read without its wait"
         );
+        assert_eq!(ran_since(&[], &[]), ran(0, None));
+    }
+
+    /// A tick that cannot be read is none at all: of a vCPU that never stops, no window says it
+    /// ran more than one vCPU can, on average or at its peak, nor less, and none says no memory
+    /// was held, however many ticks in a row are missed and wherever in a window. A window whose
+    /// end is missed goes on to the next reading, so windows follow on from each other and what
+    /// ran in them adds up to all that ran.
+    #[test]
+    fn a_tick_that_cannot_be_read_is_left_out_and_its_window_goes_on() {
+        const SECOND: u64 = 1_000_000_000;
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let reading = |s| Reading {
+            vcpus: vec![Ran {
+                ns: s * SECOND,
+                waited_ns: Some(0),
+            }],
+            memory: Memory {
+                resident: 4096,
+                peak: 4096,
+            },
+        };
+        for (missed, lengths) in [
+            (0..0, vec![10; 6]),
+            (6..7, vec![10; 6]),
+            (6..11, vec![11, 10, 10, 10, 10]),
+            (6..36, vec![36, 10, 10]),
+        ] {
+            let mut measuring = Measuring::new(start, reading(0).vcpus);
+            let samples: Vec<Sample> = (1..=60)
+                .filter_map(|s| {
+                    let read = (!missed.contains(&s)).then(|| reading(s));
+                    let (window, memory) = measuring.tick(at(s), read, Duration::from_secs(10))?;
+                    Some(window.sample(at(s), s * 1000, memory, None))
+                })
+                .collect();
+            let windows: Vec<u64> = samples.iter().map(|s| s.window_ms / 1000).collect();
+            assert_eq!(windows, lengths, "{missed:?} missed");
+            for sample in samples {
+                assert_eq!(
+                    (sample.vcpus_busy(), sample.vcpus_busy_peak(), sample.memory),
+                    (1.0, 1.0, 4096),
+                    "{missed:?} missed: {sample:?}"
+                );
+            }
+        }
     }
 
     /// A thread is a vCPU where libkrun named it one, and this process's host gives the time such
@@ -520,17 +583,21 @@ mod tests {
             .collect();
         has_spun.recv().unwrap();
         has_spun.recv().unwrap();
-        let read = host::Vcpus::find().read();
+        // Other tests' threads end meanwhile, whose names can then not be read.
+        let found = (0..1000)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                host::Vcpus::find()
+            })
+            .unwrap();
+        let read = found.read().unwrap();
         counted.wait();
         for vcpu in vcpus {
             vcpu.join().unwrap().expect("a vCPU on the one CPU");
         }
         assert_eq!(read.len(), 2, "the two vCPUs alone: {read:?}");
-        let ran: u64 = read.iter().flatten().map(|ran| ran.ns).sum();
-        let waited: Option<u64> = read
-            .iter()
-            .map(|ran| ran.and_then(|ran| ran.waited_ns))
-            .sum();
+        let ran: u64 = read.iter().map(|ran| ran.ns).sum();
+        let waited: Option<u64> = read.iter().map(|ran| ran.waited_ns).sum();
         // Most of the 600 ms the two ran by their own clocks.
         assert!(ran >= 400_000_000, "{read:?}");
         // On one CPU each waited while the other ran, about 600 ms in all: a quarter will do.

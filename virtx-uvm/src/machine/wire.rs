@@ -204,19 +204,20 @@ pub struct Sample {
     /// When the window ended: milliseconds since the epoch, by the host's wall clock.
     pub at_ms: u64,
     /// How long the window was, in milliseconds: about what the server chose
-    /// (`usage::watch`), longer where the process was stopped meanwhile.
+    /// (`usage::watch`), longer where the process was stopped meanwhile or could not read its
+    /// host as the window was to end, which it then does at the next second it can.
     pub window_ms: u64,
     /// The time the vCPUs ran in it, summed over them, in nanoseconds: `window_ms` in
     /// nanoseconds times the vCPUs where each ran all of it.
     pub cpu_ns: u64,
     /// The most the vCPUs ran, summed over them, in any one second of it, in nanoseconds: the
-    /// busiest second, which the window's sum averages away.
+    /// busiest second, which the window's sum averages away. Seconds its host could not be read
+    /// in count as their average.
     pub cpu_peak_ns: u64,
     /// The time the vCPUs were ready to run in it but had no host CPU, summed over them, in
     /// nanoseconds, which `cpu_ns` does not show: kept from them by the host's other threads, the
     /// machine's own and its other vCPUs among them, or by a CPU limit on its process. None where
-    /// the host does not count it, on macOS and on a Linux kernel that keeps no schedstat, and
-    /// where no vCPU could be read twice in the window.
+    /// the host does not count it, on macOS and on a Linux kernel that keeps no schedstat.
     pub cpu_waited_ns: Option<u64>,
     /// The memory the process held on the host as it ended, in bytes: the guest's as far as the
     /// guest has touched it, its page cache among it, and libkrun's own.

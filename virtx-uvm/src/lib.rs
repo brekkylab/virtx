@@ -21,6 +21,7 @@ pub mod ports;
 mod project;
 mod public_addresses;
 mod sandbox;
+pub mod usage;
 mod volume;
 
 pub use admission::{Admission, NoRoom, Room, admit, set_admission};

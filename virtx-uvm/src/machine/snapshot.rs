@@ -426,6 +426,7 @@ mod tests {
             client_ports: None,
             sandbox_disk: None,
             snapshots: Some(home.join("snapshots")),
+            samples: None,
         };
         let of = |mounts: &[&wire::Mount]| {
             let info = wire::MachineInfo {

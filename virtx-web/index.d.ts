@@ -421,6 +421,20 @@ export interface SandboxPort {
 /** A sandbox's port to make it with: a number for a port in the sandbox that says nothing more, or one that says its side, `'sandbox'` unless it says otherwise, and what it is for, up to 128 characters. */
 export type PortSpec = number | { port: number; on?: PortSide; label?: string }
 
+/** What an egress rule matches: one host by name, a domain and every name under it, an IP address, or every address in a CIDR block, such as `203.0.113.0/24`. */
+export type EgressTarget = { host: string } | { domain: string } | { ip: string } | { cidr: string }
+
+/** One rule of an `EgressPolicy`: whether flows to its target are allowed or denied. */
+export interface EgressRule {
+  effect: 'allow' | 'deny'
+  target: EgressTarget
+}
+
+/** Which flows to the internet a sandbox's processes may open, held at its VM's gateway. With one, its network is default-deny: a flow goes only where an allow rule matches and no deny rule does, and an empty policy denies everything. A name resolves only where an allowed `host` or `domain` covers it, and an address it resolved to is reached; a bare address only where an allowed `ip` or `cidr` covers it. */
+export interface EgressPolicy {
+  rules: EgressRule[]
+}
+
 /** Whatever is left out the server picks. */
 /** Where a volume is mounted into a sandbox, and which: a `Volume` or its name. One without `volume` is an anonymous volume: a directory of the sandbox's own disk, outside the overlay that is its root, which starts empty and goes with it. */
 export interface VolumeMount {
@@ -447,6 +461,8 @@ export interface SandboxCreateOptions {
   volumes?: VolumeMount[]
   /** virtx's own programs it gets at `/abin`, by name, each with its `SKILL.md` at `/abin/skills/{name}/`. */
   abins?: string[]
+  /** Its flows to the internet held to a policy at its VM's gateway: `{ rules: [{ effect: 'allow', target: { domain: 'pypi.org' } }] }`. Refused with `400` beside `network: false`. */
+  egressPolicy?: EgressPolicy
 }
 
 /** A way in to make a sandbox of a package, and reach it after, for one who is no member of its project: whoever sends a JSON Web Token `issuer` signed for `audience` carrying each of `claims`, their subject its `sub` of that issuer, its keys at `jwks` where given and otherwise where the issuer's discovery document says. Each request they send carries such a token. */

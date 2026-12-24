@@ -244,6 +244,12 @@ pub struct MachineSpec {
     /// process, with a [`network`](MachineSpec::network).
     #[serde(default)]
     pub outward: Option<serde_json::Value>,
+
+    /// Which flows to the internet its guest may open, enforced at this machine's gateway (its
+    /// resolver and its egress). `None` leaves a [`network`](MachineSpec::network) unfiltered;
+    /// a policy makes it default-deny. Ignored without a network.
+    #[serde(default)]
+    pub egress_policy: Option<virtx_core::EgressPolicy>,
 }
 
 /// A volume shown in the guest: one kept on this host, pointed at rather than carried, so its
@@ -1051,6 +1057,7 @@ mod tests {
                 gpu_memory_mib: None,
                 network: true,
                 outward: None,
+                egress_policy: None,
             },
             volumes: vec![
                 MachineVolume {

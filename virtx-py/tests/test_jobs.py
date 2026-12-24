@@ -11,6 +11,7 @@ from conftest import ALPINE, alpine, tags, unique
 from virtx import (
     BearerAuth,
     Client,
+    EgressPolicy,
     ImageDownloadOutput,
     ImageJob,
     ImageJobEnd,
@@ -34,7 +35,7 @@ from virtx import (
     VolumeMount,
 )
 from virtx.image import image_job_entry
-from virtx.sandbox import sandbox_job_entry
+from virtx.sandbox import create_args, sandbox_job_entry
 
 
 async def test_a_volume_is_created_and_got(client: Client) -> None:
@@ -200,6 +201,25 @@ async def test_a_process_past_its_timeout_ends_with_the_reason(client: Client) -
     ended = await sleep.get()
     assert (ended.code, ended.reason) == (137, SandboxJobEndReason.TIMEOUT)
     await sandbox.remove()
+
+
+def test_an_egress_policy_goes_as_its_rules_an_empty_one_too() -> None:
+    policy = EgressPolicy().allow("domain", "pypi.org").deny("cidr", "10.0.0.0/8")
+    assert create_args(ALPINE, egress_policy=policy)["egress_policy"] == {
+        "rules": [
+            {"effect": "allow", "target": {"domain": "pypi.org"}},
+            {"effect": "deny", "target": {"cidr": "10.0.0.0/8"}},
+        ]
+    }
+    assert create_args(ALPINE, egress_policy=EgressPolicy())["egress_policy"] == {"rules": []}
+    assert "egress_policy" not in create_args(ALPINE)
+
+
+async def test_an_egress_policy_without_a_network_is_refused(client: Client) -> None:
+    await alpine(client)
+    with pytest.raises(VirtxError) as refused:
+        await client.create_sandbox(ALPINE, network=False, egress_policy=EgressPolicy())
+    assert refused.value.status == 400
 
 
 async def test_a_process_runs_with_the_variables_and_in_the_directory_it_is_given(

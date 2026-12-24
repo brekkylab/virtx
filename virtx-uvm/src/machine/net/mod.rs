@@ -43,7 +43,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
 
 use krun::{NetDevice, NetFlags};
 
-pub(crate) use gateway::routed;
+pub(crate) use gateway::{check_egress, routed};
 #[cfg(windows)]
 pub(crate) use link::path as link_path;
 
@@ -114,6 +114,7 @@ impl GuestNetwork {
 pub(crate) fn device(
     egress: bool,
     given: serde_json::Value,
+    egress_policy: Option<virtx_core::EgressPolicy>,
     published: Vec<(u16, TcpListener)>,
     client: Option<ClientRelay>,
 ) -> Result<NetDevice> {
@@ -145,7 +146,17 @@ pub(crate) fn device(
     std::thread::Builder::new()
         .name("net".into())
         .spawn(move || {
-            let run = || Gateway::new(pending.connect()?, egress, given, published, client)?.run();
+            let run = || {
+                Gateway::new(
+                    pending.connect()?,
+                    egress,
+                    given,
+                    egress_policy,
+                    published,
+                    client,
+                )?
+                .run()
+            };
             if let Err(e) = run() {
                 log::error!("the guest's network stopped: {e}");
             }

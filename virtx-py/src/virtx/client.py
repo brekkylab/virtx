@@ -28,7 +28,7 @@ from .image import (
 from .job import StartedJob
 from .package import Package, PackageAccess, PackageLimits
 from .project import Project
-from .sandbox import PortSpec, Sandbox, VolumeMount, create_args
+from .sandbox import EgressPolicy, PortSpec, Sandbox, VolumeMount, create_args
 from .volume import Volume
 
 T = TypeVar("T")
@@ -437,6 +437,7 @@ class Client:
         gpu_memory_mib: int | None = None,
         volumes: Iterable[VolumeMount | Mapping[str, Any]] = (),
         abins: Iterable[str] = (),
+        egress_policy: EgressPolicy | None = None,
         max: Mapping[str, int] | None = None,
         access: Iterable[PackageAccess] = (),
         origins: Iterable[str] = (),
@@ -461,6 +462,7 @@ class Client:
             gpu_memory_mib=gpu_memory_mib,
             volumes=volumes,
             abins=abins,
+            egress_policy=egress_policy,
         )
         package = {
             "sandbox": sandbox,
@@ -513,6 +515,7 @@ class Client:
         gpu_memory_mib: int | None = None,
         volumes: Iterable[VolumeMount | Mapping[str, Any]] = (),
         abins: Iterable[str] = (),
+        egress_policy: EgressPolicy | None = None,
     ) -> Sandbox:
         """Make a sandbox of ``image``, with ``volumes`` mounted into it, each a ``VolumeMount``,
         and virtx's programs named in ``abins`` at ``/abin``, each with its ``SKILL.md`` at
@@ -520,7 +523,9 @@ class Client:
         ``PortSpec`` to say its side and what it is for: one in it is opened in it, reserved as it
         is made, and one ``on="local"`` is reached by its processes at ``10.0.2.2``, with or
         without a ``network``. Each is answered a ``SandboxPort`` and forwarded with
-        ``PortForwarder.open``. Whatever is left out the server picks. ``disk_gib`` is how much it may write over its
+        ``PortForwarder.open``. ``egress_policy`` holds its flows to the internet to an
+        ``EgressPolicy``, at its VM's gateway; with ``network=False`` it is refused with ``400``.
+        Whatever is left out the server picks. ``disk_gib`` is how much it may write over its
         image, in GiB, at most 1024, which goes with it. ``name`` finds it again with
         ``find_sandbox``, rather than keeping its id: letters, digits, ``.``, ``_`` and ``-``, not
         starting with ``.`` or ``-``, at most 128, or it is refused with ``400``; one another
@@ -540,6 +545,7 @@ class Client:
             gpu_memory_mib=gpu_memory_mib,
             volumes=volumes,
             abins=abins,
+            egress_policy=egress_policy,
         )
         output = await self._call("virtx_client_create_sandbox", json.dumps(request).encode())
         return Sandbox.from_dict(self, output)

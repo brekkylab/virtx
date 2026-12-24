@@ -418,6 +418,7 @@ mod tests {
                 gpu_memory_mib: None,
                 network: false,
                 outward: None,
+                egress_policy: None,
             },
             volumes: Vec::new(),
             abin: None,

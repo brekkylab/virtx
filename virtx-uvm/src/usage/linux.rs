@@ -19,42 +19,39 @@ pub(super) struct Vcpus {
 
 #[cfg(target_os = "linux")]
 impl Vcpus {
-    /// Each of this process's threads that is one of the guest's vCPUs; every thread, where none
-    /// is named as one.
-    pub(super) fn find() -> Vcpus {
-        let threads: Vec<PathBuf> = std::fs::read_dir("/proc/self/task")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .collect();
-        let vcpus: Vec<PathBuf> = (threads.iter())
-            .filter(|thread| {
-                std::fs::read_to_string(thread.join("comm")).is_ok_and(|comm| is_vcpu(&comm))
-            })
-            .cloned()
-            .collect();
-        Vcpus {
-            threads: if vcpus.is_empty() { threads } else { vcpus },
-            ns_per_tick: ns_per_tick(),
+    /// Each of this process's threads that is one of the guest's vCPUs. `None` where any thread's
+    /// name cannot be read, or none is one's.
+    pub(super) fn find() -> Option<Vcpus> {
+        let mut threads = Vec::new();
+        for entry in std::fs::read_dir("/proc/self/task").ok()? {
+            let thread = entry.ok()?.path();
+            if is_vcpu(&text(thread.join("comm"))?) {
+                threads.push(thread);
+            }
         }
+        (!threads.is_empty()).then(|| Vcpus {
+            threads,
+            ns_per_tick: ns_per_tick(),
+        })
     }
 
     /// What each vCPU has run, in the order they were found: of its `schedstat`, the time it ran
     /// and the time it waited; or, where the kernel keeps no schedstat, of its `stat`, the time it
-    /// ran in clock ticks and no time waited; `None` for one neither can be read of.
-    pub(super) fn read(&self) -> Vec<Option<Ran>> {
+    /// ran in clock ticks and no time waited. `None` where any one of them cannot be read.
+    pub(super) fn read(&self) -> Option<Vec<Ran>> {
         (self.threads.iter())
             .map(|thread| {
-                let schedstat = std::fs::read_to_string(thread.join("schedstat")).ok();
-                if let Some((ns, waited_ns)) = schedstat.as_deref().and_then(schedstat_ns) {
-                    return Some(Ran {
-                        ns,
-                        waited_ns: Some(waited_ns),
-                    });
+                match std::fs::read_to_string(thread.join("schedstat")) {
+                    Ok(schedstat) => {
+                        return schedstat_ns(&schedstat).map(|(ns, waited_ns)| Ran {
+                            ns,
+                            waited_ns: Some(waited_ns),
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
                 }
-                let stat = std::fs::read_to_string(thread.join("stat")).ok()?;
-                stat_ticks(&stat).map(|ticks| Ran {
+                stat_ticks(&text(thread.join("stat"))?).map(|ticks| Ran {
                     ns: ticks.saturating_mul(self.ns_per_tick),
                     waited_ns: None,
                 })
@@ -77,7 +74,15 @@ fn ns_per_tick() -> u64 {
 /// This process's memory now.
 #[cfg(target_os = "linux")]
 pub(super) fn memory() -> Option<Memory> {
-    memory_of(&std::fs::read_to_string("/proc/self/status").ok()?)
+    memory_of(&text("/proc/self/status")?)
+}
+
+/// What the file at `path` says, where it can be read: a thread's name in it is cut at 15 bytes,
+/// which may be inside a character, and so is no reason not to read the rest.
+#[cfg(target_os = "linux")]
+fn text(path: impl AsRef<std::path::Path>) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The most resident at once, reset to what is resident now (`clear_refs`'s `5`), so that the
@@ -155,5 +160,19 @@ mod tests {
             })
         );
         assert_eq!(memory_of("Name:\tvirtx\n"), None);
+    }
+
+    /// The memory held is read whatever the process is called: a name cut inside a character, as
+    /// the kernel cuts a long one, is in the same file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_cut_inside_a_character_keeps_no_memory_from_being_read() {
+        let name = std::fs::read("/proc/self/comm").unwrap();
+        std::fs::write("/proc/self/comm", "server-가나다라").unwrap();
+        let cut = std::fs::read("/proc/self/comm").unwrap();
+        let memory = memory();
+        std::fs::write("/proc/self/comm", name).unwrap();
+        assert!(String::from_utf8(cut).is_err(), "a name cut whole");
+        assert!(memory.is_some_and(|memory| memory.resident > 0));
     }
 }

@@ -16,19 +16,21 @@ const PROC_PIDLISTTHREADS: c_int = 6;
 pub(super) struct Vcpus(Vec<u64>);
 
 impl Vcpus {
-    /// Each of this process's threads that is one of the guest's vCPUs; every thread, where none
-    /// is named as one.
-    pub(super) fn find() -> Vcpus {
-        let threads = threads();
-        let vcpus: Vec<u64> = (threads.iter().copied())
-            .filter(|&thread| info(thread).is_some_and(|info| is_vcpu(&name(&info))))
-            .collect();
-        Vcpus(if vcpus.is_empty() { threads } else { vcpus })
+    /// Each of this process's threads that is one of the guest's vCPUs. `None` where any thread's
+    /// name cannot be read, or none is one's.
+    pub(super) fn find() -> Option<Vcpus> {
+        let mut vcpus = Vec::new();
+        for thread in threads() {
+            if is_vcpu(&name(&info(thread)?)) {
+                vcpus.push(thread);
+            }
+        }
+        (!vcpus.is_empty()).then_some(Vcpus(vcpus))
     }
 
     /// What each vCPU has run, in the order they were found: its user and system time, and no
-    /// time waited; `None` for one whose info cannot be read.
-    pub(super) fn read(&self) -> Vec<Option<Ran>> {
+    /// time waited. `None` where the info of any one of them cannot be read.
+    pub(super) fn read(&self) -> Option<Vec<Ran>> {
         (self.0.iter())
             .map(|&thread| {
                 info(thread).map(|info| Ran {

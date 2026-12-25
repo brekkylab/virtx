@@ -532,6 +532,46 @@ mod tests {
         assert_eq!(labels["maintainer"], "virtx");
     }
 
+    /// A COPY puts a file of this machine, the client's own, in the image, with no machine;
+    /// one from a relative path is refused before the build starts.
+    #[tokio::test]
+    async fn a_build_copies_a_file_of_this_machine_and_refuses_a_relative_source() {
+        let server = Server::spawn("build-copy").await;
+        let file = server.home.join("tool");
+        std::fs::write(&file, "tool").unwrap();
+        let recipe = Recipe::new("scratch").step(Step::copy(file.to_str().unwrap(), "/usr/bin/"));
+        let job = server.client.build_image(recipe, "copied:1").await.unwrap();
+        // A guard against a hang, not a measure of anything.
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let job = server.client.get_image_job(&job.id).await.unwrap();
+                if !job.running {
+                    break job;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the build went on");
+        let image = ended.digest.expect("the build failed");
+        let store = ImageStore::new(server.home.join("images")).unwrap();
+        let (_, layers) = store.get_image(&image.parse().unwrap()).unwrap().unwrap();
+        let layer = store.get_layer(&layers[0]).unwrap().unwrap();
+        assert!(matches!(
+            layer.entry(b"usr/bin/tool").unwrap(),
+            Some(virtx_uvm::Entry::File { data, .. }) if data == b"tool"
+        ));
+
+        let relative = Recipe::new("scratch").step(Step::copy("tool", "/usr/bin/"));
+        let refused = server
+            .client
+            .build_image(relative, "copied:2")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), Some(400), "{refused}");
+        assert!(refused.to_string().contains("COPY tool"), "{refused}");
+    }
+
     /// A port on local of a sandbox that is not here is `404`.
     #[tokio::test]
     async fn a_port_on_local_of_no_sandbox_is_refused() {

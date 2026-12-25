@@ -252,6 +252,11 @@ The job then fails, its `error` naming the host.
 A build builds an image from `recipe` into the server's images and tags it `reference`, as a push of it would.
 The image's history keeps each step as its Dockerfile instruction, in `created_by`; its config's labels `org.opencontainers.image.base.name` and `org.opencontainers.image.base.digest` name its base as `recipe` does and by the base's digest on the server, in place of any the base had. A build keeps no time in the image, so the same recipe over the same base builds the same image.
 
+`recipe` is `{"v": 1, "base", "steps"}`, each step one of `{"run": command}`, `{"env": {"key", "value"}}`, `{"workdir": directory}` and `{"copy": {"from", "to"}}`.
+A `copy` puts the file or directory at `from`, an absolute path on the server's machine, at `to` in the image, owned by root and with each file's mode: a file at `to`, or in it where `to` ends with `/` or is a directory; a directory's contents under `to`.
+`to`'s directories are followed through the image's symlinks, and a relative `to` is under the working directory.
+It reads the server's own files, so only a server on its client's machine, `virtx-stdio`, builds one; `virtx-server-tcp` refuses a build with one `400`, as `virtx-stdio` does one whose `from` is not absolute.
+
 Cancelling one stops it:
 
 - A build leaves no tag changed. Layers already built MAY be kept for reuse.

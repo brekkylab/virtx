@@ -3,10 +3,12 @@
 //! A `RUN` is a machine booted over the image so far and an upper disk made empty for it,
 //! running the command. What the command wrote is the overlay's upper directory on the
 //! upper disk, which is a changeset already -- whiteouts and opaque directories included --
-//! and becomes a layer as it is. `ENV` and `WORKDIR` change only the config, which every
-//! later `RUN` runs under and the image keeps.
+//! and becomes a layer as it is. A `COPY` is a layer made with no machine, of files read on
+//! this one. `ENV` and `WORKDIR` change only the config, which every later `RUN` runs under
+//! and the image keeps.
 
-use std::ffi::OsString;
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use oci_spec::image::{
 use virtx_core::Step;
 
 use super::store::{self, Store};
-use crate::fstree::{self, FsTree};
+use crate::fstree::{self, Entry, FsTree, Meta, Span};
 use crate::machine::wire::CtrlResp;
 use crate::machine::{self, Machine, MachineConfig, MachineSpec};
 
@@ -45,6 +47,10 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// A `COPY` whose source cannot be put in the image.
+    #[error("COPY {from}: {why}")]
+    Copy { from: String, why: String },
+
     /// Blocking work moved off the runtime that panicked or was cancelled.
     #[error("building a layer: {0}")]
     Join(#[from] tokio::task::JoinError),
@@ -65,8 +71,8 @@ pub fn based_on(image: &mut ImageConfiguration, name: &str, digest: &Digest) {
 }
 
 /// Take the image of `layers` and `image`'s config one `step` further: an `ENV` or a
-/// `WORKDIR` into the config, and what a `RUN` wrote onto `layers`, filed in `store` --
-/// nothing, for a command that wrote nothing.
+/// `WORKDIR` into the config, and what a `RUN` wrote or a `COPY` put onto `layers`, filed in
+/// `store` -- nothing, for a command that wrote nothing.
 ///
 /// A `RUN` runs through `/bin/sh -c`, in the config's working directory -- made if it is
 /// not there -- and in a machine as `spec` says, spawned as `vm` (see [`Machine::start`]).
@@ -127,18 +133,17 @@ async fn step_further(
             image.set_config(Some(config));
             return Ok(());
         }
-        // Relative to the one before, or to the root where the config names none, as a
-        // Dockerfile's is.
         Step::Workdir(dir) => {
-            let dir = match dir.starts_with('/') {
-                true => dir.clone(),
-                false => {
-                    let at = config.working_dir().as_deref().unwrap_or("/");
-                    format!("{}/{dir}", at.trim_end_matches('/'))
-                }
-            };
-            config.set_working_dir(Some(dir));
+            config.set_working_dir(Some(under_workdir(&config, dir)));
             image.set_config(Some(config));
+            return Ok(());
+        }
+        Step::Copy { from, to } => {
+            let to = under_workdir(&config, to);
+            let (store, below, from) = (store.clone(), layers.clone(), from.clone());
+            let layer =
+                tokio::task::spawn_blocking(move || copied(&store, &below, &from, &to)).await??;
+            layers.push(layer);
             return Ok(());
         }
         Step::Run(command) => command,
@@ -244,6 +249,222 @@ async fn step_further(
     Ok(())
 }
 
+/// `path` relative to the config's working directory, or to the root where it names none, as
+/// a Dockerfile's is.
+fn under_workdir(config: &oci_spec::image::Config, path: &str) -> String {
+    match path.starts_with('/') {
+        true => path.to_owned(),
+        false => {
+            let at = config.working_dir().as_deref().unwrap_or("/");
+            format!("{}/{path}", at.trim_end_matches('/'))
+        }
+    }
+}
+
+/// What is at `from` on this machine, put at `to` in the image of `layers` and filed in
+/// `store` as a layer: a file at `to`, or in it where `to` ends with `/` or is a directory; a
+/// directory's contents under `to`. Owned by root, with each file's mode and no time, so the
+/// same files make the same layer.
+///
+/// `to`'s directories are followed through the symlinks `layers` have, as a path in the image
+/// is, and keep the metadata they have there: the layer puts nothing in place of them.
+fn copied(store: &Store, layers: &[Digest], from: &str, to: &str) -> Result<Digest> {
+    let refused = |why: String| Error::Copy {
+        from: from.to_owned(),
+        why,
+    };
+    let source = Path::new(from);
+    if !source.is_absolute() {
+        return Err(refused(
+            "not an absolute path on the server's machine".into(),
+        ));
+    }
+    let found = fs::metadata(source).map_err(|e| refused(e.to_string()))?;
+
+    let mut below = FsTree::<Span>::new();
+    for layer in layers {
+        below.stack(FsTree::from_erofs_meta(&store.layer_path(layer))?);
+    }
+    let name = name_bytes(source.file_name().unwrap_or_default()).map_err(refused)?;
+    let resolved = followed(&below, to.as_bytes(), true).map_err(refused)?;
+    let into_dir = matches!(
+        below.entry(&resolved.join(&b'/'))?,
+        Some(Entry::Directory { .. })
+    );
+    let dest = if into_dir || (found.is_file() && to.ends_with('/')) {
+        let mut dest = resolved;
+        if found.is_file() {
+            dest.push(name);
+        }
+        dest
+    } else {
+        followed(&below, to.as_bytes(), false).map_err(refused)?
+    };
+
+    let mut tree = FsTree::new();
+    for depth in 0..dest.len() {
+        let at = dest[..depth].join(&b'/');
+        if let Some(Entry::Directory { meta, .. }) = below.entry(&at)? {
+            let meta = meta.clone();
+            tree.insert(
+                &at,
+                Entry::Directory {
+                    meta,
+                    opaque: false,
+                },
+            )?;
+        }
+    }
+    let path = dest.join(&b'/');
+    if found.is_dir() {
+        let meta = match below.entry(&path)? {
+            Some(Entry::Directory { meta, .. }) => meta.clone(),
+            _ => meta_of(&found),
+        };
+        tree.insert(
+            &path,
+            Entry::Directory {
+                meta,
+                opaque: false,
+            },
+        )?;
+        copy_dir(&mut tree, source, &path).map_err(|e| refused(e.to_string()))?;
+    } else if found.is_file() {
+        let data = fs::read(source).map_err(|e| refused(e.to_string()))?;
+        let meta = meta_of(&found);
+        tree.insert(&path, Entry::File { meta, data })?;
+    } else {
+        return Err(refused("neither a file nor a directory".into()));
+    }
+    Ok(store.insert_layer(&tree)?)
+}
+
+/// `path`'s names in `below`, each but the last followed through a symlink there, and the last
+/// one too where `last`. A symlink's target is under the image's root, never past it.
+fn followed(
+    below: &FsTree<Span>,
+    path: &[u8],
+    last: bool,
+) -> std::result::Result<Vec<Vec<u8>>, String> {
+    let names = |path: &[u8]| -> Vec<Vec<u8>> {
+        path.split(|byte| *byte == b'/')
+            .filter(|name| !name.is_empty() && *name != b".")
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    let mut at: Vec<Vec<u8>> = Vec::new();
+    let mut rest: VecDeque<Vec<u8>> = names(path).into();
+    let mut hops = 0;
+    while let Some(name) = rest.pop_front() {
+        if name == b".." {
+            at.pop();
+            continue;
+        }
+        at.push(name);
+        if rest.is_empty() && !last {
+            break;
+        }
+        let entry = below.entry(&at.join(&b'/')).map_err(|e| e.to_string())?;
+        if let Some(Entry::Symlink { target, .. }) = entry {
+            hops += 1;
+            if hops > 40 {
+                return Err(format!(
+                    "{} goes through too many symlinks",
+                    String::from_utf8_lossy(path)
+                ));
+            }
+            at.pop();
+            if target.starts_with(b"/") {
+                at.clear();
+            }
+            for name in names(target).into_iter().rev() {
+                rest.push_front(name);
+            }
+        }
+    }
+    Ok(at)
+}
+
+/// A directory's contents on this machine, put under `path` in `tree`.
+fn copy_dir(tree: &mut FsTree, dir: &Path, path: &[u8]) -> std::io::Result<()> {
+    let invalid = |e: fstree::Error| std::io::Error::other(e.to_string());
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let mut at = path.to_vec();
+        if !at.is_empty() {
+            at.push(b'/');
+        }
+        at.extend(name_bytes(&entry.file_name()).map_err(std::io::Error::other)?);
+        let found = entry.metadata()?;
+        let kind = found.file_type();
+        if kind.is_symlink() {
+            let target = fs::read_link(entry.path())?;
+            let target = name_bytes(target.as_os_str()).map_err(std::io::Error::other)?;
+            let meta = meta_of(&found);
+            tree.insert(&at, Entry::Symlink { meta, target })
+                .map_err(invalid)?;
+        } else if kind.is_dir() {
+            let meta = meta_of(&found);
+            tree.insert(
+                &at,
+                Entry::Directory {
+                    meta,
+                    opaque: false,
+                },
+            )
+            .map_err(invalid)?;
+            copy_dir(tree, &entry.path(), &at)?;
+        } else if kind.is_file() {
+            let data = fs::read(entry.path())?;
+            let meta = meta_of(&found);
+            tree.insert(&at, Entry::File { meta, data })
+                .map_err(invalid)?;
+        } else {
+            return Err(std::io::Error::other(format!(
+                "{} is neither a file, a directory nor a symlink",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A file's mode as this machine has it, owned by root and with no time. A host with no modes
+/// gives every file and directory `0755`, as `docker build` on Windows does.
+fn meta_of(found: &fs::Metadata) -> Meta {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        (found.permissions().mode() & 0o7777) as u16
+    };
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = found;
+        0o755
+    };
+    Meta {
+        mode,
+        ..Meta::default()
+    }
+}
+
+/// A name on this machine as the image's bytes: as it is on Unix, as UTF-8 with `/` for `\`
+/// elsewhere.
+fn name_bytes(name: &OsStr) -> std::result::Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        Ok(name.as_bytes().to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        let name = name
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", name.to_string_lossy()))?;
+        Ok(name.replace('\\', "/").into_bytes())
+    }
+}
+
 /// What a machine wrote to the upper disk `disk`, filed as a layer: the overlay's upper
 /// directory, without what the overlay said of itself. `None` for a command that wrote nothing.
 fn written(store: &Store, disk: &Path) -> Result<Option<Digest>> {
@@ -292,6 +513,7 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fstree::Timestamp;
 
     #[tokio::test]
     async fn a_workdir_is_under_the_one_before_and_an_env_set_again_takes_the_last_value() {
@@ -445,5 +667,134 @@ mod tests {
             ]
         );
         assert_eq!(built(serde_json::json!([])).await, []);
+    }
+
+    /// A `COPY` makes a layer of the files at its source and boots nothing: a file into the
+    /// directory a symlink of the image's names, whose directories keep what the image has for
+    /// them, and a directory's contents, symlinks included, under a path relative to the
+    /// working directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_layers_the_files_at_its_source_through_the_images_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("images")).unwrap();
+        let spec = MachineSpec {
+            vcpus: 1,
+            ram_mib: 512,
+            gpu: false,
+            gpu_memory_mib: None,
+            network: false,
+            outward: None,
+            egress_policy: None,
+        };
+        let mut base = FsTree::new();
+        let kept = Meta {
+            mode: 0o700,
+            uid: 7,
+            ..Meta::default()
+        };
+        base.insert(
+            b"usr/bin",
+            Entry::Directory {
+                meta: kept.clone(),
+                opaque: false,
+            },
+        )
+        .unwrap();
+        base.insert(
+            b"bin",
+            Entry::Symlink {
+                meta: Meta::default(),
+                target: b"usr/bin".to_vec(),
+            },
+        )
+        .unwrap();
+        let mut layers = vec![store.insert_layer(&base).unwrap()];
+        let mut image = ImageConfiguration::default();
+
+        let files = dir.path().join("files");
+        fs::create_dir_all(files.join("app/lib")).unwrap();
+        fs::write(files.join("tool"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(files.join("tool"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(files.join("app/lib/data"), b"data").unwrap();
+        std::os::unix::fs::symlink("lib/data", files.join("app/current")).unwrap();
+
+        let from = |name: &str| files.join(name).to_str().unwrap().to_owned();
+        let steps = [
+            Step::copy(from("tool"), "/bin/"),
+            Step::workdir("/opt"),
+            Step::copy(from("app"), "app"),
+        ];
+        for step in &steps {
+            build_step(&store, &mut image, &mut layers, step, &[], &spec, |_| {})
+                .await
+                .unwrap();
+        }
+        assert_eq!(layers.len(), 3);
+
+        let tool = store.get_layer(&layers[1]).unwrap().unwrap();
+        match tool.entry(b"usr/bin/tool").unwrap() {
+            Some(Entry::File { meta, data }) => {
+                assert_eq!(
+                    (meta.mode, meta.uid, meta.mtime),
+                    (0o750, 0, Timestamp::ZERO)
+                );
+                assert_eq!(data, b"#!/bin/sh\n");
+            }
+            other => panic!("usr/bin/tool is {other:?}"),
+        }
+        assert!(matches!(
+            tool.entry(b"usr/bin").unwrap(),
+            Some(Entry::Directory { meta, .. }) if *meta == kept
+        ));
+        assert!(tool.entry(b"bin").unwrap().is_none());
+
+        let app = store.get_layer(&layers[2]).unwrap().unwrap();
+        assert!(matches!(
+            app.entry(b"opt/app/lib/data").unwrap(),
+            Some(Entry::File { data, .. }) if data == b"data"
+        ));
+        assert!(matches!(
+            app.entry(b"opt/app/current").unwrap(),
+            Some(Entry::Symlink { target, .. }) if target == b"lib/data"
+        ));
+    }
+
+    /// A `COPY` from a relative path, or one with nothing at it, fails and adds no layer.
+    #[tokio::test]
+    async fn a_copy_from_a_relative_or_missing_path_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("images")).unwrap();
+        let spec = MachineSpec {
+            vcpus: 1,
+            ram_mib: 512,
+            gpu: false,
+            gpu_memory_mib: None,
+            network: false,
+            outward: None,
+            egress_policy: None,
+        };
+        let missing = dir.path().join("missing").to_str().unwrap().to_owned();
+        for from in ["relative/file".to_owned(), missing] {
+            let mut layers = Vec::new();
+            let step = Step::copy(from.clone(), "/to");
+            let failed = build_step(
+                &store,
+                &mut ImageConfiguration::default(),
+                &mut layers,
+                &step,
+                &[],
+                &spec,
+                |_| {},
+            )
+            .await;
+            assert!(
+                matches!(failed, Err(Error::Copy { .. })),
+                "{from}: {failed:?}"
+            );
+            assert!(layers.is_empty());
+        }
     }
 }

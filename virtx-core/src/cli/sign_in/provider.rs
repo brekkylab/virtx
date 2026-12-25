@@ -67,6 +67,8 @@ impl Provider {
         let http = reqwest::blocking::Client::builder()
             .user_agent(concat!("virtx-cli/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
+            // Following a 307 or 308 would resend a form's token and secret to any host it names.
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let url = format!(
             "{}/.well-known/openid-configuration",
@@ -188,8 +190,10 @@ pub fn claims(id_token: &str) -> anyhow::Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use axum::{Json, Router, response::Redirect, routing::get};
     use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
     use serde_json::json;
+    use tokio::{net::TcpListener, runtime::Runtime};
 
     use super::*;
 
@@ -237,5 +241,33 @@ mod tests {
         let token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.signature");
         let err = claims(&token).unwrap_err();
         assert_eq!(err.to_string(), "not an ID token");
+    }
+
+    #[test]
+    fn a_provider_s_redirect_is_not_followed() {
+        let runtime = Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let moved = format!("http://{}", elsewhere.local_addr().unwrap());
+        let discovery = json!({
+            "issuer": issuer,
+            "token_endpoint": format!("{issuer}/token"),
+            "revocation_endpoint": format!("{issuer}/revoke"),
+        });
+        let router = Router::new()
+            .route("/.well-known/openid-configuration", get(Json(discovery)))
+            .fallback(Redirect::temporary(&moved));
+        runtime.spawn(async move { axum::serve(listener, router).await });
+
+        let provider = Provider::discover(&issuer, "virtx", None).unwrap();
+        let err = provider.refresh("refresh").err().unwrap().to_string();
+        assert!(elsewhere.accept().is_err(), "the redirect was followed");
+        assert!(err.contains("refreshing the session failed"), "{err}");
+
+        provider.revoke("refresh");
+        assert!(Provider::discover(&format!("{issuer}/moved"), "virtx", None).is_err());
+        assert!(elsewhere.accept().is_err(), "the redirect was followed");
     }
 }

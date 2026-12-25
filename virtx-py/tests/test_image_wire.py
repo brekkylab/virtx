@@ -31,6 +31,7 @@ def test_a_recipe_collects_its_steps_as_the_wire_has_them() -> None:
     assert recipe.run("apk add jq") is recipe
     assert recipe.env("A", "1") is recipe
     assert recipe.workdir("/app") is recipe
+    assert recipe.copy("/src/tool", "/usr/bin/") is recipe
     assert recipe.to_dict() == {
         "v": 1,
         "base": "alpine:3.20",
@@ -38,6 +39,7 @@ def test_a_recipe_collects_its_steps_as_the_wire_has_them() -> None:
             {"run": "apk add jq"},
             {"env": {"key": "A", "value": "1"}},
             {"workdir": "/app"},
+            {"copy": {"from": "/src/tool", "to": "/usr/bin/"}},
         ],
     }
 

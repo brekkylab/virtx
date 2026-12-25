@@ -49,10 +49,16 @@ test('a recipe chains steps and gives them in wire order', () => {
   assert.equal(recipe.run('apk add jq'), recipe)
   assert.equal(recipe.env('A', '1'), recipe)
   assert.equal(recipe.workdir('/app'), recipe)
+  assert.equal(recipe.copy('/src/tool', '/usr/bin/'), recipe)
   assert.deepEqual(recipe.toJSON(), {
     v: 1,
     base: 'alpine:3.20',
-    steps: [{ run: 'apk add jq' }, { env: { key: 'A', value: '1' } }, { workdir: '/app' }],
+    steps: [
+      { run: 'apk add jq' },
+      { env: { key: 'A', value: '1' } },
+      { workdir: '/app' },
+      { copy: { from: '/src/tool', to: '/usr/bin/' } },
+    ],
   })
 })
 

@@ -1300,6 +1300,18 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
     if args.recipe.base != "scratch" {
         self::reference(&args.recipe.base)?;
     }
+    // Its files would be this server's, not its client's.
+    if let Some(Step::Copy { from, .. }) = args
+        .recipe
+        .steps
+        .iter()
+        .find(|step| matches!(step, Step::Copy { .. }))
+    {
+        return Err(invalid(format!(
+            "COPY {from}: a COPY reads the files of the machine its server runs on, which only \
+             virtx-stdio, the server a client starts on its own machine, builds"
+        )));
+    }
     let (images, vm) = (home.images.clone(), home.vm.clone());
     let (registries, mirror) = (Arc::clone(&home.registries), home.mirror.clone());
     let public = home.public.clone();

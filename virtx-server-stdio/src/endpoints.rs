@@ -31,7 +31,7 @@ use virtx_core::{
     DEFAULT_PROJECT, ImageBuildArgs, ImageJob, ImageJobEnd, ImageJobEntry, ImageJobKind, ImageName,
     ImagePruneOutput, ImagePullArgs, ImagePushArgs, PackagePutArgs, PackageSandboxCreateArgs,
     PortSide, ProjectCreateArgs, ProjectListOutputItem, Role, SandboxCreateArgs, SandboxExecArgs,
-    SandboxExecItem, SandboxPort, SandboxResizeArgs, SandboxSignalArgs, SandboxStdinArgs,
+    SandboxExecItem, SandboxPort, SandboxResizeArgs, SandboxSignalArgs, SandboxStdinArgs, Step,
     VolumeCreateArgs, VolumeListOutputItem, VolumeSource, VolumeSourceCreateArgs,
 };
 use virtx_uvm::backend::Backing;
@@ -658,6 +658,16 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
     let reference = reference(&args.reference)?;
     if args.recipe.base != "scratch" {
         self::reference(&args.recipe.base)?;
+    }
+    // A COPY reads this machine's files, the client's own, from where the client names them.
+    for step in &args.recipe.steps {
+        if let Step::Copy { from, .. } = step
+            && !Path::new(from).is_absolute()
+        {
+            return Err(invalid(format!(
+                "COPY {from}: a source is an absolute path on this machine"
+            )));
+        }
     }
     let (images, vm) = (home.images.clone(), home.vm.clone());
     let recipe = args.recipe;

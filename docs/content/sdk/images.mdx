@@ -52,28 +52,29 @@ pub fn build_image(&self, recipe: Recipe, reference: impl Into<String>) -> Start
 
 ## `Recipe`
 
-A base and the steps over it, each returning the recipe so they chain: `run` a command through `sh -c`, set an `env` variable for later steps and the image, or set the `workdir`.
-In Rust, `Recipe::new(base).step(..)` takes a `Step::run`, `Step::env` or `Step::workdir`, or a plain string as a `run` step, and `Recipe::from_dockerfile(text)` reads a Dockerfile.
+A base and the steps over it, each returning the recipe so they chain: `run` a command through `sh -c`, set an `env` variable for later steps and the image, set the `workdir`, or `copy` a file or directory of your machine into the image.
+In Rust, `Recipe::new(base).step(..)` takes a `Step::run`, `Step::env`, `Step::workdir` or `Step::copy`, or a plain string as a `run` step, and `Recipe::from_dockerfile(text)` reads a Dockerfile.
+`copy`'s source is an absolute path on the server's machine, so only a server a client spawns on its own machine builds it; a server over HTTP refuses it `400`.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
 ```python
-Recipe(base).run(command).env(key, value).workdir(directory)
+Recipe(base).run(command).env(key, value).workdir(directory).copy(source, destination)
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
 ```ts
-new Recipe(base).run(command).env(key, value).workdir(directory)
+new Recipe(base).run(command).env(key, value).workdir(directory).copy(source, destination)
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-Recipe::new(base).step(Step::run(command)).step(Step::env(key, value)).step(Step::workdir(directory))
+Recipe::new(base).step(Step::run(command)).step(Step::env(key, value)).step(Step::workdir(directory)).step(Step::copy(source, destination))
 Recipe::from_dockerfile(text)
 ```
 
@@ -82,7 +83,8 @@ Recipe::from_dockerfile(text)
 
 `Recipe::from_dockerfile` (and `virtx build`, which calls it) fails before anything is sent when the Dockerfile uses what a recipe can't hold:
 
-- `Dockerfile:N: … is not one of FROM, RUN, ENV and WORKDIR`: another instruction, such as `COPY` or `CMD`. Write files in with the file calls, and start programs with `exec`.
+- `Dockerfile:N: … is not one of FROM, RUN, ENV, WORKDIR and COPY`: another instruction, such as `CMD` or `USER`. Start programs with `exec`.
+- `Dockerfile:N: COPY takes one source and one destination`, or `COPY with a flag`: more than one source, or `--chown`, `--from` and the like. Copy each source in a `COPY` of its own; a copy is owned by root.
 - `Dockerfile:N: ENV with a bare word …`: `ENV key value`, the old form. Write `ENV key=value`.
 - `Dockerfile:N: a second FROM …`, or `a named stage …`: a multi-stage Dockerfile. Use one stage, with one `FROM` and no `AS`.
 

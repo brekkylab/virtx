@@ -32,7 +32,7 @@ Any of them will do: they all behave the same.
 
 | Command | What it does |
 | --- | --- |
-| `virtx build -t NAME[:TAG] [PATH]` | Builds an image from the Dockerfile in `PATH`, `.` by default, or from the one `-f` (`--file`) names instead; `-f -`, or `-` as `PATH` without `-f`, reads the Dockerfile from stdin. `-t` (`--tag`) names the ref. The log goes to stderr and `NAME:TAG sha256:…` to stdout. |
+| `virtx build -t NAME[:TAG] [PATH]` | Builds an image from the Dockerfile in `PATH`, `.` by default, or from the one `-f` (`--file`) names instead; `-f -`, or `-` as `PATH` without `-f`, reads the Dockerfile from stdin. `-t` (`--tag`) names the ref. A `COPY`'s relative source is under `PATH`; one from stdin with `-` as `PATH` names an absolute source. The log goes to stderr and `NAME:TAG sha256:…` to stdout. |
 | `virtx images` | Lists images; `--digests` adds each image's digest, and `-q` (`--quiet`) prints only image IDs (or digests with `--digests`). |
 | `virtx inspect IMAGE…` | Prints images as JSON, each by a ref (`name:tag`), image ID or digest. |
 | `virtx tag SOURCE TARGET[:TAG]` | Points a ref at an image, moving the ref if it is in use. |

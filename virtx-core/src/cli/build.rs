@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Client, Recipe};
+use crate::{Client, Recipe, Step};
 use anyhow::Context as _;
 use clap::Args;
 
@@ -25,7 +25,8 @@ pub(crate) struct BuildArgs {
     #[arg(short, long)]
     pub(crate) quiet: bool,
 
-    /// The directory the Dockerfile is read from; `-` reads the Dockerfile from stdin.
+    /// The directory the Dockerfile is read from, and a COPY's relative sources; `-` reads the
+    /// Dockerfile from stdin.
     #[arg(default_value = ".", value_name = "PATH")]
     pub(crate) path: PathBuf,
 }
@@ -47,11 +48,39 @@ pub(crate) async fn build(client: &Client, args: BuildArgs) -> anyhow::Result<()
         ),
     };
     let recipe = Recipe::from_dockerfile(content).with_context(|| format!("in {source}"))?;
+    let context = (args.path != Path::new("-"))
+        .then(|| std::path::absolute(&args.path))
+        .transpose()
+        .context("finding the build context")?;
+    let recipe = in_context(recipe, context.as_deref())?;
     let reference = with_tag(&args.tag);
     let job = client.build_image(recipe, &reference).await?;
     let digest = job::follow(client, &job, args.quiet).await?;
     println!("{reference} {digest}");
     Ok(())
+}
+
+/// `recipe` with each COPY's relative source under `context`, as the server reads a source on
+/// its own machine, this one, by its absolute path. With no context, as for a Dockerfile on
+/// stdin, a relative source is refused.
+fn in_context(mut recipe: Recipe, context: Option<&Path>) -> anyhow::Result<Recipe> {
+    for step in &mut recipe.steps {
+        let Step::Copy { from, .. } = step else {
+            continue;
+        };
+        if Path::new(from.as_str()).is_absolute() {
+            continue;
+        }
+        let context = context.with_context(|| {
+            format!("COPY {from}: a relative source needs a build context, not `-`")
+        })?;
+        let joined = context.join(from.as_str());
+        *from = joined
+            .to_str()
+            .with_context(|| format!("COPY {}: not UTF-8", joined.display()))?
+            .to_owned();
+    }
+    Ok(recipe)
 }
 
 /// Where the Dockerfile is: `file` if given, else `Dockerfile` under `path`; `None` is stdin,
@@ -87,5 +116,24 @@ mod tests {
             dockerfile(Some(Path::new("ci/Dockerfile")), Path::new("-")),
             Some(PathBuf::from("ci/Dockerfile"))
         );
+    }
+
+    #[test]
+    fn a_copys_relative_source_is_under_the_context_and_needs_one() {
+        let context = std::path::absolute("app").unwrap();
+        let absolute = context.join("bin").to_str().unwrap().to_owned();
+        let recipe = Recipe::new("alpine")
+            .step(Step::copy("bin/tool", "/usr/bin/"))
+            .step(Step::copy(absolute.clone(), "/opt/"));
+        let resolved = in_context(recipe.clone(), Some(&context)).unwrap();
+        assert_eq!(
+            resolved.steps,
+            [
+                Step::copy(context.join("bin/tool").to_str().unwrap(), "/usr/bin/"),
+                Step::copy(absolute, "/opt/"),
+            ]
+        );
+        let refused = in_context(recipe, None).unwrap_err().to_string();
+        assert!(refused.starts_with("COPY bin/tool"), "{refused}");
     }
 }

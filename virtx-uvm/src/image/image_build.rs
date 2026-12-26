@@ -513,7 +513,6 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fstree::Timestamp;
 
     #[tokio::test]
     async fn a_workdir_is_under_the_one_before_and_an_env_set_again_takes_the_last_value() {
@@ -677,6 +676,8 @@ mod tests {
     #[tokio::test]
     async fn a_copy_layers_the_files_at_its_source_through_the_images_symlinks() {
         use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::fstree::Timestamp;
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("images")).unwrap();

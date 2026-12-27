@@ -29,7 +29,7 @@ use std::os::unix::fs::{
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -73,8 +73,7 @@ static JOB_PIDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Each running command's cgroup, where commands are held by their memory, and how its memory
 /// stood at [`watch_thrashing`]'s last look.
-static WATCHED: Mutex<std::collections::BTreeMap<PathBuf, Thrash>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static WATCHED: Watched = Watched::new();
 /// How often [`watch_thrashing`] looks, and how many looks in a row a command may thrash at its
 /// memory limit before it is killed.
 const THRASH_LOOK: Duration = Duration::from_secs(1);
@@ -93,6 +92,43 @@ struct Thrash {
     refaults: u64,
     strikes: u32,
     killed: bool,
+}
+
+/// The commands [`watch_thrashing`] looks at, and the watcher's waking when one is added. The
+/// watcher parks on `wake` while there is none, so a machine with no command running is not
+/// woken once a second.
+struct Watched {
+    commands: Mutex<BTreeMap<PathBuf, Thrash>>,
+    wake: Condvar,
+}
+
+impl Watched {
+    const fn new() -> Self {
+        Self {
+            commands: Mutex::new(BTreeMap::new()),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Adds a command's cgroup for [`watch_thrashing`] to look at, waking it if it has parked.
+    fn add(&self, own: PathBuf) {
+        self.commands.lock().unwrap().insert(own, Thrash::default());
+        self.wake.notify_all();
+    }
+
+    /// Stops watching a command's cgroup, answering how its memory stood at the last look.
+    fn remove(&self, own: &Path) -> Option<Thrash> {
+        self.commands.lock().unwrap().remove(own)
+    }
+
+    /// The commands to look at, waiting while there is none to watch.
+    fn watching(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Thrash>> {
+        let mut commands = self.commands.lock().unwrap();
+        while commands.is_empty() {
+            commands = self.wake.wait(commands).unwrap();
+        }
+        commands
+    }
 }
 
 /// Kill each command whose memory has run out, as the kernel's OOM killer kills one whose
@@ -118,8 +154,7 @@ fn watch_thrashing() {
     };
     let read = |own: &Path, file: &str| fs::read_to_string(own.join(file)).unwrap_or_default();
     loop {
-        thread::sleep(THRASH_LOOK);
-        for (own, thrash) in WATCHED.lock().unwrap().iter_mut() {
+        for (own, thrash) in WATCHED.watching().iter_mut() {
             if thrash.killed {
                 continue;
             }
@@ -143,6 +178,7 @@ fn watch_thrashing() {
                 thrash.killed = fs::write(own.join("cgroup.kill"), "1").is_ok();
             }
         }
+        thread::sleep(THRASH_LOOK);
     }
 }
 
@@ -1003,10 +1039,7 @@ fn exec(
     };
     let id = child.id();
     if let Some(own) = cgroup.as_ref().filter(|_| JOB_MEMORY.get().is_some()) {
-        WATCHED
-            .lock()
-            .unwrap()
-            .insert(own.clone(), Thrash::default());
+        WATCHED.add(own.clone());
     }
     // Its stdin taken before its start is said, so that a write the host sends at once finds it.
     if let Some(pipe) = child.stdin.take() {
@@ -1039,9 +1072,7 @@ fn exec(
         let code = code(&mut child);
         // Killed, and the kernel's OOM killer killed in its cgroup, or it was killed for
         // thrashing at its limit: its memory ran out. Read before the cgroup goes.
-        let starved = cgroup
-            .as_ref()
-            .and_then(|own| WATCHED.lock().unwrap().remove(own));
+        let starved = cgroup.as_ref().and_then(|own| WATCHED.remove(own));
         let starved = starved.is_some_and(|thrash| thrash.killed);
         let oom =
             code == 128 + libc::SIGKILL && (starved || cgroup.as_deref().is_some_and(oom_killed));
@@ -1612,5 +1643,31 @@ mod tests {
         assert_eq!(below_root("data/a.txt"), Err(IoFailure::Forbidden));
         assert_eq!(below_root("/data/../etc"), Err(IoFailure::Forbidden));
         assert_eq!(below_root("/sys"), Err(IoFailure::NotFound));
+    }
+
+    /// The watcher parks while no command runs: its look does not come back until a command is
+    /// put in, however many look intervals pass, and one put in wakes it.
+    #[test]
+    fn the_watcher_parks_while_no_command_is_watched() {
+        let watched = Arc::new(Watched::new());
+        let (started, start) = std::sync::mpsc::channel();
+        let (looked, look) = std::sync::mpsc::channel();
+        let looking = thread::spawn({
+            let watched = Arc::clone(&watched);
+            move || {
+                started.send(()).unwrap();
+                let _watching = watched.watching();
+                looked.send(()).unwrap();
+            }
+        });
+        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            look.recv_timeout(THRASH_LOOK * 2),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the watcher woke with no command to watch"
+        );
+        watched.add(PathBuf::from("/a command"));
+        look.recv_timeout(Duration::from_secs(5)).unwrap();
+        looking.join().unwrap();
     }
 }

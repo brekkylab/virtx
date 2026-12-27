@@ -100,6 +100,9 @@ struct Thrash {
 struct Watched {
     commands: Mutex<BTreeMap<PathBuf, Thrash>>,
     wake: Condvar,
+    /// How many times the watcher has entered the wait, and the test's wake on it.
+    #[cfg(test)]
+    waits: (Mutex<usize>, Condvar),
 }
 
 impl Watched {
@@ -107,13 +110,23 @@ impl Watched {
         Self {
             commands: Mutex::new(BTreeMap::new()),
             wake: Condvar::new(),
+            #[cfg(test)]
+            waits: (Mutex::new(0), Condvar::new()),
         }
     }
 
-    /// Adds a command's cgroup for [`watch_thrashing`] to look at, waking it if it has parked.
+    /// Adds a command's cgroup for [`watch_thrashing`] to look at, waking the watcher when this
+    /// is the first command watched: a watcher with commands to look at is not parked.
     fn add(&self, own: PathBuf) {
-        self.commands.lock().unwrap().insert(own, Thrash::default());
-        self.wake.notify_all();
+        let mut commands = self.commands.lock().unwrap();
+        // The watcher parks only while the map is empty, so only the empty-to-non-empty
+        // transition has a waiter to wake, and the check is made under the map's lock.
+        let first = commands.is_empty();
+        commands.insert(own, Thrash::default());
+        drop(commands);
+        if first {
+            self.wake.notify_one();
+        }
     }
 
     /// Stops watching a command's cgroup, answering how its memory stood at the last look.
@@ -125,6 +138,12 @@ impl Watched {
     fn watching(&self) -> MutexGuard<'_, BTreeMap<PathBuf, Thrash>> {
         let mut commands = self.commands.lock().unwrap();
         while commands.is_empty() {
+            #[cfg(test)]
+            {
+                let (entered, wake) = &self.waits;
+                *entered.lock().unwrap() += 1;
+                wake.notify_one();
+            }
             commands = self.wake.wait(commands).unwrap();
         }
         commands
@@ -1645,29 +1664,179 @@ mod tests {
         assert_eq!(below_root("/sys"), Err(IoFailure::NotFound));
     }
 
+    /// Waits until the watcher has entered its wait `n` times, and has released the commands, so
+    /// it is parked when this returns.
+    fn parked(watched: &Watched, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (entered, wake) = &watched.waits;
+        let mut count = entered.lock().unwrap();
+        while *count < n {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the watcher did not park");
+            count = wake.wait_timeout(count, left).unwrap().0;
+        }
+        drop(count);
+        // The watcher holds the commands until it enters its wait and releases them there, so
+        // taking them now means it is in the wait, not between the check and the wait.
+        drop(watched.commands.lock().unwrap());
+    }
+
+    /// Starts a watcher thread that waits for commands to look at and says the first it saw.
+    fn spawn_watcher(
+        watched: &Arc<Watched>,
+    ) -> (
+        std::sync::mpsc::Receiver<Option<PathBuf>>,
+        thread::JoinHandle<()>,
+    ) {
+        let (looked, look) = std::sync::mpsc::channel();
+        let looking = thread::spawn({
+            let watched = Arc::clone(watched);
+            move || {
+                let commands = watched.watching();
+                looked.send(commands.keys().next().cloned()).unwrap();
+            }
+        });
+        (look, looking)
+    }
+
     /// The watcher parks while no command runs: its look does not come back until a command is
     /// put in, however many look intervals pass, and one put in wakes it.
     #[test]
     fn the_watcher_parks_while_no_command_is_watched() {
         let watched = Arc::new(Watched::new());
-        let (started, start) = std::sync::mpsc::channel();
-        let (looked, look) = std::sync::mpsc::channel();
-        let looking = thread::spawn({
-            let watched = Arc::clone(&watched);
-            move || {
-                started.send(()).unwrap();
-                let _watching = watched.watching();
-                looked.send(()).unwrap();
-            }
-        });
-        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (look, looking) = spawn_watcher(&watched);
+        parked(&watched, 1);
         assert_eq!(
             look.recv_timeout(THRASH_LOOK * 2),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout),
             "the watcher woke with no command to watch"
         );
         watched.add(PathBuf::from("/a command"));
-        look.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some(PathBuf::from("/a command"))
+        );
         looking.join().unwrap();
+    }
+
+    /// The map's condition decides what the watcher sees, not how many times it was notified: a
+    /// wake with no command in the map leaves it parked.
+    #[test]
+    fn the_watcher_is_released_by_the_map_and_not_by_a_wake() {
+        let watched = Arc::new(Watched::new());
+        let (look, looking) = spawn_watcher(&watched);
+        parked(&watched, 1);
+        {
+            // Held so the watcher is waiting, not between its check and its wait, when it is woken.
+            let _commands = watched.commands.lock().unwrap();
+            watched.wake.notify_one();
+        }
+        parked(&watched, 2);
+        assert_eq!(
+            look.recv_timeout(THRASH_LOOK),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the watcher looked with no command to watch"
+        );
+        watched.add(PathBuf::from("/a command"));
+        assert_eq!(
+            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some(PathBuf::from("/a command"))
+        );
+        looking.join().unwrap();
+    }
+
+    /// A command added before the watcher starts is there when it looks, so it does not park.
+    #[test]
+    fn a_command_added_before_the_watcher_starts_is_seen_at_once() {
+        let watched = Arc::new(Watched::new());
+        watched.add(PathBuf::from("/a command"));
+        let (look, looking) = spawn_watcher(&watched);
+        assert_eq!(
+            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some(PathBuf::from("/a command"))
+        );
+        assert_eq!(*watched.waits.0.lock().unwrap(), 0);
+        looking.join().unwrap();
+    }
+
+    /// Runs [`watch_thrashing`]'s loop -- wait for commands to look at, look at them, sleep
+    /// [`THRASH_LOOK`] -- saying the commands of every look, until the test stops reading them.
+    fn watching_loop(
+        watched: &Arc<Watched>,
+    ) -> (
+        std::sync::mpsc::Receiver<Vec<PathBuf>>,
+        thread::JoinHandle<()>,
+    ) {
+        let (looked, look) = std::sync::mpsc::channel();
+        let looking = thread::spawn({
+            let watched = Arc::clone(watched);
+            move || loop {
+                let commands = watched.watching();
+                if looked
+                    .send(commands.keys().cloned().collect::<Vec<_>>())
+                    .is_err()
+                {
+                    return;
+                }
+                drop(commands);
+                thread::sleep(THRASH_LOOK);
+            }
+        });
+        (look, looking)
+    }
+
+    /// Once the last command is removed the watcher parks again, and a command added after it
+    /// has parked wakes it again.
+    #[test]
+    fn the_watcher_parks_again_after_the_last_command_is_removed() {
+        let watched = Arc::new(Watched::new());
+        let (look, looking) = watching_loop(&watched);
+        parked(&watched, 1);
+        for (n, own) in ["/the first command", "/the second command"]
+            .into_iter()
+            .enumerate()
+        {
+            let own = PathBuf::from(own);
+            watched.add(own.clone());
+            assert_eq!(
+                look.recv_timeout(Duration::from_secs(5)).unwrap(),
+                vec![own.clone()]
+            );
+            assert!(watched.remove(&own).is_some());
+            parked(&watched, n + 2);
+            // Looks sent before the removal may still be queued; the watcher is parked now, so
+            // nothing it sends from here can be a look at a command.
+            while look.try_recv().is_ok() {}
+            assert_eq!(
+                look.recv_timeout(THRASH_LOOK),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+                "the watcher looked with no command to watch"
+            );
+        }
+        drop(look);
+        watched.add(PathBuf::from("/a command to stop on"));
+        looking.join().unwrap();
+    }
+
+    /// While another command is watched, removing one leaves the watcher looking, not parked.
+    #[test]
+    fn a_second_command_keeps_the_watcher_from_parking_when_the_first_leaves() {
+        let watched = Arc::new(Watched::new());
+        watched.add(PathBuf::from("/the first command"));
+        watched.add(PathBuf::from("/the second command"));
+        let (look, looking) = spawn_watcher(&watched);
+        assert_eq!(
+            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some(PathBuf::from("/the first command"))
+        );
+        looking.join().unwrap();
+        assert!(watched.remove(Path::new("/the first command")).is_some());
+        let (look, looking) = spawn_watcher(&watched);
+        assert_eq!(
+            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Some(PathBuf::from("/the second command"))
+        );
+        looking.join().unwrap();
+        assert_eq!(*watched.waits.0.lock().unwrap(), 0);
     }
 }

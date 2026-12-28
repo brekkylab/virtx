@@ -36,7 +36,7 @@ pub(super) enum DeviceEnd {
     #[cfg(unix)]
     Fd(std::os::fd::OwnedFd),
     #[cfg(windows)]
-    Path(String),
+    Path(std::path::PathBuf),
 }
 
 /// The stack's end, until the device has connected to it.
@@ -70,15 +70,11 @@ pub(super) fn open(#[cfg(windows)] path: std::path::PathBuf) -> io::Result<(Devi
     }
     #[cfg(windows)]
     {
-        let named = path
-            .to_str()
-            .ok_or(io::ErrorKind::InvalidFilename)?
-            .to_owned();
         let _ = std::fs::remove_file(&path);
         let listener = Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
         listener.bind(&socket2::SockAddr::unix(&path)?)?;
         listener.listen(1)?;
-        Ok((DeviceEnd::Path(named), Pending { listener, path }))
+        Ok((DeviceEnd::Path(path.clone()), Pending { listener, path }))
     }
 }
 

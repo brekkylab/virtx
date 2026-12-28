@@ -15,12 +15,14 @@
 
 mod dns;
 mod egress;
+mod filter;
 mod flow;
 #[allow(clippy::module_inception)]
 mod gateway;
 mod resolver;
 
 pub(crate) use egress::routed;
+pub(crate) use filter::check as check_egress;
 pub(super) use gateway::Gateway;
 
 use super::{LAN, link};

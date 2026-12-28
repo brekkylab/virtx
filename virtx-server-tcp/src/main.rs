@@ -35,13 +35,11 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let (access, router) = serve::configured(&config).await?;
     serve::keep_pruned(Arc::clone(&access));
     let listener = serve::bind(config.listen).await?;
-    let served = serve::run(listener, router).await;
     // Each sandbox parked and kept, for this server started again to know it.
-    tokio::task::spawn_blocking(move || {
+    let on_stop = move || {
         for home in access.homes() {
             home.leave_all();
         }
-    })
-    .await?;
-    served
+    };
+    serve::run(listener, router, Some(Box::new(on_stop))).await
 }

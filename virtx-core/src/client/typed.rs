@@ -27,11 +27,11 @@ use crate::{
     },
     sandbox::{
         self, Sandbox, SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJob,
-        SandboxJobEntry, SandboxResizeArgs, SandboxResources, SandboxSignalArgs, SandboxStdinArgs,
+        SandboxJobEntry, SandboxResizeArgs, SandboxSignalArgs, SandboxStdinArgs,
     },
     volume::{
-        self, MountSource, VolumeCreateArgs, VolumeListOutputItem, VolumeMountCreateArgs,
-        VolumeMountListOutputItem,
+        self, RemoteSource, VolumeCreateArgs, VolumeListOutputItem, VolumeSource,
+        VolumeSourceCreateArgs,
     },
 };
 
@@ -342,32 +342,32 @@ impl Client {
         volume::client::remove(self, name.as_ref()).await
     }
 
-    /// The mounts in `volume`, without their credentials.
-    pub async fn list_volume_mount(
+    /// The sources in `volume`, without their credentials.
+    pub async fn list_volume_source(
         &self,
         volume: impl AsRef<str>,
-    ) -> Result<Vec<VolumeMountListOutputItem>, Error> {
-        volume::client::list_mount(self, volume.as_ref()).await
+    ) -> Result<Vec<VolumeSource>, Error> {
+        volume::client::list_source(self, volume.as_ref()).await
     }
 
-    /// Mount `source` at `path` in `volume`, a directory the mount creates.
-    pub async fn create_volume_mount(
+    /// Add `source` at `path` in `volume`, a directory the source creates.
+    pub async fn create_volume_source(
         &self,
         volume: impl AsRef<str>,
         path: impl AsRef<str>,
-        source: MountSource,
-    ) -> Result<VolumeMountListOutputItem, Error> {
-        let args = VolumeMountCreateArgs { source };
-        volume::client::create_mount(self, volume.as_ref(), path.as_ref(), &args).await
+        source: RemoteSource,
+    ) -> Result<VolumeSource, Error> {
+        let args = VolumeSourceCreateArgs { source };
+        volume::client::create_source(self, volume.as_ref(), path.as_ref(), &args).await
     }
 
-    /// Take away the mount at `path` in `volume`, leaving its source as it is.
-    pub async fn remove_volume_mount(
+    /// Take away the source at `path` in `volume`, leaving what it reaches as it is.
+    pub async fn remove_volume_source(
         &self,
         volume: impl AsRef<str>,
         path: impl AsRef<str>,
     ) -> Result<(), Error> {
-        volume::client::remove_mount(self, volume.as_ref(), path.as_ref()).await
+        volume::client::remove_source(self, volume.as_ref(), path.as_ref()).await
     }
 
     /// What is at `path` in `root`.
@@ -487,7 +487,7 @@ impl Client {
     }
 
     /// Keep `args` as the package `name`, made or replaced in whole; see [`PackagePutArgs::new`].
-    /// Its image and volumes have to be on the server already.
+    /// Its image and named volumes have to be on the server already.
     pub async fn put_package(
         &self,
         name: impl AsRef<str>,
@@ -550,18 +550,19 @@ impl Client {
     }
 
     /// Resize the sandbox `id` as `args` says: its vCPUs and memory from its VM's next boot on,
-    /// and its disk grown, never shrunk, to as large as its VM next boots with. Answers its size
-    /// as it is to be, and whether its VM is up now, the size it booted with until it boots again.
+    /// and its disk grown, never shrunk, to as large as its VM next boots with. Answers the
+    /// sandbox, its size as it is to be and its `state` now: one `up` is the size it booted with
+    /// until it boots again.
     pub async fn resize_sandbox(
         &self,
         id: impl AsRef<str>,
         args: &SandboxResizeArgs,
-    ) -> Result<SandboxResources, Error> {
+    ) -> Result<Sandbox, Error> {
         sandbox::client::resize(self, id.as_ref(), args).await
     }
 
     /// Stop the sandbox `id`, end its jobs, and forget it, with everything it wrote outside
-    /// its volumes.
+    /// its named volumes.
     pub async fn remove_sandbox(&self, id: impl AsRef<str>) -> Result<(), Error> {
         sandbox::client::remove(self, id.as_ref()).await
     }

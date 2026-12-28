@@ -1,7 +1,7 @@
 //! `virtx-uvm-guest` -- the agent inside each of virtx-uvm's machines.
 //!
 //! libkrun's init execs this on the boot root. It opens the channel and reads the root to build
-//! ([`root`]) as its first message: the image under the machine's ext4, the shares mounted.
+//! ([`root`]) as its first message: the image under the machine's ext4, the volumes mounted.
 //! Standing in it where the image said, it says the guest is up and runs the commands the host
 //! sends side by side, each in a process group of its own, sending what they write a line at a
 //! time.
@@ -19,7 +19,7 @@
 //! every command inherits, what `/alib` holds for this image ([`alib_env`]): only from in here
 //! is the image's root seen.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -146,6 +146,51 @@ fn watch_thrashing() {
     }
 }
 
+/// How often the guest's memory is said, once the host has asked ([`CtrlReq::Memory`]).
+const MEMORY_EVERY: Duration = Duration::from_secs(1);
+
+/// Whether the guest's memory is said: from the host's first [`CtrlReq::Memory`] on, so a host
+/// that never asks has no thread and nothing read for it.
+static SAYING_MEMORY: std::sync::Once = std::sync::Once::new();
+
+/// Say the guest's memory on `out` every [`MEMORY_EVERY`], from a thread of its own, from the
+/// first time the host asks on.
+fn say_memory(out: &Out) {
+    SAYING_MEMORY.call_once(|| {
+        let out = Arc::clone(out);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(MEMORY_EVERY);
+                if let Some((total, used)) = read_memory() {
+                    send(&out, &CtrlResp::Memory { total, used });
+                }
+            }
+        });
+    });
+}
+
+/// All the guest's memory and what is used of it now, by [`memory_of`].
+fn read_memory() -> Option<(u64, u64)> {
+    memory_of(&fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// Of `/proc/meminfo`, in bytes: all there is (`MemTotal`), and what is used of it, all there is
+/// less what programs can have without swapping (`MemAvailable`): the free memory, and the page
+/// cache and other caches the kernel gives back for them. `None` where it says either not.
+fn memory_of(meminfo: &str) -> Option<(u64, u64)> {
+    let total = meminfo_kib(meminfo, "MemTotal")?;
+    let available = meminfo_kib(meminfo, "MemAvailable")?;
+    Some((total << 10, total.saturating_sub(available) << 10))
+}
+
+/// The kibibytes `/proc/meminfo` gives `field`: a line `<field>:  <n> kB`.
+fn meminfo_kib(meminfo: &str, field: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        let rest = line.strip_prefix(field)?.strip_prefix(':')?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
+
 /// The cgroup for commands, made: its `pids.max` the kernel's threads or pids, the fewer, less
 /// [`AGENT_PIDS`], and each command's that less [`JOB_PIDS_ROOM`]; its `memory.max` the
 /// machine's less [`AGENT_MEMORY`], and each command's that less [`JOB_ROOM`]. What it could not
@@ -222,10 +267,8 @@ fn oom_killed(own: &Path) -> bool {
 
 /// The machine's memory, in bytes: `MemTotal` in `/proc/meminfo`.
 fn memory_total() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = info.lines().find(|line| line.starts_with("MemTotal:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib << 10)
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    Some(meminfo_kib(&meminfo, "MemTotal")? << 10)
 }
 
 /// `command`'s process put in a cgroup of its own under [`JOBS`] before it starts, if there is
@@ -416,6 +459,8 @@ const UPPER_AT: &str = "/upper";
 const UPPER_DIR: &str = "/upper/upper";
 const WORK_DIR: &str = "/upper/work";
 const NEW_ROOT: &str = "/newroot";
+/// The directory on the upper disk each anonymous volume's is in, beside the overlay's.
+const VOLUMES_DIR: &str = "/upper/volumes";
 
 /// Seeds the guest's random pool with the host's `seed`, crediting it, and has the kernel's
 /// generator take it at once; and sets the wall clock to the host's.
@@ -463,9 +508,9 @@ fn renew(asked: &wire::MachineInfo) -> io::Result<()> {
 }
 
 /// Build the root the commands run in and step into it: the upper disk overlaid on the lower,
-/// the kernel's filesystems, the resolver named on the overlay, and over it each share where
-/// it was asked. Then stand in the working directory asked, made where the root has none, or
-/// in the root where it cannot be.
+/// the kernel's filesystems, the resolver named on the overlay, and over it each share and
+/// each anonymous volume where it was asked. Then stand in the working directory asked, made
+/// where the root has none, or in the root where it cannot be.
 ///
 /// libkrun's init stays PID 1 on the boot root it started this from, which is where it tells
 /// the host how the machine ended.
@@ -500,6 +545,22 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
     fs::create_dir_all(WORK_DIR)?;
     let layers = format!("lowerdir={LOWER_AT},upperdir={UPPER_DIR},workdir={WORK_DIR}");
     mount(Some("overlay"), NEW_ROOT, Some("overlay"), 0, Some(&layers))?;
+    // Each anonymous volume's directory, opened while the boot root still names the upper
+    // disk, with whether this boot made it.
+    let mut disks = Vec::new();
+    for each in &asked.mounts {
+        let wire::Mount::Disk { dir, .. } = each else {
+            continue;
+        };
+        fs::create_dir_all(VOLUMES_DIR)?;
+        let dir = Path::new(VOLUMES_DIR).join(dir);
+        let made = match fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e),
+        };
+        disks.push((File::open(&dir)?, made));
+    }
 
     std::env::set_current_dir(NEW_ROOT)?;
     mount(Some("."), "/", None, libc::MS_MOVE, None)?;
@@ -536,35 +597,65 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
             eprintln!("{}: naming the resolver: {e}", env!("CARGO_BIN_NAME"));
         }
     }
-    for (tag, at) in &asked.shares {
-        fs::create_dir_all(at)?;
-        mount(Some(tag), at, Some("virtiofs"), 0, None)?;
+    let mut disks = disks.into_iter();
+    for each in &asked.mounts {
+        match each {
+            wire::Mount::Share { tag, at } => {
+                fs::create_dir_all(at)?;
+                mount(Some(tag), at, Some("virtiofs"), 0, None)?;
+            }
+            wire::Mount::Disk { at, .. } => {
+                let (dir, made) = disks.next().expect("one opened for each");
+                let mounted = fs::create_dir_all(at).and_then(|()| {
+                    // A new one takes the mode and owner of what it is mounted over, so one
+                    // over `/tmp` is as writable as `/tmp` was.
+                    if made {
+                        let over = fs::metadata(at)?;
+                        std::os::unix::fs::fchown(&dir, Some(over.uid()), Some(over.gid()))?;
+                        dir.set_permissions(fs::Permissions::from_mode(over.mode() & 0o7777))?;
+                    }
+                    let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
+                    mount(Some(&source), at, None, libc::MS_BIND, None)
+                });
+                let said = |e: io::Error| format!("an anonymous volume at {at}: {e}");
+                match mounted {
+                    Ok(()) => {}
+                    // The boot that makes it is its sandbox's first, which refuses a sandbox
+                    // one of whose volumes cannot be where it was asked.
+                    Err(e) if made => return Err(io::Error::new(e.kind(), said(e))),
+                    // A job has since put something in the way: booted without it, which
+                    // leaves a sandbox whose jobs can clear the way for its next boot.
+                    Err(e) => warn(format!("{}; booting without it", said(e))),
+                }
+            }
+        }
     }
     // An image's config may name a directory none of its layers has, as a build leaves the
-    // one its last `WORKDIR` names when no `RUN` comes after. Made once the shares are
+    // one its last `WORKDIR` names when no `RUN` comes after. Made once the volumes are
     // mounted, as runc makes a container's, so one under a volume's mount point is made in
     // the volume. One that cannot be made or stood in -- a file in its place, a read-only
     // volume -- leaves the agent in the root rather than failing the boot, which would leave a
-    // sandbox none of whose jobs could reach its disk to put it right. Why goes to the kernel's
-    // log, which `dmesg` reads in the guest: the host keeps a booting machine's console only to
-    // tell why one did not start, and this agent's stderr goes nowhere.
+    // sandbox none of whose jobs could reach its disk to put it right.
     if let Err(e) = fs::DirBuilder::new()
         .recursive(true)
         .mode(0o755)
         .create(&asked.workdir)
         .and_then(|()| std::env::set_current_dir(&asked.workdir))
     {
-        let said = format!(
-            "<4>{}: standing in {}: {e}; in / instead\n",
-            env!("CARGO_BIN_NAME"),
-            asked.workdir
-        );
-        let _ = File::options()
-            .write(true)
-            .open("/dev/kmsg")
-            .and_then(|mut kmsg| kmsg.write_all(said.as_bytes()));
+        warn(format!("standing in {}: {e}; in / instead", asked.workdir));
     }
     Ok(())
+}
+
+/// Say `said` of a boot that goes on without something it was asked for, in the kernel's log,
+/// which `dmesg` reads in the guest: the host keeps a booting machine's console only to tell why
+/// one did not start, and this agent's stderr goes nowhere.
+fn warn(said: String) {
+    let said = format!("<4>{}: {said}\n", env!("CARGO_BIN_NAME"));
+    let _ = File::options()
+        .write(true)
+        .open("/dev/kmsg")
+        .and_then(|mut kmsg| kmsg.write_all(said.as_bytes()));
 }
 
 /// The guest's one virtio-net interface, which the kernel names first.
@@ -815,7 +906,12 @@ fn serve() -> io::Result<()> {
     let stdins = Stdins::default();
     while let Some(message) = wire::recv(&mut input)? {
         match message {
-            CtrlReq::Exec { cmd, stdin } => exec(&out, &stdins, cmd, stdin),
+            CtrlReq::Exec {
+                cmd,
+                stdin,
+                env,
+                cwd,
+            } => exec(&out, &stdins, cmd, stdin, env, cwd),
             // Handed to its writer, never written here: a process not reading holds up no other.
             // Answered `Closed` at once for a process with no stdin here. An `eof` not queued
             // leaves the stdin open.
@@ -852,6 +948,7 @@ fn serve() -> io::Result<()> {
                 });
             }
             CtrlReq::Ping => send(&out, &CtrlResp::Pong),
+            CtrlReq::Memory => say_memory(&out),
         }
     }
     Ok(())
@@ -909,14 +1006,31 @@ fn find_in(dev: &Path, ports: &Path, name: &str, wait: Duration) -> io::Result<P
 
 /// Start `cmd` in a process group of its own, its stdin a pipe if `stdin`, answer the host with
 /// its pid -- before anything it writes, which goes after -- and send how it ended once it has.
-fn exec(out: &Out, stdins: &Stdins, cmd: Vec<String>, stdin: bool) {
+fn exec(
+    out: &Out,
+    stdins: &Stdins,
+    cmd: Vec<String>,
+    stdin: bool,
+    env: BTreeMap<String, String>,
+    cwd: Option<String>,
+) {
     let mut command = Command::new(&cmd[0]);
     command
         .args(&cmd[1..])
+        .envs(env)
         .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    // Made first, so a caller names one without a command before to make it; a directory that
+    // cannot be made is why the process did not start, not its command.
+    if let Some(cwd) = &cwd {
+        if let Err(e) = fs::create_dir_all(cwd) {
+            send(out, &CtrlResp::Started(Err(format!("{cwd}: {e}"))));
+            return;
+        }
+        command.current_dir(cwd);
+    }
     let cgroup = in_jobs(&mut command);
     let started = command.spawn();
     // Its process is in it, or never will be: the descriptor that put it there is done.
@@ -1520,5 +1634,38 @@ mod tests {
     #[test]
     fn a_hidden_name_below_the_top_level_is_shown() {
         assert_eq!(shown("/data/proc").unwrap(), PathBuf::from("/data/proc"));
+    }
+
+    #[test]
+    fn the_root_is_neither_removed_nor_moved() {
+        assert_eq!(below_root("/"), Err(IoFailure::Forbidden));
+    }
+
+    #[test]
+    fn the_root_behind_empty_parts_is_neither_removed_nor_moved() {
+        assert_eq!(below_root("//"), Err(IoFailure::Forbidden));
+    }
+
+    #[test]
+    fn a_path_below_the_root_comes_through_as_it_is() {
+        assert_eq!(below_root("/tmp"), Ok(PathBuf::from("/tmp")));
+    }
+
+    #[test]
+    fn the_refusals_of_shown_come_through_as_they_are() {
+        assert_eq!(below_root("data/a.txt"), Err(IoFailure::Forbidden));
+        assert_eq!(below_root("/data/../etc"), Err(IoFailure::Forbidden));
+        assert_eq!(below_root("/sys"), Err(IoFailure::NotFound));
+    }
+
+    /// The guest's memory is `/proc/meminfo`'s as the kernel writes it, each field by its whole
+    /// name, in bytes: used is all there is less what programs can have, so the page cache,
+    /// which the kernel gives back for them, is not used.
+    #[test]
+    fn the_memory_used_is_all_there_is_less_what_programs_can_have() {
+        let meminfo = "MemTotalx:  9 kB\nMemTotal:        1004000 kB\nMemFree:          100000 kB\n\
+                       MemAvailable:     804000 kB\nCached:           700000 kB\n";
+        assert_eq!(memory_of(meminfo), Some((1_004_000 * 1024, 200_000 * 1024)));
+        assert_eq!(memory_of("MemTotal: 1000 kB\nMemFree: 10 kB\n"), None);
     }
 }

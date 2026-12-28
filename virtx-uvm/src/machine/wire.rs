@@ -16,6 +16,7 @@
 //! The bytes of a file go as a frame of their own ([`send_data`]) after the message they belong
 //! to: a [`Write`](IoReq::Write), and a [`Data`](IoResp::Data).
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -36,7 +37,7 @@ pub const IO_PORT_NAME: &str = "virtx-io";
 pub const MAX_DATA: usize = 1 << 20;
 
 /// What the machine's process tells the agent first, before anything of the host's: the root to
-/// build. The overlay of the two disks, the shares mounted over it in this order, and where the
+/// build. The overlay of the two disks, what is mounted over it in this order, and where the
 /// guest stands in it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineInfo {
@@ -46,8 +47,8 @@ pub struct MachineInfo {
     /// The writable disk over it, and the filesystem on it.
     pub upper_device: String,
     pub upper_fstype: String,
-    /// Each virtio-fs share, by the tag it is attached under, and where it is mounted.
-    pub shares: Vec<(String, String)>,
+    /// What is mounted over the overlay, in the order it is.
+    pub mounts: Vec<Mount>,
     /// The guest's network interface, on a machine with one.
     pub network: Option<GuestNetwork>,
     /// Where the agent, and so every command, stands: made where the root has no such
@@ -61,6 +62,17 @@ pub struct MachineInfo {
     /// the guest's is set to: a restored machine's clock is the snapshot's.
     #[serde(default)]
     pub now: Option<(i64, u32)>,
+}
+
+/// One mount over the overlay, at `at`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Mount {
+    /// A virtio-fs share, by the tag it is attached under.
+    Share { tag: String, at: String },
+    /// The directory `dir` among the upper disk's volumes, beside the overlay's own
+    /// directories and outside them: an anonymous volume, on the disk's own filesystem. Made
+    /// where the disk has none, with the mode and owner of what the root has at `at`.
+    Disk { dir: String, at: String },
 }
 
 /// What the agent makes of the guest's virtio-net interface: its address on the link to this
@@ -90,6 +102,13 @@ pub enum CtrlReq {
         /// Its stdin a pipe, written with [`Stdin`](CtrlReq::Stdin): empty if not.
         #[serde(default)]
         stdin: bool,
+        /// Variables set for it on top of the guest's environment, each name to its value.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        /// Its working directory, made first where it is not there; the guest's default when
+        /// unset.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// Send `signal` to the process `id` and everything it started. Numbered as the guest's
     /// Linux numbers it, which is not every host's: `SIGUSR1` is 10 there and 30 on macOS. Not
@@ -116,6 +135,10 @@ pub enum CtrlReq {
     /// Answered with [`Pong`](CtrlResp::Pong), from the machine's process to the agent: how it
     /// hears a guest that is up. The host never sends it.
     Ping,
+    /// Has the agent say the guest's memory, [`Memory`](CtrlResp::Memory), every second from
+    /// now on: from the machine's process, once, as its samples (`crate::usage`) start. The
+    /// host never sends it.
+    Memory,
 }
 
 /// What the machine's process tells the host.
@@ -168,9 +191,66 @@ pub enum CtrlResp {
     },
     /// The agent's answer to a [`Ping`](CtrlReq::Ping), which the machine's process keeps.
     Pong,
+    /// The guest's memory as its kernel counts it, in bytes, said every second once asked
+    /// ([`Memory`](CtrlReq::Memory)): all there is (`MemTotal`), and what is used of it
+    /// (`MemTotal` less `MemAvailable`). Kept by the machine's process.
+    Memory { total: u64, used: u64 },
     /// What the embedder's code in the machine's process told its server: said by the
     /// machine's process, never by the agent.
     Told(serde_json::Value),
+    /// What the machine's process measured of itself over a window, where its server asked
+    /// (`MachineConfig::samples`): said by the machine's process, never by the agent: one the
+    /// agent says goes no further.
+    Sampled(Sample),
+}
+
+/// What a machine's process measured of itself over a window (`crate::usage`): the time the
+/// guest's vCPUs ran in it and waited for a host CPU, the memory the process held, and the memory
+/// the guest used as its agent said it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sample {
+    /// When the window ended: milliseconds since the epoch, by the host's wall clock.
+    pub at_ms: u64,
+    /// How long the window was, in milliseconds: about what the server chose
+    /// (`usage::watch`), longer where the process was stopped meanwhile or could not read its
+    /// host as the window was to end, which it then does at the next second it can.
+    pub window_ms: u64,
+    /// The time the vCPUs ran in it, summed over them, in nanoseconds: `window_ms` in
+    /// nanoseconds times the vCPUs where each ran all of it.
+    pub cpu_ns: u64,
+    /// The most the vCPUs ran, summed over them, in any one second of it, in nanoseconds: the
+    /// busiest second, which the window's sum averages away. Seconds its host could not be read
+    /// in count as their average.
+    pub cpu_peak_ns: u64,
+    /// The time the vCPUs were ready to run in it but had no host CPU, summed over them, in
+    /// nanoseconds, which `cpu_ns` does not show: kept from them by the host's other threads, the
+    /// machine's own and its other vCPUs among them, or by a CPU limit on its process. None where
+    /// the host does not count it, on macOS and on a Linux kernel that keeps no schedstat.
+    pub cpu_waited_ns: Option<u64>,
+    /// The memory the process held on the host as it ended, in bytes: the guest's as far as the
+    /// guest has touched it, its page cache among it, and libkrun's own.
+    pub memory: u64,
+    /// The most memory the process held at once in it, in bytes: never less than `memory`. On
+    /// macOS, where it held no more in it than it ever had before, the most at any of its seconds.
+    pub memory_peak: u64,
+    /// The memory the guest used, as its agent says it every second: none where it has said
+    /// nothing in the last two seconds of it. It is the guest's to say, so a guest can make it up.
+    pub guest: Option<GuestMemory>,
+}
+
+/// The guest's memory as its own kernel counts it, in bytes: what its programs and its kernel
+/// hold, without the page cache and the other caches the kernel gives back for them, which the
+/// machine's process holds on the host all the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestMemory {
+    /// All there is: `/proc/meminfo`'s `MemTotal`, never more than the machine was given.
+    pub total: u64,
+    /// What was used, `MemTotal` less `MemAvailable`, as the agent last said it: never more than
+    /// `total`, whatever the agent said.
+    pub used: u64,
+    /// The most used the agent said in the window, or `used` where it said nothing new in it:
+    /// never less than `used`, nor more than `total`.
+    pub used_peak: u64,
 }
 
 /// What became of a [`Stdin`](CtrlReq::Stdin) write, in its [`Written`](CtrlResp::Written).

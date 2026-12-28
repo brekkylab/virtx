@@ -21,7 +21,7 @@ If a menu or tab differs, follow the [Notion authorization guide](https://develo
 
 ## Mount and list pages
 
-With a connected client, mount Notion at `notion` inside a new volume, then mount that volume at `/context` in the sandbox. The command lists the top-level pages visible to the connection.
+With a connected client, add Notion as a source at `notion` inside a new volume, then mount that volume at `/context` in the sandbox. The command lists the top-level pages visible to the connection.
 
 The VirtX server calls the Notion API, so a self-hosted server needs access to `api.notion.com` and the sandbox can run with its network disabled.
 
@@ -31,14 +31,14 @@ The VirtX server calls the Notion API, so a self-hosted server needs access to `
 ```python
 import os
 
-from virtx import NotionSource, SandboxVolume
+from virtx import NotionSource, VolumeMount
 
 volume = await client.create_volume()
-await volume.mount("notion", NotionSource(os.environ["NOTION_API_KEY"]))
+await volume.add_source("notion", NotionSource(os.environ["NOTION_API_KEY"]))
 
 sandbox = await client.create_sandbox(
     "alpine:latest",
-    volumes=[SandboxVolume(volume, "/context", readonly=True)],
+    volumes=[VolumeMount("/context", volume, readonly=True)],
     network=False,
 )
 await sandbox.exec(["ls", "/context/notion/pages"]).complete(print=True)
@@ -52,10 +52,10 @@ const apiKey = process.env.NOTION_API_KEY
 if (!apiKey) throw new Error('Set NOTION_API_KEY before running this example')
 
 const volume = await client.createVolume()
-await volume.mount('notion', { type: 'notion', apiKey })
+await volume.addSource('notion', { type: 'notion', apiKey })
 
 const sandbox = await client.createSandbox('alpine:latest', {
-  volumes: [{ volume, path: '/context', readonly: true }],
+  volumes: [{ path: '/context', volume, readonly: true }],
   network: false,
 })
 await sandbox.exec(['ls', '/context/notion/pages']).complete({ print: true })
@@ -65,20 +65,17 @@ await sandbox.exec(['ls', '/context/notion/pages']).complete({ print: true })
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-use virtx::{MountSource, SandboxCreateArgs, SandboxExecArgs, SandboxVolume};
+use virtx::{RemoteSource, SandboxCreateArgs, SandboxExecArgs, VolumeMount};
 
 let volume = client.create_volume(None::<String>).await?;
-let source = MountSource::Notion {
+let source = RemoteSource::Notion {
     api_key: std::env::var("NOTION_API_KEY")?,
 };
-volume.mount("notion", source).await?;
+volume.add_source("notion", source).await?;
 
-let mut args = SandboxCreateArgs::new("alpine:latest").network(false);
-args.volumes.push(SandboxVolume {
-    volume: volume.name().to_owned(),
-    path: "/context".into(),
-    readonly: true,
-});
+let args = SandboxCreateArgs::new("alpine:latest")
+    .network(false)
+    .volume(VolumeMount::new("/context").volume(volume.name()).readonly());
 let sandbox = client.create_sandbox(&args).await?;
 sandbox
     .exec(&SandboxExecArgs::new(["ls", "/context/notion/pages"]))
@@ -138,5 +135,5 @@ A row is a page like any other: its `page.json` has the same properties and the 
 `jq` is not in `alpine:latest`, and a sandbox without a network cannot install it.
 Build an image with it as in [Images](/docs/tutorials/images/) and create the sandbox from that.
 
-When you finish, call `remove` on the sandbox and then on the example volume. To keep the volume and disconnect Notion, call `volume.unmount("notion")` after removing the sandbox.
+When you finish, call `remove` on the sandbox and then on the example volume. To keep the volume and disconnect Notion, call `volume.remove_source("notion")` after removing the sandbox.
 

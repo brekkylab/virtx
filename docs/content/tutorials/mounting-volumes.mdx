@@ -1,12 +1,13 @@
 ---
 title: "Mounting volumes"
-description: "Create a volume, mount it into sandboxes, and mount remote stores such as Notion or Google Drive inside it."
+description: "Create a volume, mount it into sandboxes, and add remote sources such as Notion or Google Drive inside it."
 ---
 
 import { Tabs, TabItem } from "@astrojs/starlight/components";
 
 A **volume** is named storage that exists apart from any sandbox.
 You mount it at a path in a sandbox, read-write or read-only, and it is kept when the sandbox is removed.
+An [anonymous volume](#give-a-sandbox-an-anonymous-volume) is the other kind: part of one sandbox's own disk, for what can't be kept on the sandbox's root, such as Docker's storage.
 
 Use a volume instead of the sandbox's own disk when:
 
@@ -57,11 +58,11 @@ Files the sandbox writes under that path are stored in the volume.
 <TabItem label="Python" icon="seti:python">
 
 ```python
-from virtx import SandboxVolume
+from virtx import VolumeMount
 
 sandbox = await client.create_sandbox(
     "alpine:latest",
-    volumes=[SandboxVolume(volume, "/data")],
+    volumes=[VolumeMount("/data", volume)],
 )
 await sandbox.exec(["cat", "/data/config.json"]).complete(print=True)
 ```
@@ -80,7 +81,8 @@ await sandbox.exec(['cat', '/data/config.json']).complete({ print: true })
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-let args = SandboxCreateArgs::new("alpine:latest").volume(volume.name(), "/data");
+let args = SandboxCreateArgs::new("alpine:latest")
+    .volume(VolumeMount::new("/data").volume(volume.name()));
 let sandbox = client.create_sandbox(&args).await?;
 sandbox.exec(&SandboxExecArgs::new(["cat", "/data/config.json"])).complete(true).await?;
 ```
@@ -88,18 +90,18 @@ sandbox.exec(&SandboxExecArgs::new(["cat", "/data/config.json"])).complete(true)
 </TabItem>
 </Tabs>
 
-Set `readonly` to mount it read-only: `SandboxVolume(volume, "/data", readonly=True)` in Python, `{ volume, path: '/data', readonly: true }` in Node.js, or `.readonly_volume(volume.name(), "/data")` in Rust.
+Set `readonly` to mount it read-only: `VolumeMount("/data", volume, readonly=True)` in Python, `{ path: '/data', volume, readonly: true }` in Node.js, or `VolumeMount::new("/data").volume(volume.name()).readonly()` in Rust.
 A sandbox can mount several volumes. They are mounted in the order you list them, so a later volume can be mounted inside an earlier one. Two volumes at the same path are rejected.
 
 If the image's working directory is under a volume's path and the volume doesn't have it, the sandbox makes that directory in the volume as its VM boots. The volume keeps it, empty, even though no command wrote it. On a read-only mount the directory can't be made, and commands run in `/` instead.
 
-## Mount a remote store inside it
+## Add a remote source inside it
 
-A volume can also show the contents of a remote store, such as Notion or Google Drive, as files.
-`mount` attaches the store at a new directory in the volume, and every sandbox that mounts the volume sees the store's files there.
-Remote mounts are read-only. To change a file, copy it out of the mount into the volume first.
+A volume can also show the contents of a remote source, such as Notion or Google Drive, as files.
+`add_source` attaches the source at a new directory in the volume, and every sandbox that mounts the volume sees the source's files there.
+Remote sources are read-only. To change a file, copy it out of the source into the volume first.
 
-These are the stores a volume can mount, with the credentials each takes:
+These are the sources a volume can have, with the credentials each takes:
 
 | Store | Shows | Source (Python) | Credentials |
 | --- | --- | --- | --- |
@@ -108,7 +110,7 @@ These are the stores a volume can mount, with the credentials each takes:
 | OneDrive | A OneDrive | `OnedriveSource` | `client_id`, `refresh_token`, and `client_secret` for a confidential app |
 
 In Node.js, a source is an object with a `type` (`'notion'`, `'gdrive'` or `'onedrive'`) and the credentials in camelCase.
-In Rust, it is a `MountSource` variant.
+In Rust, it is a `RemoteSource` variant.
 VirtX doesn't obtain refresh tokens. Your app must get one through the service's consent screen and pass it in.
 
 <Tabs syncKey="lang">
@@ -119,7 +121,7 @@ import os
 
 from virtx import NotionSource
 
-await volume.mount("docs/notion", NotionSource(os.environ["NOTION_API_KEY"]))
+await volume.add_source("docs/notion", NotionSource(os.environ["NOTION_API_KEY"]))
 for entry in await volume.read_dir("docs/notion"):
     print(entry.name)
 ```
@@ -128,7 +130,7 @@ for entry in await volume.read_dir("docs/notion"):
 <TabItem label="Node.js" icon="node">
 
 ```js
-await volume.mount('docs/notion', { type: 'notion', apiKey: process.env.NOTION_API_KEY })
+await volume.addSource('docs/notion', { type: 'notion', apiKey: process.env.NOTION_API_KEY })
 for (const entry of await volume.readDir('docs/notion')) console.log(entry.name)
 ```
 
@@ -136,8 +138,8 @@ for (const entry of await volume.readDir('docs/notion')) console.log(entry.name)
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-let source = MountSource::Notion { api_key: std::env::var("NOTION_API_KEY")? };
-volume.mount("docs/notion", source).await?;
+let source = RemoteSource::Notion { api_key: std::env::var("NOTION_API_KEY")? };
+volume.add_source("docs/notion", source).await?;
 for entry in volume.read_dir("docs/notion").await? {
     println!("{}", entry.name);
 }
@@ -146,11 +148,63 @@ for entry in volume.read_dir("docs/notion").await? {
 </TabItem>
 </Tabs>
 
-`mounts` lists a volume's mounts, without their credentials. `unmount` removes a mount and leaves the remote store unchanged.
+`sources` lists a volume's sources, without their credentials. `remove_source` removes a source and leaves what it reaches unchanged.
 
 ## Remove a volume
 
 `remove` deletes the volume and everything in it. It fails with `409` while a sandbox has the volume mounted, so remove those sandboxes first.
+
+## Give a sandbox an anonymous volume
+
+A sandbox's root filesystem is an overlay: its image below, its own disk above.
+Linux does not take an overlay as the upper directory of another one, so an overlay whose upper directory is on the root fails to mount.
+Docker mounts one for a container it runs, its upper directory in Docker's storage, `/var/lib/docker`.
+With that on the root, `dockerd` in the `docker:dind` image starts and pulls an image, and `docker run` then fails as it mounts the container's overlay.
+
+An **anonymous volume** is a directory of the sandbox's own disk, outside that overlay, mounted at the path you give.
+An entry of `volumes` with a path and no volume makes one:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+sandbox = await client.create_sandbox(
+    "docker:dind",
+    disk_gib=16,
+    volumes=[VolumeMount("/var/lib/docker")],
+)
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="node">
+
+```js
+const sandbox = await client.createSandbox('docker:dind', {
+  diskGib: 16,
+  volumes: [{ path: '/var/lib/docker' }],
+})
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+let args = SandboxCreateArgs::new("docker:dind")
+    .disk_gib(16)
+    .volume("/var/lib/docker");
+let sandbox = client.create_sandbox(&args).await?;
+```
+
+</TabItem>
+</Tabs>
+
+- It starts empty, and hides what the image has at its path. If the image has nothing there, the directory is made.
+- What is written to it counts against `disk_gib`, and is kept as long as the sandbox is, while its VM is stopped too.
+- It is removed with the sandbox. No other sandbox mounts it, and your code reads its files as the sandbox's files.
+- It can't be `readonly`, and its path can't be at or under `/proc`, `/sys` or `/dev`.
+- An image's `VOLUME` paths are not made anonymous volumes for you: name each path you want one at.
+
+A sandbox can mount named and anonymous volumes together, in the order you list them.
 
 ## Troubleshooting
 
@@ -172,23 +226,23 @@ for entry in volume.read_dir("docs/notion").await? {
 
    **Fix:** Give each its own path.
 
-4. **`409`, `exists`, `a mount is at … already`**
+4. **`409`, `exists`, `a source is at … already`**
 
-   **Cause:** A store is already mounted at that path.
+   **Cause:** A source is already at that path.
 
-   **Fix:** `unmount` it first, or use another path.
+   **Fix:** `remove_source` it first, or use another path.
 
-5. **`400`, `invalid`, `… would be inside or over the mount at …`**
+5. **`400`, `invalid`, `… would be inside or over the source at …`**
 
-   **Cause:** A mount inside or over another one, or at the volume's root.
+   **Cause:** A source inside or over another one, or at the volume's root.
 
-   **Fix:** Mount each store in its own subdirectory.
+   **Fix:** Add each source in its own subdirectory.
 
-6. **`400`, `invalid`, `… is or holds the mount at …; unmount it first`**
+6. **`400`, `invalid`, `… is or holds the source at …; remove it first`**
 
-   **Cause:** A remove or rename of a path that holds a mount.
+   **Cause:** A remove or rename of a path that holds a source.
 
-   **Fix:** `unmount` it first.
+   **Fix:** `remove_source` it first.
 
 7. **`409`, `in_use`, `volume … is mounted by a machine or being removed`**
 
@@ -196,11 +250,23 @@ for entry in volume.read_dir("docs/notion").await? {
 
    **Fix:** Remove that sandbox first.
 
-8. **`400`, `invalid`, `making the mount's store: …`**
+8. **`400`, `invalid`, `making the source's store: …`**
 
    **Cause:** The store refused the credentials, or they are malformed.
 
    **Fix:** Check the API key or refresh token, and for Google Drive the `drive.readonly` scope.
+
+9. **`400`, `invalid`, `… an anonymous volume at …`**
+
+   **Cause:** An anonymous volume that is `readonly`, or whose path is at or under `/proc`, `/sys` or `/dev`.
+
+   **Fix:** Leave `readonly` out, and give it a path on the sandbox's own filesystem.
+
+10. **`boot_failed`, `… an anonymous volume at …`**
+
+    **Cause:** The volume could not be mounted at its path as the sandbox was made: the image has a file there, or the path is inside a read-only volume that has no directory for it.
+
+    **Fix:** Give it a path that is a directory, or that nothing is at yet.
 
 ## Next
 

@@ -30,20 +30,12 @@ pub enum Error {
     Vmm {
         context: String,
         #[source]
-        source: krun::VmmError,
+        source: Libkrun,
     },
 
     /// The guest init could not be laid over the root, which is a machine with no PID 1.
     #[error("preparing the guest init: {0}")]
     Init(#[source] krun_init::ApplyError),
-
-    /// The machine started and its event loop then broke -- the only way [`enter`] comes back
-    /// once the machine is built.
-    ///
-    /// No source, because there is none to carry: libkrun logs what went wrong and returns
-    /// nothing.
-    #[error("the machine's event loop stopped; libkrun logged why")]
-    EventLoop,
 
     /// A machine given no command, which would have nothing to run.
     #[error("a machine runs a command, and none was given")]
@@ -75,11 +67,21 @@ pub enum Error {
     },
 }
 
+/// What libkrun failed with: each stage of a machine has an error of its own.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub enum Libkrun {
+    Configuration(#[from] krun::ConfigurationError),
+    Payload(#[from] krun::PayloadError),
+    Start(#[from] krun::StartError),
+    Control(#[from] krun::VmControlError),
+}
+
 impl Error {
-    pub fn vmm(context: impl Into<String>, source: krun::VmmError) -> Error {
+    pub fn vmm(context: impl Into<String>, source: impl Into<Libkrun>) -> Error {
         Error::Vmm {
             context: context.into(),
-            source,
+            source: source.into(),
         }
     }
 
@@ -101,12 +103,12 @@ impl Error {
             | Error::Volume(volume::Error::Io { source, .. }) => {
                 format!("the server's files: {}", source.kind())
             }
-            Error::Vmm { context, source } => format!("{context}: {}", vmm_told(source)),
+            Error::Vmm { context, source } => format!("{context}: {}", source.told()),
             Error::Init(krun_init::ApplyError::SymbolNotFound(_)) => self.to_string(),
             Error::Init(krun_init::ApplyError::OverlayError(source)) => {
                 format!(
                     "preparing the guest init: overlay error: {}",
-                    vmm_told(source)
+                    configuration_told(source)
                 )
             }
             Error::Init(_) => "preparing the guest init: a failure in libkrun".into(),
@@ -115,21 +117,31 @@ impl Error {
     }
 }
 
-/// `e` by its kind: as it says itself where libkrun's text for it is fixed, and its kind
-/// alone where the text is libkrun's own, which can name this host's paths.
-fn vmm_told(e: &krun::VmmError) -> String {
-    use krun::VmmError;
+impl Libkrun {
+    /// `self` by its kind, and as it says itself where libkrun's text for it is fixed: the rest
+    /// can name this host's paths.
+    fn told(&self) -> String {
+        use krun::{PayloadError, VmControlError};
+        match self {
+            Libkrun::Configuration(e) => configuration_told(e).into(),
+            Libkrun::Payload(e @ PayloadError::LibkrunfwAbiMismatch(_)) => e.to_string(),
+            Libkrun::Payload(PayloadError::FileIo(_)) => "file I/O error".into(),
+            Libkrun::Payload(PayloadError::Libkrunfw(_)) => "libkrunfw error".into(),
+            Libkrun::Control(e @ VmControlError::Disconnected) => e.to_string(),
+            Libkrun::Payload(PayloadError::Unsupported(_))
+            | Libkrun::Control(VmControlError::Unsupported(_)) => "unsupported".into(),
+            Libkrun::Payload(_) | Libkrun::Start(_) | Libkrun::Control(_) => {
+                "internal error".into()
+            }
+        }
+    }
+}
+
+fn configuration_told(e: &krun::ConfigurationError) -> &'static str {
     match e {
-        VmmError::InvalidParam()
-        | VmmError::OutOfRange()
-        | VmmError::FileNotFound()
-        | VmmError::ResourceAlloc()
-        | VmmError::BadFd()
-        | VmmError::FeatureDisabled() => e.to_string(),
-        VmmError::MissingConfig(_) => "missing required configuration".into(),
-        VmmError::BootError(_) => "boot error".into(),
-        VmmError::Internal(_) => "internal error".into(),
-        _ => "a failure in libkrun".into(),
+        krun::ConfigurationError::InvalidArg(_) => "invalid argument",
+        krun::ConfigurationError::Conflicting(_) => "conflicting settings",
+        _ => "internal error",
     }
 }
 
@@ -148,9 +160,9 @@ mod tests {
             (
                 Error::vmm(
                     "attaching the root's image",
-                    krun::VmmError::BootError(format!("opening {PATH}/a.vmdk")),
+                    krun::ConfigurationError::Internal(format!("opening {PATH}/a.vmdk").into()),
                 ),
-                "attaching the root's image: boot error",
+                "attaching the root's image: internal error",
             ),
             (
                 Error::io(
@@ -168,7 +180,7 @@ mod tests {
             ),
             (
                 Error::Init(krun_init::ApplyError::OverlayError(
-                    krun::VmmError::Internal(PATH.into()),
+                    krun::ConfigurationError::Internal(PATH.into()),
                 )),
                 "preparing the guest init: overlay error: internal error",
             ),
@@ -179,7 +191,7 @@ mod tests {
         }
 
         let fixed = [
-            Error::vmm("sharing /abin", krun::VmmError::FileNotFound()),
+            Error::vmm("pausing the machine", krun::VmControlError::Disconnected),
             Error::MountPoint {
                 volume: "v".into(),
                 at: "/".into(),

@@ -12,6 +12,8 @@ VirtX runs Linux microVMs on your machine or in the cloud, and lets you ship the
 Run code in a sandbox that you don't want to run on your own machine, such as code an AI agent wrote.
 When you build an app on VirtX, each of its users gets a sandbox of their own.
 
+VirtX is the sandbox, not the agent. To build the agent too, use [Ailoy](https://ailoy.co/docs/), an open-source agent SDK that runs an agent's shell and file tools in a VirtX sandbox. [Ailoy and virtx](https://ailoy.co/docs/concepts/ailoy-and-virtx/) shows where one ends and the other starts.
+
 ## How the pieces fit
 
 | Term | What it is |
@@ -58,7 +60,7 @@ Each tutorial covers one feature of VirtX in depth:
 - [Running commands](/docs/tutorials/running-commands/): run commands, stream their output, write to stdin, and stop them.
 - [Reading and writing files](/docs/tutorials/reading-writing-files/): move files in and out without running a command.
 - [Networks and ports](/docs/tutorials/networks-ports/): control outbound access and reach services in a sandbox.
-- [Mounting volumes](/docs/tutorials/mounting-volumes/): keep files after a sandbox is removed, and mount Notion, Google Drive or OneDrive.
+- [Mounting volumes](/docs/tutorials/mounting-volumes/): keep files after a sandbox is removed, and add Notion, Google Drive or OneDrive as sources.
 - [Using GPUs](/docs/tutorials/using-gpus/): give a sandbox the host's GPU through Vulkan.
 - [Using built-in programs](/docs/tutorials/built-in-programs/): give a sandbox VirtX's built-in programs at `/abin`, which run on any image.
 - [Managing projects](/docs/tutorials/projects/): organize resources and share them with your team.

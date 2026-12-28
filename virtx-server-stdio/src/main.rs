@@ -284,9 +284,9 @@ mod tests {
 
     use tower::ServiceExt as _;
     use virtx_core::{
-        Client, DirEntry, Error, FileRoot, ImageName, MountSource, MountType, PortForwarderArgs,
-        PortSide, PortSpec, Recipe, SandboxCreateArgs, SandboxExecArgs, SandboxResizeArgs,
-        SandboxVolume, Step,
+        Client, DirEntry, Error, FileRoot, ImageName, PortForwarderArgs, PortSide, PortSpec,
+        Recipe, RemoteSource, SandboxCreateArgs, SandboxExecArgs, SandboxResizeArgs, SourceType,
+        Step, VolumeMount,
     };
     use virtx_uvm::{FsTree, ImageStore};
 
@@ -397,7 +397,8 @@ mod tests {
             (status, String::from_utf8(body.to_vec()).unwrap())
         };
         let mounting = r#"{"sandbox": {"image": {"type": "tag", "tag": "app:1"},
-            "volumes": [{"volume": "data", "path": "/data", "readonly": true}]},
+            "volumes": [{"volume": "data", "path": "/data", "readonly": true},
+                {"path": "/scratch"}]},
             "access": [{"type": "jwt", "issuer": "https://idp.example", "audience": "app"}]}"#;
         assert_eq!(send("PUT", "/packages/app", mounting).await.0, 404);
         server.file_image("app:1");
@@ -577,43 +578,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mount_is_kept_at_a_path_until_it_is_removed() {
-        let server = Server::spawn("mount").await;
+    async fn a_source_is_kept_at_a_path_until_it_is_removed() {
+        let server = Server::spawn("source").await;
         server.client.create_volume(Some("v")).await.unwrap();
-        let mount = async |path: &str| {
-            let source = MountSource::Notion {
+        let add = async |path: &str| {
+            let source = RemoteSource::Notion {
                 api_key: "secret".into(),
             };
-            server.client.create_volume_mount("v", path, source).await
+            server.client.create_volume_source("v", path, source).await
         };
-        let mounts = async || {
-            let listed = server.client.list_volume_mount("v").await.unwrap();
+        let sources = async || {
+            let listed = server.client.list_volume_source("v").await.unwrap();
             listed
                 .into_iter()
-                .map(|m| (m.path, m.mount_type))
+                .map(|m| (m.path, m.source_type))
                 .collect::<Vec<_>>()
         };
 
-        let made = mount("notes").await.unwrap();
+        let made = add("notes").await.unwrap();
         assert_eq!(
-            (made.path, made.mount_type),
-            ("notes".into(), MountType::Notion)
+            (made.path, made.source_type),
+            ("notes".into(), SourceType::Notion)
         );
-        assert_eq!(mounts().await, [("notes".to_owned(), MountType::Notion)]);
-        assert_eq!(status(mount("notes").await), 409);
-        assert_eq!(status(mount("no/parent").await), 404);
+        assert_eq!(sources().await, [("notes".to_owned(), SourceType::Notion)]);
+        assert_eq!(status(add("notes").await), 409);
+        assert_eq!(status(add("no/parent").await), 404);
 
         server
             .client
-            .remove_volume_mount("v", "notes")
+            .remove_volume_source("v", "notes")
             .await
             .unwrap();
-        assert_eq!(mounts().await, []);
+        assert_eq!(sources().await, []);
         assert_eq!(
-            status(server.client.remove_volume_mount("v", "notes").await),
+            status(server.client.remove_volume_source("v", "notes").await),
             404
         );
-        assert_eq!(status(server.client.list_volume_mount("nobody").await), 404);
+        assert_eq!(
+            status(server.client.list_volume_source("nobody").await),
+            404
+        );
     }
 
     /// Refused before any machine is booted.
@@ -682,15 +686,15 @@ mod tests {
             404
         );
         let mut args = here();
-        args.volumes = vec![SandboxVolume {
-            volume: "missing".into(),
+        args.volumes = vec![VolumeMount {
+            volume: Some("missing".into()),
             path: "/data".into(),
             readonly: false,
         }];
         assert_eq!(refused(args).await, 404);
         server.client.create_volume(Some("data")).await.unwrap();
-        let at = |path: &str| SandboxVolume {
-            volume: "data".into(),
+        let at = |path: &str| VolumeMount {
+            volume: Some("data".into()),
             path: path.into(),
             readonly: false,
         };
@@ -712,6 +716,49 @@ mod tests {
             args.volumes = volumes;
             assert_eq!(refused(args).await, 400, "{spelled:?}");
         }
+        let anonymous = |path: &str, readonly: bool| VolumeMount {
+            volume: None,
+            path: path.into(),
+            readonly,
+        };
+        for (volumes, why) in [
+            (vec![anonymous("/scratch", true)], "read-only"),
+            (vec![anonymous("/proc", false)], "/proc, /sys or /dev"),
+            (
+                vec![anonymous("/sys/fs/cgroup", false)],
+                "/proc, /sys or /dev",
+            ),
+            (vec![anonymous("//dev//shm/", false)], "/proc, /sys or /dev"),
+            (vec![anonymous("scratch", false)], "an anonymous volume at"),
+            (vec![anonymous("/", false)], "an anonymous volume at"),
+            (
+                vec![anonymous("/scratch/..", false)],
+                "an anonymous volume at",
+            ),
+            (
+                vec![at("/data"), anonymous("/data/", false)],
+                "another volume is there",
+            ),
+            (
+                vec![anonymous("/scratch", false), anonymous("//scratch/", false)],
+                "another volume is there",
+            ),
+        ] {
+            let spelled: Vec<_> = volumes.iter().map(|v| v.path.clone()).collect();
+            let mut args = here();
+            args.volumes = volumes;
+            match server.client.create_sandbox(&args).await {
+                Err(Error::Status(400, body, _)) => assert!(body.contains(why), "{body}"),
+                other => panic!("{spelled:?}: expected a refusal, got {other:?}"),
+            }
+        }
+        // Past the check of its volumes, which looks for no volume of an anonymous one's and
+        // takes a path that only begins as the kernel's own do: refused its image alone.
+        let mut args = SandboxCreateArgs::new("nothing:here");
+        args.volumes = ["/scratch", "/devices", "/sysroot", "/process"]
+            .map(|path| anonymous(path, false))
+            .into();
+        assert_eq!(refused(args).await, 404);
         for name in ["nope", "skills", "../virtx-stdio"] {
             assert_eq!(refused(here().abin(name)).await, 400, "{name}");
         }
@@ -1668,6 +1715,24 @@ mod tests {
             ),
             (
                 "POST",
+                "/sandboxes/nobody/jobs/exec/",
+                r#"{"cmd": ["ls"], "env": {"A=B": "1"}}"#,
+                r#"env: an object of variables' names to their values, each name not empty and without `=` or NUL and each value without NUL, not with the name "A=B""#,
+            ),
+            (
+                "POST",
+                "/sandboxes/nobody/jobs/exec/",
+                r#"{"cmd": ["ls"], "env": {"A": "a\u0000b"}}"#,
+                r#"env: an object of variables' names to their values, each name not empty and without `=` or NUL and each value without NUL, not with NUL in "A"'s value"#,
+            ),
+            (
+                "POST",
+                "/sandboxes/nobody/jobs/exec/",
+                r#"{"cmd": ["ls"], "cwd": ""}"#,
+                r#"cwd: a directory's path, not empty and without NUL, not """#,
+            ),
+            (
+                "POST",
                 "/sandboxes/nobody/jobs/j/signal",
                 r#"{"signl": "TERM"}"#,
                 "signl: not a member; the members are `signal`",
@@ -1750,7 +1815,7 @@ mod tests {
             ("POST", "/images/jobs/push/"),
             ("POST", "/images/jobs/build/"),
             ("POST", "/volumes/"),
-            ("PUT", "/volumes/nobody/mounts/m"),
+            ("PUT", "/volumes/nobody/sources/m"),
             ("POST", "/sandboxes/"),
             ("POST", "/sandboxes/nobody/jobs/exec/"),
             ("POST", "/sandboxes/nobody/jobs/j/signal"),

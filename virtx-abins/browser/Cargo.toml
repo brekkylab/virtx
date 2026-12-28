@@ -9,6 +9,9 @@ license.workspace = true
 name = "browser"
 path = "src/main.rs"
 
+[dev-dependencies]
+tempfile.workspace = true
+
 # What `build.rs` fetches and unpacks: Debian's xz-compressed packages and their indexes, and
 # npm's gzipped tarball, each checked by its sha256.
 [build-dependencies]

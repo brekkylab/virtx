@@ -32,5 +32,5 @@ pub mod wire;
 pub(crate) use boot::{tell_host, workdir};
 pub use error::{Error, Result};
 pub use machine::*;
-pub(crate) use net::routed;
+pub(crate) use net::{check_egress, routed};
 pub use ports::{Ports, Publication};

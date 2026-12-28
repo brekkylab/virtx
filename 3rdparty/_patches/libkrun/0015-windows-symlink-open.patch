@@ -1,0 +1,809 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: nuriyoo <183389123+nuriyoo@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 16:47:36 +0900
+Subject: windows-symlink-open: a symlink or a junction answers ELOOP when opened and ENOTDIR as a directory on Windows, as on Linux
+
+## Why virtx needs it
+
+A volume on a Windows host reaches the guest through libkrun's Windows virtio-fs passthrough, by `FsDevice::new` in `virtx-uvm/src/machine/boot.rs`, and the volume's directory can hold an NT symlink a host program made there.
+A request that opened such a link for its contents was given the contents of the file the link names, since Windows opens what an NT symlink names unless asked for the link itself, a create of the link's name with `O_TRUNC` emptied that file, and a listing of a link that names a directory listed that directory.
+The same requests on an LX symlink, the kind `0005-windows-virtiofs.patch` has the guest's `symlink(2)` make, failed with an error other than ELOOP, EIO for an open, since Windows cannot follow one.
+A truncate of either kind with no handle succeeded on the link itself.
+A request that named a symlink as the directory to look a name up, create, make, remove, rename or link a name in was answered in the directory an NT symlink names, and failed with an error other than ENOTDIR for an LX symlink, where Linux's passthrough answers ENOTDIR.
+The directory can also hold a junction a host program made, which Windows follows as it follows a directory symlink.
+The guest saw a junction as a directory, `40755` from `lookup` and `DT_DIR` in a listing, so listing it listed the directory it names and a request that named a name in it was answered there; Linux has no junction, and a link to a directory there is a symlink.
+A listing gave an LX symlink `DT_REG`, where `lookup` gives it `S_IFLNK`.
+
+## What it changes
+
+`do_open`, for a file or a directory, and `reopen_inode`, which a request carrying handle 0 or a directory's handle falls back to, refuse an inode that is a symlink, as do `setattr` for a truncate and `fill_dir_cache`, which lists a directory for `readdir` and `readdirplus` whatever handle they carry.
+`create` opens an existing name itself, with `FILE_OPEN_REPARSE_POINT`, and refuses it if it is a symlink, before it truncates; an exclusive create of a symlink's name answers EEXIST for either kind.
+The error is `ERROR_CANT_RESOLVE_FILENAME`, which Windows gives for a symlink loop, and `win_err_to_linux` maps it to ELOOP, which Linux's passthrough answers because its kernel refuses to reopen a symlink through `/proc/self/fd`.
+`setattr` refuses before it writes anything, so a refused truncate that also carries a mode or an owner leaves the link's as they were.
+`do_lookup`, `create`, `mknod`, `mkdir`, `symlink`, `link`, `rename`, `unlink` and `rmdir` take the directory they name through `dir_data`, which refuses a symlink with ENOTDIR, as Linux's passthrough does: there the inode of a link holds an `O_PATH | O_NOFOLLOW` descriptor of the link itself, which its `*at` calls do not take as a directory.
+Whether an inode is a symlink is recorded from the attributes a lookup already reads, so an open costs no second open of the entry.
+`is_symlink` takes every reparse point for a symlink, a junction and a volume mount point included: a junction carries a volume mount point's tag and can name a volume as one does, so neither its tag nor the name it holds tells a mounted volume from a link.
+A junction therefore gets a symlink's answers: `S_IFLNK` from `lookup` and `getattr`, its target from `readlink`, ELOOP when opened and ENOTDIR as a directory.
+`fill_dir_cache` asks `is_symlink` too, so a listing gives `DT_LNK` to a junction and to an LX symlink, as `lookup` gives them `S_IFLNK`.
+The share's root is still followed (`openat`), so a root that is a junction or a mount point serves as before.
+`is_mount_point`, which had a child of a junction or a mount point read its own volume's serial, goes, since no request reaches such a child.
+
+## When it can go
+
+When upstream's Windows passthrough refuses to open a symlink for its contents or to take one as a directory, and takes a junction for a symlink.
+---
+ src/devices/src/virtio/fs/windows/fs_utils.rs |   5 +
+ .../src/virtio/fs/windows/passthrough.rs      | 478 ++++++++++++++++--
+ 2 files changed, 429 insertions(+), 54 deletions(-)
+
+diff --git a/src/devices/src/virtio/fs/windows/fs_utils.rs b/src/devices/src/virtio/fs/windows/fs_utils.rs
+index 5541cb3b..36565728 100644
+--- a/src/devices/src/virtio/fs/windows/fs_utils.rs
++++ b/src/devices/src/virtio/fs/windows/fs_utils.rs
+@@ -23,6 +23,10 @@ pub fn enosys() -> io::Error {
+     io::Error::from_raw_os_error(linux_errno_raw(libc::ENOSYS))
+ }
+ 
++pub fn enotdir() -> io::Error {
++    io::Error::from_raw_os_error(linux_errno_raw(libc::ENOTDIR))
++}
++
+ pub fn win_err_to_linux(e: io::Error) -> io::Error {
+     log::trace!("win_err_to_linux: {:?}", e.raw_os_error());
+     // Try to map highly specific Windows raw error codes first
+@@ -31,6 +35,7 @@ pub fn win_err_to_linux(e: io::Error) -> io::Error {
+             1 | 1314 => libc::EPERM, // ERROR_INVALID_FUNCTION / ERROR_PRIVILEGE_NOT_HELD
+             6 | 21 => libc::ENXIO,   // ERROR_INVALID_HANDLE / ERROR_NOT_READY
+             1117 => libc::EIO,       // ERROR_IO_DEVICE
++            1921 => libc::ELOOP,     // ERROR_CANT_RESOLVE_FILENAME
+ 
+             2 | 3 | 15 | 267 => libc::ENOENT, // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ERROR_INVALID_DRIVE / ERROR_DIRECTORY
+             5 => libc::EACCES,                // ERROR_ACCESS_DENIED
+diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
+index 2ff322f7..de0ed77a 100644
+--- a/src/devices/src/virtio/fs/windows/passthrough.rs
++++ b/src/devices/src/virtio/fs/windows/passthrough.rs
+@@ -35,9 +35,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
+     NtSetEaFile, NtSetInformationFile, RtlNtStatusToDosErrorNoTeb,
+ };
+ use windows_sys::Win32::Foundation::{
+-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_EAS_NOT_SUPPORTED, ERROR_FILE_NOT_FOUND,
+-    ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE,
+-    INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_DEVICE_REQUEST,
++    CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANT_RESOLVE_FILENAME, ERROR_EAS_NOT_SUPPORTED,
++    ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
++    HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_DEVICE_REQUEST,
+     STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_EAS_ON_FILE,
+     STATUS_NO_MORE_FILES, STATUS_NONEXISTENT_EA_ENTRY, STATUS_NOT_IMPLEMENTED,
+     STATUS_NOT_SUPPORTED, UNICODE_STRING,
+@@ -65,7 +65,7 @@ use super::super::super::linux_errno::linux_errno_raw;
+ use super::super::filesystem::*;
+ use super::super::fuse;
+ use super::super::multikey::MultikeyBTreeMap;
+-use super::fs_utils::{ebadf, einval, enosys, win_err_to_linux};
++use super::fs_utils::{ebadf, einval, enosys, enotdir, win_err_to_linux};
+ 
+ // Every Linux xattr except `security.capability`, packed as `[name_len: u8]
+ // [value_len: u16 LE][name][value]` entries. One EA holds them all because NTFS
+@@ -90,8 +90,6 @@ const UID_MAX: u32 = u32::MAX - 1;
+ 
+ const SYNCHRONIZE: u32 = 0x0010_0000;
+ const DELETE: u32 = 0x0001_0000;
+-const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+-const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+ // IO_STATUS_BLOCK.Information after NtCreateFile made a new file.
+ const FILE_CREATED: usize = 2;
+ /// Size of the version field an LX symlink's reparse data starts with.
+@@ -230,8 +228,10 @@ struct InodeData {
+     parent_inode: Inode,
+     file_index: u64,
+     volume_serial: u32,
+-    // Children of a junction or volume mount point may live on another volume.
+-    is_mount_point: bool,
++    // Set when the inode is made and not updated after: a reparse point set on a file in
++    // place, or removed from one, keeps the file's ID and so its inode, and the flag goes on
++    // describing the file as it was until the guest forgets the inode.
++    is_symlink: bool,
+     path: RwLock<Arc<PathBuf>>,
+     wide_path: RwLock<Arc<Vec<u16>>>,
+     refcount: AtomicU64,
+@@ -247,6 +247,19 @@ struct InodeData {
+     xattr_lock: Mutex<()>,
+ }
+ 
++/// Refuse to open a symlink for its contents, as the Linux backend does with ELOOP: Windows
++/// opens whatever an NT symlink or a junction names, and fails an LX symlink, which it cannot
++/// follow. The error is the one Windows gives for a symlink loop, which `win_err_to_linux`
++/// turns into ELOOP.
++fn refuse_a_symlink(is_symlink: bool) -> io::Result<()> {
++    if is_symlink {
++        return Err(io::Error::from_raw_os_error(
++            ERROR_CANT_RESOLVE_FILENAME as i32,
++        ));
++    }
++    Ok(())
++}
++
+ impl InodeData {
+     /// The stored owner and mode of this entry, whose ChangeTime is `change_time`, calling
+     /// `read` when it has to be read from the host.
+@@ -447,6 +460,13 @@ fn unix_to_filetime(secs: i64, nsec: u32) -> u64 {
+ 
+ type FileInfo = FILE_STAT_INFORMATION;
+ 
++/// A reparse point is a symlink to the guest. A junction or a volume mount point is one too:
++/// it names another directory, as a directory symlink does. The share's root is the one
++/// reparse point followed (`openat`).
++fn is_symlink(attributes: u32) -> bool {
++    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
++}
++
+ /// `(uid, gid, mode)` as stored for an entry.
+ type OverrideStat = (Option<u32>, Option<u32>, Option<u32>);
+ 
+@@ -672,16 +692,12 @@ fn build_stat64(
+     let file_attributes = info.FileAttributes;
+ 
+     let is_directory = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+-    let is_reparse = (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+-
+-    // If it's a reparse point and not a mount point, it's a symlink
+-    let is_symlink = is_reparse && info.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT;
+ 
+     let mut size = info.EndOfFile;
+ 
+     let stored_mode = override_stat.and_then(|(_, _, mode)| mode);
+ 
+-    let (base_mode, nlink) = if is_symlink {
++    let (base_mode, nlink) = if is_symlink(file_attributes) {
+         if let Some(Ok(target)) = handle.map(read_lx_symlink_by_handle) {
+             // st_size MUST match the exact length returned by readlink()
+             size = target.len() as i64;
+@@ -1510,7 +1526,8 @@ fn set_delete_disposition(handle: HANDLE) -> io::Result<()> {
+ /// Open a share's root, following it where it is a reparse point: a filesystem mounted on the
+ /// host by a junction is shared by the path of its mount point, and `FILE_OPEN_REPARSE_POINT`
+ /// would open the junction, which has no entries to list. The root is the path the VMM's
+-/// caller names, not one the guest picks.
++/// caller names, not one the guest picks; below it every reparse point is a symlink
++/// (`is_symlink`), which no request is followed through.
+ pub fn openat(p: &Path) -> io::Result<HANDLE> {
+     let flags = OpenFlags {
+         desired_access: FILE_READ_ATTRIBUTES,
+@@ -1671,6 +1688,19 @@ impl PassthroughFs {
+             .ok_or_else(ebadf)
+     }
+ 
++    /// The inode a request names as the directory to look a name up, make, remove or link
++    /// in. A symlink is refused with ENOTDIR, as the Linux backend refuses it: there the inode
++    /// holds an `O_PATH | O_NOFOLLOW` descriptor of the link itself, which `openat` and the
++    /// other `*at` calls do not take as a directory. Here the name is joined to the link's
++    /// path, which Windows would resolve through an NT symlink or a junction.
++    fn dir_data(&self, inode: Inode) -> io::Result<Arc<InodeData>> {
++        let data = self.inode_data(inode)?;
++        if data.is_symlink {
++            return Err(enotdir());
++        }
++        Ok(data)
++    }
++
+     /// Open an inode by file ID when it lives on the root's volume, by path
+     /// otherwise.
+     fn open_inode(&self, data: &InodeData, flags: &OpenFlags) -> io::Result<HANDLE> {
+@@ -1762,6 +1792,7 @@ impl PassthroughFs {
+     }
+ 
+     fn do_lookup(&self, ctx: &Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
++        let parent_data = self.dir_data(parent)?;
+         let name_bytes = name.to_bytes();
+         if name_bytes == b"." {
+             let (attr, _) = self.do_getattr(ctx, parent, None)?;
+@@ -1775,7 +1806,6 @@ impl PassthroughFs {
+             });
+         }
+         if name_bytes == b".." {
+-            let parent_data = self.inode_data(parent)?;
+             let grand_parent = parent_data.parent_inode;
+             let (attr, _) = self.do_getattr(ctx, grand_parent, None)?;
+             return Ok(Entry {
+@@ -1787,14 +1817,11 @@ impl PassthroughFs {
+                 entry_timeout: self.cfg.entry_timeout,
+             });
+         }
+-        let parent_data = self.inode_data(parent)?;
+         let child_path = child_path(parent_data.get_path().as_path(), name)?;
+ 
+-        // A child of a mount point needs a handle to learn its volume, and a symlink one to
+-        // read its target.
+-        if !parent_data.is_mount_point
+-            && let Some((info, stored)) = query_by_name(&child_path).map_err(win_err_to_linux)?
+-            && info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
++        // A symlink needs a handle to read its target.
++        if let Some((info, stored)) = query_by_name(&child_path).map_err(win_err_to_linux)?
++            && !is_symlink(info.FileAttributes)
+         {
+             return self.entry_from_info(
+                 ctx,
+@@ -1802,7 +1829,6 @@ impl PassthroughFs {
+                 &parent_data,
+                 &child_path,
+                 &info,
+-                parent_data.volume_serial,
+                 None,
+                 Stored::Known(stored.unwrap_or_default()),
+             );
+@@ -1837,20 +1863,12 @@ impl PassthroughFs {
+         known_override: Option<OverrideStat>,
+     ) -> io::Result<Entry> {
+         let file_info = get_file_info_by_handle(handle).map_err(win_err_to_linux)?;
+-        let volume_serial = if parent_data.is_mount_point {
+-            // Fail rather than guess: a wrong serial would let file indexes
+-            // from two volumes collide in the inode map.
+-            get_volume_serial_by_handle(handle).map_err(win_err_to_linux)?
+-        } else {
+-            parent_data.volume_serial
+-        };
+         self.entry_from_info(
+             ctx,
+             parent,
+             parent_data,
+             child_path,
+             &file_info,
+-            volume_serial,
+             Some(handle),
+             known_override.map_or(Stored::Unknown, Stored::Known),
+         )
+@@ -1865,10 +1883,10 @@ impl PassthroughFs {
+         parent_data: &InodeData,
+         child_path: &Path,
+         file_info: &FileInfo,
+-        volume_serial: u32,
+         handle: Option<HANDLE>,
+         stored: Stored,
+     ) -> io::Result<Entry> {
++        let volume_serial = parent_data.volume_serial;
+         let alt_key = InodeAltKey {
+             file_index: file_info.FileId as u64,
+             volume_serial,
+@@ -1901,9 +1919,7 @@ impl PassthroughFs {
+                         parent_inode: parent,
+                         file_index: file_info.FileId as u64,
+                         volume_serial,
+-                        is_mount_point: file_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT
+-                            != 0
+-                            && file_info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT,
++                        is_symlink: is_symlink(file_info.FileAttributes),
+                         path: RwLock::new(Arc::new(child_path.to_path_buf())),
+                         wide_path: RwLock::new(Arc::new(path_to_wide(child_path))),
+                         refcount: AtomicU64::new(1),
+@@ -2025,6 +2041,9 @@ impl PassthroughFs {
+ 
+         let is_dir = oflags.create_options & FILE_DIRECTORY_FILE != 0;
+ 
++        let data = self.inode_data(inode)?;
++        refuse_a_symlink(data.is_symlink).map_err(win_err_to_linux)?;
++
+         // Virtual addresses
+         // If it's a directory, generate a handle ID for the cache map
+         if is_dir {
+@@ -2036,7 +2055,6 @@ impl PassthroughFs {
+             return Ok((Some(handle_id), opts));
+         }
+ 
+-        let data = self.inode_data(inode)?;
+         let h = self.open_inode(&data, &oflags).map_err(win_err_to_linux)?;
+         if (linux_flags as i32 & LINUX_O_TRUNC) != 0
+             && let Err(e) = set_file_size_by_handle(h, 0)
+@@ -2125,6 +2143,7 @@ impl PassthroughFs {
+         }
+ 
+         let data = self.inode_data(inode)?;
++        refuse_a_symlink(data.is_symlink)?;
+         let flags = OpenFlags {
+             desired_access,
+             create_disposition: FILE_OPEN,
+@@ -2141,6 +2160,7 @@ impl PassthroughFs {
+         }
+ 
+         let inode_data = self.inode_data(inode)?;
++        refuse_a_symlink(inode_data.is_symlink).map_err(win_err_to_linux)?;
+ 
+         let dir_flags = OpenFlags {
+             desired_access: GENERIC_READ,
+@@ -2210,9 +2230,7 @@ impl PassthroughFs {
+ 
+                 if name_bytes != b"." && name_bytes != b".." {
+                     let attrs = entry.FileAttributes;
+-                    let d_type = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+-                        && entry.EaSize == IO_REPARSE_TAG_SYMLINK
+-                    {
++                    let d_type = if is_symlink(attrs) {
+                         DT_LNK
+                     } else if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                         DT_DIR
+@@ -2271,8 +2289,8 @@ impl FileSystem for PassthroughFs {
+                 parent_inode: fuse::ROOT_ID,
+                 file_index: file_info.FileId as u64,
+                 volume_serial: self.root_volume_serial,
+-                // openat() follows a mount point named as the shared root.
+-                is_mount_point: false,
++                // openat() opens what a junction or a symlink at the root names.
++                is_symlink: false,
+                 path: RwLock::new(Arc::new(root_path.clone())),
+                 wide_path: RwLock::new(Arc::new(path_to_wide(&root_path))),
+                 refcount: AtomicU64::new(2),
+@@ -2411,7 +2429,7 @@ impl FileSystem for PassthroughFs {
+             check_secctx(extensions.secctx.as_ref())?;
+         }
+ 
+-        let parent_data = self.inode_data(parent)?;
++        let parent_data = self.dir_data(parent)?;
+         let child_path = child_path(parent_data.get_path().as_path(), name)?;
+         let mut cleanup = CreatedEntry::pending(&child_path);
+         let parent_g = HandleGuard(
+@@ -2479,7 +2497,7 @@ impl FileSystem for PassthroughFs {
+     }
+ 
+     fn rmdir(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+-        let parent_data = self.inode_data(parent)?;
++        let parent_data = self.dir_data(parent)?;
+         let parent_g = HandleGuard(
+             self.open_inode(
+                 &parent_data,
+@@ -2616,6 +2634,12 @@ impl FileSystem for PassthroughFs {
+         let data = self.inode_data(inode)?;
+         let path = data.get_path();
+ 
++        // A truncate without a handle opens the link itself and would size it, where the Linux
++        // backend answers ELOOP. It is refused before anything below changes the link.
++        if valid.contains(SetattrValid::SIZE) {
++            refuse_a_symlink(data.is_symlink).map_err(win_err_to_linux)?;
++        }
++
+         let mut mode_writable: Option<bool> = None;
+         let mut known_override: Option<OverrideStat> = None;
+         match self.cfg.semantics {
+@@ -2857,7 +2881,7 @@ impl FileSystem for PassthroughFs {
+             check_secctx(extensions.secctx.as_ref())?;
+         }
+ 
+-        let parent_path = self.inode_path(parent)?;
++        let parent_path = self.dir_data(parent)?.get_path();
+         let link_path = child_path(parent_path.as_path(), name)?;
+ 
+         // The target is stored as the guest gave it: only the guest resolves it, through
+@@ -2893,7 +2917,7 @@ impl FileSystem for PassthroughFs {
+             check_secctx(extensions.secctx.as_ref())?;
+         }
+ 
+-        let parent_data = self.inode_data(parent)?;
++        let parent_data = self.dir_data(parent)?;
+         let child_path = child_path(parent_data.get_path().as_path(), name)?;
+         let mut cleanup = CreatedEntry::pending(&child_path);
+ 
+@@ -2967,7 +2991,7 @@ impl FileSystem for PassthroughFs {
+     // Linux does not care if the file itself is read-only; Linux unlink succeeds as long as the parent directory has write permissions
+     // This means that a Linux guest attempting to unlink a readonly file will fail with Access Denied, even if the parent directory is writable
+     fn unlink(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+-        let parent_data = self.inode_data(parent)?;
++        let parent_data = self.dir_data(parent)?;
+         let parent_g = HandleGuard(
+             self.open_inode(
+                 &parent_data,
+@@ -3007,8 +3031,8 @@ impl FileSystem for PassthroughFs {
+         newname: &CStr,
+         flags: u32,
+     ) -> io::Result<()> {
+-        let old_path = child_path(self.inode_path(olddir)?.as_path(), oldname)?;
+-        let new_path = child_path(self.inode_path(newdir)?.as_path(), newname)?;
++        let old_path = child_path(self.dir_data(olddir)?.get_path().as_path(), oldname)?;
++        let new_path = child_path(self.dir_data(newdir)?.get_path().as_path(), newname)?;
+ 
+         // RENAME_EXCHANGE (Swap two files)
+         if (flags as i32 & LINUX_RENAME_EXCHANGE) != 0 {
+@@ -3054,7 +3078,7 @@ impl FileSystem for PassthroughFs {
+         newname: &CStr,
+     ) -> io::Result<Entry> {
+         let existing = self.inode_path(inode)?;
+-        let new_path = child_path(self.inode_path(newparent)?.as_path(), newname)?;
++        let new_path = child_path(self.dir_data(newparent)?.get_path().as_path(), newname)?;
+ 
+         // Note: fs::hard_link wraps CreateHardLinkW. If the target already exists,
+         // it fails with an error that win_err_to_linux perfectly maps to EEXIST.
+@@ -3103,7 +3127,7 @@ impl FileSystem for PassthroughFs {
+             check_secctx(extensions.secctx.as_ref())?;
+         }
+ 
+-        let parent_data = self.inode_data(parent)?;
++        let parent_data = self.dir_data(parent)?;
+         let child_path = child_path(parent_data.get_path().as_path(), name)?;
+         let mut cleanup = CreatedEntry::pending(&child_path);
+ 
+@@ -3112,6 +3136,8 @@ impl FileSystem for PassthroughFs {
+         // The entry of a created file is built from this handle's metadata, and the
+         // metadata of a new one is written through it.
+         oflags.desired_access |= FILE_READ_ATTRIBUTES;
++        // An existing symlink is opened as itself, to be refused rather than followed.
++        oflags.create_options |= FILE_OPEN_REPARSE_POINT;
+         if linux_complete {
+             oflags.desired_access |= FILE_WRITE_EA;
+         }
+@@ -3138,8 +3164,12 @@ impl FileSystem for PassthroughFs {
+             cleanup.mark_created();
+         }
+ 
+-        if !created && (flags as i32 & LINUX_O_TRUNC) != 0 {
+-            set_file_size_by_handle(h, 0).map_err(win_err_to_linux)?;
++        if !created {
++            let info = get_file_info_by_handle(h).map_err(win_err_to_linux)?;
++            refuse_a_symlink(is_symlink(info.FileAttributes)).map_err(win_err_to_linux)?;
++            if (flags as i32 & LINUX_O_TRUNC) != 0 {
++                set_file_size_by_handle(h, 0).map_err(win_err_to_linux)?;
++            }
+         }
+ 
+         let entry = if created {
+@@ -3168,8 +3198,6 @@ impl FileSystem for PassthroughFs {
+                 Some((Some(ctx.uid), Some(ctx.gid), Some(file_mode))),
+             )?
+         } else {
+-            // An existing name may be a symlink, in which case `h` refers to
+-            // its target while the entry must describe the link itself.
+             let mut entry = self.do_lookup(&ctx, parent, name)?;
+             if linux_complete && (flags as i32 & LINUX_O_TRUNC) != 0 && kill_priv {
+                 let data = self.inode_data(entry.inode)?;
+@@ -3704,7 +3732,7 @@ mod tests {
+     use std::ffi::CString;
+     use std::io::{Read, Write};
+     use std::os::windows::fs::FileExt;
+-    use std::os::windows::fs::symlink_file;
++    use std::os::windows::fs::{symlink_dir, symlink_file};
+     use std::process;
+ 
+     use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+@@ -5421,4 +5449,346 @@ mod tests {
+             xattrs.len() - 1
+         );
+     }
++
++    fn eloop() -> io::Error {
++        io::Error::from_raw_os_error(linux_errno_raw(libc::ELOOP))
++    }
++
++    /// Open the symlink `name` in the shared directory for its contents, create its name over it,
++    /// truncate it, and reopen it for a request with no handle, then check each was refused and
++    /// left the link and `target`, the file it names or a file in the directory it names, as they
++    /// were.
++    fn a_symlink_is_not_opened(fs: &PassthroughFs, name: &CStr, target: &Path) {
++        let link = fs.lookup(CTX, fuse::ROOT_ID, name).unwrap().inode;
++        let (before, _) = fs.getattr(CTX, link, None).unwrap();
++
++        refused(
++            fs.open(CTX, link, false, libc::O_RDWR as u32),
++            eloop(),
++            "a symlink was opened for its contents",
++        );
++        for flags in [
++            libc::O_RDWR,
++            libc::O_RDWR | LINUX_O_TRUNC,
++            libc::O_RDWR | LINUX_O_TRUNC | LINUX_O_NOFOLLOW,
++        ] {
++            refused(
++                fs.create(
++                    CTX,
++                    fuse::ROOT_ID,
++                    name,
++                    0o644,
++                    false,
++                    flags as u32,
++                    0,
++                    Extensions::default(),
++                ),
++                eloop(),
++                &format!("a create with flags {flags:#o} opened a symlink"),
++            );
++        }
++        refused(
++            fs.create(
++                CTX,
++                fuse::ROOT_ID,
++                name,
++                0o644,
++                false,
++                (libc::O_RDWR | LINUX_O_EXCL) as u32,
++                0,
++                Extensions::default(),
++            ),
++            io::Error::from_raw_os_error(linux_errno_raw(libc::EEXIST)),
++            "an exclusive create over a symlink was not refused as an existing name",
++        );
++        let mut truncate: stat64 = unsafe { mem::zeroed() };
++        truncate.st_size = 0;
++        truncate.st_mode = S_IFLNK as u32 | 0o4755;
++        refused(
++            fs.setattr(
++                CTX,
++                link,
++                truncate,
++                None,
++                SetattrValid::SIZE | SetattrValid::MODE,
++            ),
++            eloop(),
++            "a symlink was truncated",
++        );
++        refused(
++            fs.lseek(CTX, link, 0, 0, libc::SEEK_END as u32),
++            eloop(),
++            "a symlink was reopened for a request with no handle",
++        );
++
++        let (after, _) = fs.getattr(CTX, link, None).unwrap();
++        assert_eq!(
++            (after.st_mode, after.st_uid, after.st_gid, after.st_size),
++            (before.st_mode, before.st_uid, before.st_gid, before.st_size)
++        );
++        assert_eq!(fs::read(target).unwrap(), b"shared");
++    }
++
++    #[test]
++    fn a_symlink_the_guest_made_is_not_opened_for_its_contents() {
++        let share = Share::new("symlink-open");
++        let fs = share.served();
++        fs.symlink(
++            CTX,
++            c"sub/inside.txt",
++            fuse::ROOT_ID,
++            c"link",
++            Extensions::default(),
++        )
++        .unwrap();
++
++        a_symlink_is_not_opened(&fs, c"link", &share.root.join("sub").join("inside.txt"));
++    }
++
++    #[test]
++    fn a_symlink_the_host_made_is_not_opened_for_its_contents() {
++        let share = Share::new("host-symlink-open");
++        if !nt_symlink("sub\\inside.txt", &share.root.join("link")) {
++            return;
++        }
++        let fs = share.served();
++
++        a_symlink_is_not_opened(&fs, c"link", &share.root.join("sub").join("inside.txt"));
++    }
++
++    /// Make an NT symlink at `link` naming the directory `target`, as `mklink /D` does. Making
++    /// one needs SeCreateSymbolicLinkPrivilege, so this reports false without it.
++    fn nt_directory_symlink(target: &str, link: &Path) -> bool {
++        match symlink_dir(target, link) {
++            Ok(()) => true,
++            Err(e) => {
++                assert_eq!(e.raw_os_error(), Some(ERROR_PRIVILEGE_NOT_HELD as i32));
++                eprintln!("skipped: making an NT symlink needs SeCreateSymbolicLinkPrivilege");
++                false
++            }
++        }
++    }
++
++    /// Open the symlink `link`, which names a directory, as a directory, and list it with a
++    /// handle `opendir` never gave, then check both were refused.
++    fn a_symlink_is_not_listed(fs: &PassthroughFs, link: Inode) {
++        refused(
++            fs.opendir(CTX, link, 0),
++            eloop(),
++            "a symlink was opened as a directory",
++        );
++        let mut listed = Vec::new();
++        refused(
++            fs.readdir(CTX, link, (1 << 63) | 1, 4096, 0, |entry| {
++                listed.push(entry.name.to_vec());
++                Ok(1)
++            }),
++            eloop(),
++            "a symlink was listed",
++        );
++        assert!(listed.is_empty());
++    }
++
++    #[test]
++    fn a_symlink_the_guest_made_is_not_listed() {
++        let share = Share::new("symlink-list");
++        let fs = share.served();
++        let link = fs
++            .symlink(CTX, c"sub", fuse::ROOT_ID, c"link", Extensions::default())
++            .unwrap()
++            .inode;
++
++        a_symlink_is_not_listed(&fs, link);
++    }
++
++    #[test]
++    fn a_symlink_the_host_made_is_not_listed() {
++        let share = Share::new("host-symlink-list");
++        if !nt_directory_symlink("sub", &share.root.join("link")) {
++            return;
++        }
++        let fs = share.served();
++        let link = fs.lookup(CTX, fuse::ROOT_ID, c"link").unwrap().inode;
++
++        a_symlink_is_not_listed(&fs, link);
++    }
++
++    /// Send each request that names a directory to look a name up, make, remove or link in
++    /// with the symlink `link`, which names `sub`, as that directory, then check each was
++    /// refused with ENOTDIR and left `sub` and the shared directory as they were.
++    fn a_symlink_is_not_a_directory_to_name_in(share: &Share, fs: &PassthroughFs, link: Inode) {
++        let sub = share.root.join("sub");
++        fs::create_dir(sub.join("deeper")).unwrap();
++        fs::write(share.root.join("loose.txt"), b"loose").unwrap();
++        let file = inside(fs);
++        let what = "a symlink was taken as a directory";
++
++        refused(fs.lookup(CTX, link, c"inside.txt"), enotdir(), what);
++        refused(fs.lookup(CTX, link, c"."), enotdir(), what);
++        for (name, flags) in [
++            (c"inside.txt", libc::O_RDWR | LINUX_O_TRUNC),
++            (c"made", libc::O_RDWR),
++        ] {
++            refused(
++                fs.create(
++                    CTX,
++                    link,
++                    name,
++                    0o644,
++                    false,
++                    flags as u32,
++                    0,
++                    Extensions::default(),
++                ),
++                enotdir(),
++                what,
++            );
++        }
++        refused(
++            fs.mknod(
++                CTX,
++                link,
++                c"made",
++                S_IFREG as u32 | 0o644,
++                0,
++                0,
++                Extensions::default(),
++            ),
++            enotdir(),
++            what,
++        );
++        refused(
++            fs.mkdir(CTX, link, c"made", 0o755, 0, Extensions::default()),
++            enotdir(),
++            what,
++        );
++        refused(
++            fs.symlink(CTX, c"inside.txt", link, c"made", Extensions::default()),
++            enotdir(),
++            what,
++        );
++        refused(fs.link(CTX, file, link, c"made"), enotdir(), what);
++        refused(
++            fs.rename(CTX, fuse::ROOT_ID, c"loose.txt", link, c"made", 0),
++            enotdir(),
++            what,
++        );
++        refused(
++            fs.rename(CTX, link, c"inside.txt", fuse::ROOT_ID, c"taken", 0),
++            enotdir(),
++            what,
++        );
++        refused(fs.unlink(CTX, link, c"inside.txt"), enotdir(), what);
++        refused(fs.rmdir(CTX, link, c"deeper"), enotdir(), what);
++
++        let mut names: Vec<_> = fs::read_dir(&sub)
++            .unwrap()
++            .map(|entry| entry.unwrap().file_name())
++            .collect();
++        names.sort();
++        assert_eq!(names, ["deeper", "inside.txt"]);
++        assert_eq!(fs::read(sub.join("inside.txt")).unwrap(), b"shared");
++        assert_eq!(fs::read(share.root.join("loose.txt")).unwrap(), b"loose");
++    }
++
++    #[test]
++    fn a_symlink_the_guest_made_is_not_a_directory_to_name_in() {
++        let share = Share::new("symlink-parent-dir");
++        let fs = share.served();
++        let link = fs
++            .symlink(CTX, c"sub", fuse::ROOT_ID, c"link", Extensions::default())
++            .unwrap()
++            .inode;
++
++        a_symlink_is_not_a_directory_to_name_in(&share, &fs, link);
++    }
++
++    #[test]
++    fn a_symlink_the_host_made_is_not_a_directory_to_name_in() {
++        let share = Share::new("host-symlink-parent-dir");
++        if !nt_directory_symlink("sub", &share.root.join("link")) {
++            return;
++        }
++        let fs = share.served();
++        let link = fs.lookup(CTX, fuse::ROOT_ID, c"link").unwrap().inode;
++
++        a_symlink_is_not_a_directory_to_name_in(&share, &fs, link);
++    }
++
++    /// Make a junction at `link` naming the directory `target`, as `mklink /J` does.
++    fn junction(target: &Path, link: &Path) {
++        let made = process::Command::new("cmd")
++            .args(["/C", "mklink", "/J"])
++            .arg(link)
++            .arg(target)
++            .output()
++            .unwrap();
++        assert!(made.status.success(), "mklink /J failed: {made:?}");
++    }
++
++    #[test]
++    fn a_junction_and_a_symlink_the_guest_made_are_symlinks_in_a_lookup_and_a_listing() {
++        let share = Share::new("junction-kind");
++        junction(&share.root.join("sub"), &share.root.join("junction"));
++        let fs = share.served();
++        fs.symlink(
++            CTX,
++            c"sub",
++            fuse::ROOT_ID,
++            c"symlink",
++            Extensions::default(),
++        )
++        .unwrap();
++
++        let junction = fs.lookup(CTX, fuse::ROOT_ID, c"junction").unwrap();
++        assert_eq!(junction.attr.st_mode & libc::S_IFMT as u32, S_IFLNK as u32);
++        assert!(fs.readlink(CTX, junction.inode).unwrap().ends_with(b"/sub"));
++        let (root, _) = fs.opendir(CTX, fuse::ROOT_ID, 0).unwrap();
++        let mut listed = Vec::new();
++        fs.readdir(CTX, fuse::ROOT_ID, root.unwrap(), 4096, 0, |entry| {
++            listed.push((entry.name.to_vec(), entry.type_));
++            Ok(1)
++        })
++        .unwrap();
++        listed.sort();
++        assert_eq!(
++            listed,
++            [
++                (b".".to_vec(), DT_DIR),
++                (b"..".to_vec(), DT_DIR),
++                (b"junction".to_vec(), DT_LNK),
++                (b"sub".to_vec(), DT_DIR),
++                (b"symlink".to_vec(), DT_LNK),
++            ]
++        );
++    }
++
++    #[test]
++    fn a_junction_is_not_opened() {
++        let share = Share::new("junction-open");
++        junction(&share.root.join("sub"), &share.root.join("link"));
++        let fs = share.served();
++
++        a_symlink_is_not_opened(&fs, c"link", &share.root.join("sub").join("inside.txt"));
++    }
++
++    #[test]
++    fn a_junction_is_not_listed() {
++        let share = Share::new("junction-list");
++        junction(&share.root.join("sub"), &share.root.join("link"));
++        let fs = share.served();
++        let link = fs.lookup(CTX, fuse::ROOT_ID, c"link").unwrap().inode;
++
++        a_symlink_is_not_listed(&fs, link);
++    }
++
++    #[test]
++    fn a_junction_is_not_a_directory_to_name_in() {
++        let share = Share::new("junction-parent-dir");
++        junction(&share.root.join("sub"), &share.root.join("link"));
++        let fs = share.served();
++        let link = fs.lookup(CTX, fuse::ROOT_ID, c"link").unwrap().inode;
++
++        a_symlink_is_not_a_directory_to_name_in(&share, &fs, link);
++    }
+ }

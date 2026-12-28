@@ -225,7 +225,7 @@ let client = Client::connect(
   - **主机：** <img src="https://cdn.simpleicons.org/linux/000000/ffffff" width="16"/> Linux · <img src="https://cdn.simpleicons.org/apple/000000/ffffff" width="16"/> macOS · <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/windows11/windows11-original.svg" width="16"/> Windows
 - **把智能体作为应用发布：** 基于 virtx 构建应用并分发给用户，每位用户都有自己的沙箱，也无需运维后端。详见[构建应用](https://virtx.sh/docs/tutorials/app-client/)。
 - **几乎不用配置：** 装好包就能直接跑，不需要 Docker，也不用另外跑守护进程。
-- **适用于任何智能体框架：** 沙箱和其他工具一样，任何框架或编码智能体都能调用。开源智能体 SDK [Ailoy](https://github.com/brekkylab/ailoy) 就是其中之一。
+- **适用于任何智能体框架：** 沙箱和其他工具一样，任何框架或编码智能体都能调用。开源智能体 SDK [Ailoy](https://ailoy.co/agent-sdk/) 就是其中之一。
 
 ## 环境要求
 
@@ -291,7 +291,7 @@ virtx 采用客户端-服务器模型。你的代码作为客户端，告诉 vir
 
 可写层用来积累沙箱做出的改动。每个沙箱都有自己专属的可写层，一开始是空的，沙箱删除时也随之删除。
 
-如果沙箱需要根文件系统以外的存储空间，就用**卷**。和可写层不同，卷是挂载到某个路径上的，可以读写，也可以只读，还能同时挂载到多个沙箱。沙箱删除后卷依然保留，而且不需要沙箱，也能直接在代码里读写卷中的文件。Notion、Google Drive、OneDrive 这类远程存储也可以以只读方式挂载到卷里，在沙箱看来它们就是普通文件。
+如果沙箱需要根文件系统以外的存储空间，就用**卷**。和可写层不同，卷是挂载到某个路径上的，可以读写，也可以只读，还能同时挂载到多个沙箱。沙箱删除后卷依然保留，而且不需要沙箱，也能直接在代码里读写卷中的文件。Notion、Google Drive、OneDrive 这类远程来源也可以以只读方式添加到卷里，在沙箱看来它们就是普通文件。
 
 ## 文档
 

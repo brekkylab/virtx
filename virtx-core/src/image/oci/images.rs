@@ -336,4 +336,91 @@ mod tests {
         );
         client.close().await;
     }
+
+    #[tokio::test]
+    async fn a_reference_with_a_registry_port_reaches_the_registry_by_its_path() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let router = Router::new()
+            .route(
+                "/images/oci/v2/_catalog",
+                get(|| async { Json(json!({"repositories": ["127.0.0.1:9/qa/alpine"]})) }),
+            )
+            .route(
+                "/images/oci/v2/127.0.0.1:9/qa/alpine/tags/list",
+                get(|| async { Json(json!({"tags": ["3.20"]})) }),
+            )
+            .route(
+                "/images/oci/v2/127.0.0.1:9/qa/alpine/manifests/3.20",
+                head(|| async {
+                    [
+                        (
+                            header::CONTENT_TYPE.as_str(),
+                            "application/vnd.oci.image.manifest.v1+json",
+                        ),
+                        ("docker-content-digest", "sha256:aa"),
+                    ]
+                    .into_response()
+                }),
+            )
+            .fallback(move |request: Request| {
+                let log = Arc::clone(&log);
+                async move {
+                    log.lock().unwrap().push(format!(
+                        "{} {}",
+                        request.method(),
+                        request.uri().path()
+                    ));
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(
+                            json!({"errors": [{"code": "MANIFEST_UNKNOWN", "message": "unknown"}]}),
+                        ),
+                    )
+                }
+            });
+        let client = crate::Client::over(http_over_x::Client::embed(router));
+        let listed = list(&client).await.unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|image| (image.reference.as_str(), image.digest.as_str()))
+                .collect::<Vec<_>>(),
+            [("127.0.0.1:9/qa/alpine:3.20", "sha256:aa")]
+        );
+        assert_eq!(
+            untag(&client, "localhost:5000/name:tag")
+                .await
+                .unwrap_err()
+                .status(),
+            Some(404)
+        );
+        assert_eq!(
+            remove(&client, "localhost:5000/name:tag")
+                .await
+                .unwrap_err()
+                .status(),
+            Some(404)
+        );
+        assert_eq!(
+            tag(
+                &client,
+                "localhost:5000/name:tag",
+                "127.0.0.1:9/qa/alpine:3.20"
+            )
+            .await
+            .unwrap_err()
+            .status(),
+            Some(404)
+        );
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [
+                "DELETE /images/oci/v2/localhost:5000/name/manifests/tag",
+                "HEAD /images/oci/v2/localhost:5000/name/manifests/tag",
+                "GET /images/oci/v2/localhost:5000/name/manifests/tag",
+            ]
+        );
+        client.close().await;
+    }
 }

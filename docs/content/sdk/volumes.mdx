@@ -1,6 +1,6 @@
 ---
 title: "Volumes"
-description: "Reference for volumes, which keep files across sandboxes, and the remote stores mounted in them."
+description: "Reference for volumes, which keep files across sandboxes, and the remote sources in them."
 ---
 
 import { Tabs, TabItem } from "@astrojs/starlight/components";
@@ -12,9 +12,9 @@ See [Mounting volumes](/docs/tutorials/mounting-volumes/).
 | --- | --- |
 | [`create_volume`](#create_volume) | Makes an empty volume. |
 | [`list_volume`](#list_volume) | The server's volumes, or the one named `name`. |
-| [`mount`](#mount) | Mounts a remote store at `path` in it, read-only: a Notion integration's pages, a Google Drive or a OneDrive. |
-| [`mounts`](#mounts) | The mounts in it, without their credentials. |
-| [`unmount`](#unmount) | Takes a mount away, leaving its store as it is. |
+| [`add_source`](#add_source) | Adds a remote source at `path` in it, read-only: a Notion integration's pages, a Google Drive or a OneDrive. |
+| [`sources`](#sources) | The sources in it, without their credentials. |
+| [`remove_source`](#remove_source) | Takes a source away, leaving what it reaches as it is. |
 | [`remove`](#remove) | Deletes it and everything in it. |
 
 ## `create_volume`
@@ -76,85 +76,85 @@ pub fn get_volume(&self, name: impl AsRef<str>) -> Call<Volume>
 </TabItem>
 </Tabs>
 
-## `mount`
+## `add_source`
 
-Mounts a remote store at `path` in it, read-only: a Notion integration's pages, a Google Drive or a OneDrive.
+Adds a remote source at `path` in it, read-only: a Notion integration's pages, a Google Drive or a OneDrive.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
 ```python
-async def mount(path: str, source: NotionSource | GdriveSource | OnedriveSource) -> VolumeMountListOutputItem
+async def add_source(path: str, source: NotionSource | GdriveSource | OnedriveSource) -> VolumeSource
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
 ```ts
-mount(path: string, source: MountSource): Promise<VolumeMountListOutputItem>
+addSource(path: string, source: RemoteSource): Promise<VolumeSource>
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-pub fn mount(&self, path: impl AsRef<str>, source: MountSource) -> Call<VolumeMountListOutputItem>
+pub fn add_source(&self, path: impl AsRef<str>, source: RemoteSource) -> Call<VolumeSource>
 ```
 
 </TabItem>
 </Tabs>
 
-## `mounts`
+## `sources`
 
-The mounts in it, without their credentials.
+The sources in it, without their credentials.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
 ```python
-async def mounts() -> list[VolumeMountListOutputItem]
+async def sources() -> list[VolumeSource]
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
 ```ts
-mounts(): Promise<VolumeMountListOutputItem[]>
+sources(): Promise<VolumeSource[]>
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-pub fn mounts(&self) -> Call<Vec<VolumeMountListOutputItem>>
+pub fn sources(&self) -> Call<Vec<VolumeSource>>
 ```
 
 </TabItem>
 </Tabs>
 
-## `unmount`
+## `remove_source`
 
-Takes a mount away, leaving its store as it is.
+Takes a source away, leaving what it reaches as it is.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
 ```python
-async def unmount(path: str) -> None
+async def remove_source(path: str) -> None
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
 ```ts
-unmount(path: string): Promise<void>
+removeSource(path: string): Promise<void>
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
-pub fn unmount(&self, path: impl AsRef<str>) -> Call<()>
+pub fn remove_source(&self, path: impl AsRef<str>) -> Call<()>
 ```
 
 </TabItem>
@@ -196,10 +196,10 @@ A call that fails raises a [`VirtxError`](/docs/sdk/errors/) in Python, throws o
 | --- | --- | --- |
 | `409`, `exists` | `create_volume` | Another volume has that name. |
 | `404`, `not_found` | Any call naming a volume | No volume has that name. Check it against `list_volume`. |
-| `409`, `exists` | `mount` | A store is already mounted at that path. `unmount` it first, or use another path. |
-| `400`, `invalid`, `… would be inside or over the mount at …` | `mount` | A mount inside or over another one, or at the volume's root. Mount each store in its own subdirectory. |
-| `400`, `invalid`, `making the mount's store: …` | `mount` | The store couldn't be made from what was given, such as malformed credentials. `mount` doesn't contact the store, so a wrong key isn't caught here: it fails later, when something in the mount is read. |
-| `403` | `remove_file`, `rename_file`, `copy_file` | The path is or holds a mount, or a copy lands on one. `unmount` it first. |
+| `409`, `exists` | `add_source` | A source is already at that path. `remove_source` it first, or use another path. |
+| `400`, `invalid`, `… would be inside or over the source at …` | `add_source` | A source inside or over another one, or at the volume's root. Add each source in its own subdirectory. |
+| `400`, `invalid`, `making the source's store: …` | `add_source` | The store couldn't be made from what was given, such as malformed credentials. `add_source` doesn't contact the store, so a wrong key isn't caught here: it fails later, when something in the source is read. |
+| `403` | `remove_file`, `rename_file`, `copy_file` | The path is or holds a source, or a copy lands on one. `remove_source` it first. |
 | `400`, `invalid`, `… another volume is there` | `create_sandbox` with `volumes` | Two volumes are mounted at one path. Give each its own path. |
 | `409`, `in_use` | `remove` | A sandbox still mounts the volume. Remove that sandbox first. |
 

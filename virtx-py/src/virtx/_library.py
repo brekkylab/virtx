@@ -24,7 +24,7 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 OK, ERROR, PENDING, END = 0, -1, 1, 2
 
@@ -215,9 +215,9 @@ _SIGNATURES: dict[str, tuple[list[Any], Any]] = {
     "virtx_client_create_volume": _WITH_ARGS,
     "virtx_client_get_volume": _WITH_ARGS,
     "virtx_client_remove_volume": _WITH_ARGS,
-    "virtx_client_list_volume_mount": _WITH_ARGS,
-    "virtx_client_create_volume_mount": _WITH_ARGS,
-    "virtx_client_remove_volume_mount": _WITH_ARGS,
+    "virtx_client_list_volume_source": _WITH_ARGS,
+    "virtx_client_create_volume_source": _WITH_ARGS,
+    "virtx_client_remove_volume_source": _WITH_ARGS,
     "virtx_client_stat_file": _WITH_ARGS,
     "virtx_client_read_dir": _WITH_ARGS,
     "virtx_client_file_exists": _WITH_ARGS,
@@ -270,6 +270,10 @@ _SIGNATURES: dict[str, tuple[list[Any], Any]] = {
 
 class Library:
     """The functions of ``virtx.h``, found in the library at ``path``."""
+
+    if TYPE_CHECKING:
+        # __init__ uses setattr to attach each C function named in _SIGNATURES.
+        def __getattr__(self, name: str) -> Any: ...
 
     def __init__(self, path: str) -> None:
         self.path = path

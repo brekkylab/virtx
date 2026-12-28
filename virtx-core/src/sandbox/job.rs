@@ -1,7 +1,9 @@
 //! Sandbox jobs: a process run in a sandbox, what starting one takes, and the entries of its
 //! log.
 
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 /// A sandbox job, as the server answers it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +22,13 @@ pub struct SandboxJob {
 
     /// Whether its process runs still.
     pub running: bool,
+
+    /// When its process started, as an RFC 3339 time in UTC.
+    pub started_at: String,
+
+    /// Once it has ended, when, as an RFC 3339 time in UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
 
     /// Once it has ended, its exit status; `128 + signal` for one a signal ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,16 +61,70 @@ pub struct SandboxExecArgs {
     /// Milliseconds before it is killed, with no grace period. Without it, no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+
+    /// Variables set for the process on top of the guest's environment, each name to its value:
+    /// one the guest has already is overridden. A name that is empty or holds `=` or NUL, and a
+    /// value that holds NUL, are refused.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "variables"
+    )]
+    pub env: BTreeMap<String, String>,
+
+    /// The process's working directory, made first where it is not there. The guest's default
+    /// when unset; an empty one, or one that holds NUL, is refused.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "directory"
+    )]
+    pub cwd: Option<String>,
+}
+
+/// An exec's `env`, each name and value one a process's environment can hold.
+fn variables<'de, D: Deserializer<'de>>(to: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let env = BTreeMap::<String, String>::deserialize(to)?;
+    let unheld = env.iter().find_map(|(name, value)| {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            Some(format!("the name {name:?}"))
+        } else {
+            value
+                .contains('\0')
+                .then(|| format!("NUL in {name:?}'s value"))
+        }
+    });
+    match unheld {
+        Some(unheld) => Err(de::Error::custom(format_args!(
+            "an object of variables' names to their values, each name not empty and without `=` \
+             or NUL and each value without NUL, not with {unheld}"
+        ))),
+        None => Ok(env),
+    }
+}
+
+/// An exec's `cwd`, a path a process can be started in.
+fn directory<'de, D: Deserializer<'de>>(to: D) -> Result<Option<String>, D::Error> {
+    let cwd = Option::<String>::deserialize(to)?;
+    match cwd.as_deref() {
+        Some(dir) if dir.is_empty() || dir.contains('\0') => Err(de::Error::custom(
+            "a directory's path, not empty and without NUL",
+        )),
+        _ => Ok(cwd),
+    }
 }
 
 impl SandboxExecArgs {
-    /// `cmd`, with an empty stdin and no limit; [`stdin`](Self::stdin) and
-    /// [`timeout_ms`](Self::timeout_ms) chain after it.
+    /// `cmd`, with an empty stdin, no limit, the guest's own environment and working directory;
+    /// [`stdin`](Self::stdin), [`timeout_ms`](Self::timeout_ms), [`env`](Self::env) and
+    /// [`cwd`](Self::cwd) chain after it.
     pub fn new(cmd: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             cmd: cmd.into_iter().map(Into::into).collect(),
             stdin: false,
             timeout_ms: None,
+            env: BTreeMap::new(),
+            cwd: None,
         }
     }
 
@@ -74,6 +137,18 @@ impl SandboxExecArgs {
     /// Kill it after `ms` milliseconds.
     pub fn timeout_ms(mut self, ms: u64) -> Self {
         self.timeout_ms = Some(ms);
+        self
+    }
+
+    /// Set `name` to `value` for the process, beside the variables set before.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(name.into(), value.into());
+        self
+    }
+
+    /// Run it in `dir`, made first where it is not there.
+    pub fn cwd(mut self, dir: impl Into<String>) -> Self {
+        self.cwd = Some(dir.into());
         self
     }
 }
@@ -221,6 +296,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_exec_s_env_is_an_object_of_names_and_cwd_a_path_each_left_out_unset() {
+        let args = SandboxExecArgs::new(["env"])
+            .env("A", "1")
+            .env("B", "two words")
+            .cwd("/work");
+        let value = json!({"cmd": ["env"], "env": {"A": "1", "B": "two words"}, "cwd": "/work"});
+        assert_eq!(serde_json::to_value(&args).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<SandboxExecArgs>(value).unwrap(),
+            args
+        );
+        let bare = SandboxExecArgs::new(["env"]);
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap(),
+            json!({"cmd": ["env"]})
+        );
+    }
+
+    #[test]
+    fn an_env_or_a_cwd_no_process_can_be_given_is_refused() {
+        let refused = |value| serde_json::from_value::<SandboxExecArgs>(value).unwrap_err();
+        for name in ["", "A=B", "A\0"] {
+            let said = refused(json!({"cmd": ["env"], "env": {name: "1"}})).to_string();
+            assert!(said.contains(&format!("the name {name:?}")), "{said}");
+        }
+        let said = refused(json!({"cmd": ["env"], "env": {"A": "a\0b"}})).to_string();
+        assert!(said.contains(r#"NUL in "A"'s value"#), "{said}");
+        for cwd in ["", "/a\0b"] {
+            let said = refused(json!({"cmd": ["pwd"], "cwd": cwd})).to_string();
+            assert!(said.contains("a directory's path"), "{cwd:?}: {said}");
+        }
+        let unset = json!({"cmd": ["pwd"], "cwd": null});
+        let unset = serde_json::from_value::<SandboxExecArgs>(unset).unwrap();
+        assert_eq!(unset.cwd, None);
+    }
+
+    #[test]
     fn an_entry_is_an_object_of_one_member() {
         let cases = [
             (
@@ -292,6 +404,8 @@ mod tests {
             "pid": 7,
             "cmd": ["true"],
             "running": false,
+            "started_at": "2026-12-10T05:00:00.000Z",
+            "ended_at": "2026-12-10T05:00:01.000Z",
             "code": 0,
             "cell": "c1",
         });
@@ -313,6 +427,8 @@ mod tests {
             pid: 7,
             cmd: vec!["sleep".into(), "9".into()],
             running: false,
+            started_at: "2026-12-10T05:00:00.000Z".into(),
+            ended_at: Some("2026-12-10T05:00:09.000Z".into()),
             code: Some(137),
             reason: None,
         };
@@ -322,6 +438,8 @@ mod tests {
             "pid": 7,
             "cmd": ["sleep", "9"],
             "running": false,
+            "started_at": "2026-12-10T05:00:00.000Z",
+            "ended_at": "2026-12-10T05:00:09.000Z",
             "code": 137,
         });
         assert_eq!(serde_json::to_value(&job).unwrap(), value);
@@ -398,7 +516,14 @@ mod tests {
 
     #[test]
     fn an_exec_read_with_its_log_is_its_job_then_its_entries() {
-        let job = json!({"id": "j", "kind": "exec", "pid": 1, "cmd": ["x"], "running": true});
+        let job = json!({
+            "id": "j",
+            "kind": "exec",
+            "pid": 1,
+            "cmd": ["x"],
+            "running": true,
+            "started_at": "2026-12-10T05:00:00.000Z",
+        });
         let item: SandboxExecItem = serde_json::from_value(json!({"job": job})).unwrap();
         assert!(matches!(&item, SandboxExecItem::Job(job) if job.id == "j"));
         assert_eq!(serde_json::to_value(&item).unwrap(), json!({"job": job}));

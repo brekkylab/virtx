@@ -15,9 +15,10 @@ For a browser that runs in the sandbox itself, see [Driving a browser](/docs/gui
 ## Hand over your browser
 
 In Chrome, open `chrome://inspect/#remote-debugging` and allow remote debugging for this browser instance.
-Chrome then listens at `127.0.0.1:9222`, and asks you in a dialog to allow each connection a program makes to it.
+Chrome then listens on `127.0.0.1`, and asks you in a dialog to allow each connection a program makes to it.
+Its port is the one it listened at last time, or 9222 if there was none, and a free one when that port is taken.
 
-It answers no HTTP request there, such as `/json/version`: a program connects to the browser's WebSocket, whose port and path Chrome writes to `DevToolsActivePort` in its profile's directory:
+It answers HTTP requests there, such as `/json/version`, with `404`: a program connects to the browser's WebSocket, whose port and path Chrome writes to `DevToolsActivePort` in its user data directory, the folder that holds its profiles:
 
 - macOS: `~/Library/Application Support/Google/Chrome/DevToolsActivePort`
 - Linux: `~/.config/google-chrome/DevToolsActivePort`
@@ -52,7 +53,11 @@ with sync_playwright() as p:
     page = browser.contexts[0].new_page()
     page.goto("https://github.com/pulls/reviews")
     links = page.locator('a[data-hovercard-type="pull_request"]')
-    links.first.wait_for()
+    try:
+        links.first.wait_for(timeout=10000)
+    except TimeoutError:
+        print("No pull requests are waiting for your review.")
+        sys.exit()
     pulls = [(link.inner_text(), link.get_attribute("href")) for link in links.all()]
 
     queue = []
@@ -106,7 +111,11 @@ with sync_playwright() as p:
     page = browser.contexts[0].new_page()
     page.goto("https://github.com/pulls/reviews")
     links = page.locator('a[data-hovercard-type="pull_request"]')
-    links.first.wait_for()
+    try:
+        links.first.wait_for(timeout=10000)
+    except TimeoutError:
+        print("No pull requests are waiting for your review.")
+        sys.exit()
     pulls = [(link.inner_text(), link.get_attribute("href")) for link in links.all()]
 
     queue = []
@@ -159,7 +168,11 @@ with sync_playwright() as p:
     page = browser.contexts[0].new_page()
     page.goto("https://github.com/pulls/reviews")
     links = page.locator('a[data-hovercard-type="pull_request"]')
-    links.first.wait_for()
+    try:
+        links.first.wait_for(timeout=10000)
+    except TimeoutError:
+        print("No pull requests are waiting for your review.")
+        sys.exit()
     pulls = [(link.inner_text(), link.get_attribute("href")) for link in links.all()]
 
     queue = []
@@ -207,6 +220,7 @@ drop(forwarder);
 </Tabs>
 
 Chrome asks you to allow the connection; once you do, a new tab opens in your window at the pull requests waiting for your review, goes to each in turn to read how much it changes and whether its checks pass, printing each as it goes, and the script ends with them smallest first.
+With none waiting for your review, the agent says so after ten seconds and ends.
 Python's `-u` has the agent's lines printed as it prints them, rather than when it ends.
 
 The script on the left and your window on the right, at twice the speed:

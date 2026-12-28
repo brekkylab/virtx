@@ -225,7 +225,7 @@ let client = Client::connect(
   - **Hosts:** <img src="https://cdn.simpleicons.org/linux/000000/ffffff" width="16"/> Linux · <img src="https://cdn.simpleicons.org/apple/000000/ffffff" width="16"/> macOS · <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/windows11/windows11-original.svg" width="16"/> Windows
 - **Ship your agent as an app:** build an app on virtx and give it to your users, and each of them gets a sandbox of their own, with no backend to run. See [building an app](https://virtx.sh/docs/tutorials/app-client/).
 - **Minimal setup:** install the package and you are ready to run, with no Docker and no daemon to set up.
-- **Works with any agent framework:** a sandbox is a tool like any other, so any framework or coding agent can drive it. [Ailoy](https://github.com/brekkylab/ailoy), an open-source agent SDK, is one that does.
+- **Works with any agent framework:** a sandbox is a tool like any other, so any framework or coding agent can drive it. [Ailoy](https://ailoy.co/agent-sdk/), an open-source agent SDK, is one that does.
 
 ## Requirements
 
@@ -304,7 +304,7 @@ Each sandbox has its own, which starts empty and goes when the sandbox is remove
 When a sandbox needs storage apart from its root filesystem, use a **volume**.
 Unlike the writable layer, a volume is mounted at a path, read-write or read-only, and can be mounted into several sandboxes at once.
 It stays when they are removed, and its files can be read and written from your code without a sandbox at all.
-Remote stores such as Notion, Google Drive and OneDrive can be mounted inside a volume too, read-only, so a sandbox sees them as files.
+Remote sources such as Notion, Google Drive and OneDrive can be added inside a volume too, read-only, so a sandbox sees them as files.
 
 ## Documentation
 

@@ -4,7 +4,7 @@ Title: one sentence saying what virtx does once this is merged, with no issue nu
 
 ## Problem
 
-<!-- What was wrong or missing, as a user of the crate or a binding meets it. -->
+<!-- What was wrong or missing, as a user of a package or a server meets it. -->
 
 ## Cause
 
@@ -12,20 +12,20 @@ Title: one sentence saying what virtx does once this is merged, with no issue nu
 
 ## Fix
 
-<!-- What virtx does now, and the shape of the change: the crate, then each binding it reaches. -->
+<!-- What virtx does now, and the shape of the change: `virtx-core` first, then each package it reaches. -->
 
 ## Result
 
-<!-- What a user sees after this, including anything that moved in a binding, a README or the example. -->
+<!-- What a user sees after this, including anything that moved in a package, a README or an example. -->
 
 ## Verification
 
-<!-- Fill in the lines below rather than summarizing them. The endpoint tests skip without their service, so say which ran: a green run with them skipped covers less than the suite. AGENTS.md lists the commands. -->
+<!-- Fill in the lines below rather than summarizing them. `cargo xtask test` skips the suites that need the servers until they can be built, so say which ran: a green run with them skipped covers less than every suite. AGENTS.md lists the commands. -->
 
-- **Rust** — `cargo clippy --workspace -- -D warnings && cargo test`, with `--ignored` and features:
-- **Python** — `uv run pytest` in `bindings/python`:
-- **Node** — `npm test` in `bindings/node`:
+- **Rust** — `cargo xtask check`, and `cargo xtask test` or the suites the change touches, such as `cargo xtask test -p virtx-core`:
+- **Python** — `uv run pytest` in `virtx-py`:
+- **Node** — `npm test` in `virtx-node`:
 
 - [ ] A test fails without this change
-- [ ] A behaviour the crate gained is reachable from both bindings, or this PR says which binding it is for
+- [ ] A behaviour `virtx-core` gained is reachable from every package, or this PR says which package it is for
 - [ ] Comments state what the code does now, not the history of the change

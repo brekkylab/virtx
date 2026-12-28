@@ -1,4 +1,5 @@
-"""Volumes: storage the server keeps under a name, apart from any VM, and the mounts in one.
+"""Volumes: storage the server keeps under a name, apart from any VM, and the remote sources in
+one.
 
 A path in a volume is relative to its root, ``/``-separated, as ``dir/file.txt``; the empty path
 is the root. The server refuses one that leads outside the volume.
@@ -18,8 +19,8 @@ if TYPE_CHECKING:
     from .client import Client
 
 
-class MountType(str, Enum):
-    """A mount source's type, without its credentials."""
+class SourceType(str, Enum):
+    """A remote source's type, without its credentials."""
 
     NOTION = "notion"
     GDRIVE = "gdrive"
@@ -30,7 +31,7 @@ class MountType(str, Enum):
 class NotionSource:
     """The pages a Notion integration can reach."""
 
-    mount_type: ClassVar[MountType] = MountType.NOTION
+    source_type: ClassVar[SourceType] = SourceType.NOTION
 
     api_key: str = field(repr=False)
 
@@ -43,7 +44,7 @@ class NotionSource:
 class GdriveSource:
     """A Google Drive."""
 
-    mount_type: ClassVar[MountType] = MountType.GDRIVE
+    source_type: ClassVar[SourceType] = SourceType.GDRIVE
 
     client_id: str
     client_secret: str = field(repr=False)
@@ -64,7 +65,7 @@ class OnedriveSource:
     """A OneDrive. ``client_secret`` is for a confidential app; a public one, as a personal
     account's usually is, has none."""
 
-    mount_type: ClassVar[MountType] = MountType.ONEDRIVE
+    source_type: ClassVar[SourceType] = SourceType.ONEDRIVE
 
     client_id: str
     refresh_token: str = field(repr=False)
@@ -82,14 +83,14 @@ class OnedriveSource:
         return value
 
 
-MountSource = NotionSource | GdriveSource | OnedriveSource
-"""What a mount shows, and the credentials to reach it."""
+RemoteSource = NotionSource | GdriveSource | OnedriveSource
+"""What a source in a volume reaches, and the credentials to reach it."""
 
 
 @dataclass(frozen=True)
 class Volume(Files):
     """One volume the server holds, as ``list_volume``, ``get_volume`` and ``create_volume``
-    answer it, and the client that reaches it: its files, and the mounts in it. Dropping it
+    answer it, and the client that reaches it: its files, and the sources in it. Dropping it
     leaves the volume; ``remove`` removes it."""
 
     client: Client = field(repr=False, compare=False)
@@ -108,23 +109,23 @@ class Volume(Files):
     def _root(self) -> dict[str, str]:
         return {"volume": self.name}
 
-    async def mounts(self) -> list[VolumeMountListOutputItem]:
-        """The mounts in it, without their credentials."""
-        items = await self.client._call("virtx_client_list_volume_mount", args(volume=self.name))
-        return [VolumeMountListOutputItem.from_dict(item) for item in items]
+    async def sources(self) -> list[VolumeSource]:
+        """The sources in it, without their credentials."""
+        items = await self.client._call("virtx_client_list_volume_source", args(volume=self.name))
+        return [VolumeSource.from_dict(item) for item in items]
 
-    async def mount(self, path: str, source: MountSource) -> VolumeMountListOutputItem:
-        """Mount ``source`` at ``path`` in it, a directory the mount creates."""
+    async def add_source(self, path: str, source: RemoteSource) -> VolumeSource:
+        """Add ``source`` at ``path`` in it, a directory the source creates."""
         output = await self.client._call(
-            "virtx_client_create_volume_mount",
+            "virtx_client_create_volume_source",
             args(volume=self.name, path=path, source=source.to_dict()),
         )
-        return VolumeMountListOutputItem.from_dict(output)
+        return VolumeSource.from_dict(output)
 
-    async def unmount(self, path: str) -> None:
-        """Take away the mount at ``path``, leaving its source as it is."""
+    async def remove_source(self, path: str) -> None:
+        """Take away the source at ``path``, leaving what it reaches as it is."""
         await self.client._call(
-            "virtx_client_remove_volume_mount", args(volume=self.name, path=path)
+            "virtx_client_remove_volume_source", args(volume=self.name, path=path)
         )
 
     async def remove(self) -> None:
@@ -133,15 +134,15 @@ class Volume(Files):
 
 
 @dataclass(frozen=True)
-class VolumeMountListOutputItem:
-    """One mount in a volume, as ``Volume.mounts`` and ``Volume.mount`` answer it. Its
-    credentials are not answered."""
+class VolumeSource:
+    """One remote source in a volume, as ``Volume.sources`` and ``Volume.add_source`` answer it.
+    Its credentials are not answered."""
 
     path: str
-    """Where it is mounted."""
+    """Where it is in the volume."""
 
-    mount_type: MountType
+    source_type: SourceType
 
     @classmethod
-    def from_dict(cls, value: Mapping[str, Any]) -> VolumeMountListOutputItem:
-        return cls(value["path"], MountType(value["mount_type"]))
+    def from_dict(cls, value: Mapping[str, Any]) -> VolumeSource:
+        return cls(value["path"], SourceType(value["source_type"]))

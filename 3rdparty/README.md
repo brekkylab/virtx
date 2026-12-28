@@ -4,7 +4,7 @@ The projects virtx's server is built on that virtx changes.
 None is a fork: each is upstream's own repository, a submodule pinned to a commit, and each change of ours is a patch in [`_patches/`](_patches/), under the project's name, applied in order to that commit.
 A project virtx comes to change is taken the same way.
 Three have no submodule.
-The guest kernel, libkrunfw: [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) clones upstream's tag, which it pins, and applies the patches to that clone.
+The guest kernel, libkrunfw: [`_scripts/build-libkrunfw.sh`](_scripts/build-libkrunfw.sh) clones upstream's tag, which it pins, applies the patches to that clone, and builds it on the commit of libkrun/linux it pins, since the tag's Makefile fetches the head of a branch.
 Mesa and Implib.so, which `/alib` is built from: [`../xtask/scripts/build-alib.sh`](../xtask/scripts/build-alib.sh) downloads Mesa's release and Implib.so's commit, which it pins, and applies the patches to the unpacked trees.
 Their patches are made and taken out as below, with a clone of the pinned tag or commit in place of the submodule and the build (`cargo xtask build kernel`, or `build-alib.sh`) in place of `init`; with its last patch gone each is still built from its pin, since libkrunfw ships no DLL for Windows and `/alib` needs its own build of the other two.
 

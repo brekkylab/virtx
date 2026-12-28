@@ -116,4 +116,12 @@ mod tests {
         };
         assert_eq!(failed(Ok(line.clone())).unwrap(), line);
     }
+
+    /// The path of an image job is `/images/jobs/` and its id as one segment, a slash in it
+    /// percent-encoded.
+    #[test]
+    fn an_image_job_path_is_its_id_as_one_segment() {
+        assert_eq!(job("j1"), "/images/jobs/j1");
+        assert_eq!(job("a/b"), "/images/jobs/a%2Fb");
+    }
 }

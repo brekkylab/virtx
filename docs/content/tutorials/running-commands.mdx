@@ -261,6 +261,39 @@ A background job runs until it exits or you remove it. Removing the sandbox stop
 
 After a job ends, the sandbox keeps it and its log so you can read the output. Each sandbox keeps its last 100 ended jobs; when another job starts past them, the one that ended first is deleted. Running jobs are never deleted this way.
 
+## Set its environment and directory
+
+`env` sets variables for the command on top of the sandbox's environment, and `cwd` runs it in a directory, which is made first if it is not there:
+
+<Tabs syncKey="lang">
+<TabItem label="Python" icon="seti:python">
+
+```python
+job = await sandbox.exec(["sh", "-c", "echo $MODE; pwd"], env={"MODE": "ci"}, cwd="/work")
+```
+
+</TabItem>
+<TabItem label="Node.js" icon="node">
+
+```js
+const job = await sandbox.exec(['sh', '-c', 'echo $MODE; pwd'], { env: { MODE: 'ci' }, cwd: '/work' })
+```
+
+</TabItem>
+<TabItem label="Rust" icon="seti:rust">
+
+```rust
+let args = SandboxExecArgs::new(["sh", "-c", "echo $MODE; pwd"])
+    .env("MODE", "ci")
+    .cwd("/work");
+let job = sandbox.exec(&args).await?;
+```
+
+</TabItem>
+</Tabs>
+
+Each prints `ci`, then `/work`. They apply to that one command; the next starts with the sandbox's own again.
+
 ## Set a timeout
 
 `timeout_ms` kills the command when the time runs out. The job then ends with exit code `137`, the same code `SIGKILL` gives:

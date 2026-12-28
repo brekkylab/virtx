@@ -17,12 +17,12 @@ use virtx_core::{
     FileWriteArgs, ImageBuildArgs, ImageDownloadArgs, ImageDownloadOutput,
     ImageJob as ImageJobInfo, ImageJobEntry, ImageListOutputItem, ImagePruneOutput, ImagePullArgs,
     ImagePushArgs, ImageRemoveArgs, ImageTagArgs, ImageUntagArgs, ImageUploadArgs,
-    ImageUploadOutput, LogEntry, Metadata, MountSource, Package as PackageInfo, PackagePutArgs,
+    ImageUploadOutput, LogEntry, Metadata, Package as PackageInfo, PackagePutArgs,
     PackageSandboxCreateArgs, ProjectCreateArgs, ProjectListOutputItem as ProjectInfo,
-    ProjectMemberListOutputItem as ProjectMemberInfo, Recipe, RegistryAuth, Role,
+    ProjectMemberListOutputItem as ProjectMemberInfo, Recipe, RegistryAuth, RemoteSource, Role,
     Sandbox as SandboxInfo, SandboxCreateArgs, SandboxExecArgs, SandboxExecItem,
-    SandboxJob as SandboxJobInfo, SandboxJobEntry, SandboxResizeArgs, SandboxResources,
-    VolumeCreateArgs, VolumeListOutputItem as VolumeInfo, VolumeMountListOutputItem,
+    SandboxJob as SandboxJobInfo, SandboxJobEntry, SandboxResizeArgs, VolumeCreateArgs,
+    VolumeListOutputItem as VolumeInfo, VolumeSource,
 };
 
 use crate::{
@@ -511,34 +511,31 @@ impl Client {
         self.call(self.api.virtx_client_remove_volume, args)
     }
 
-    /// The mounts in `volume`, without their credentials.
-    pub(crate) fn list_volume_mount(
-        &self,
-        volume: impl AsRef<str>,
-    ) -> Call<Vec<VolumeMountListOutputItem>> {
+    /// The sources in `volume`, without their credentials.
+    pub(crate) fn list_volume_source(&self, volume: impl AsRef<str>) -> Call<Vec<VolumeSource>> {
         let args = json!({ "volume": volume.as_ref() });
-        self.call(self.api.virtx_client_list_volume_mount, args)
+        self.call(self.api.virtx_client_list_volume_source, args)
     }
 
-    /// Mount `source` at `path` in `volume`, a directory the mount creates.
-    pub(crate) fn create_volume_mount(
+    /// Add `source` at `path` in `volume`, a directory the source creates.
+    pub(crate) fn create_volume_source(
         &self,
         volume: impl AsRef<str>,
         path: impl AsRef<str>,
-        source: MountSource,
-    ) -> Call<VolumeMountListOutputItem> {
+        source: RemoteSource,
+    ) -> Call<VolumeSource> {
         let args = json!({ "volume": volume.as_ref(), "path": path.as_ref(), "source": source });
-        self.call(self.api.virtx_client_create_volume_mount, args)
+        self.call(self.api.virtx_client_create_volume_source, args)
     }
 
-    /// Take away the mount at `path` in `volume`, leaving its source as it is.
-    pub(crate) fn remove_volume_mount(
+    /// Take away the source at `path` in `volume`, leaving what it reaches as it is.
+    pub(crate) fn remove_volume_source(
         &self,
         volume: impl AsRef<str>,
         path: impl AsRef<str>,
     ) -> Call<()> {
         let args = json!({ "volume": volume.as_ref(), "path": path.as_ref() });
-        self.call(self.api.virtx_client_remove_volume_mount, args)
+        self.call(self.api.virtx_client_remove_volume_source, args)
     }
 
     /// What is at `path` in `root`, a path relative to its root as `dir/file.txt`.
@@ -697,7 +694,7 @@ impl Client {
     }
 
     /// Keep `args` as the package `name`, made or replaced in whole; see [`PackagePutArgs::new`].
-    /// Its image and volumes have to be on the server already.
+    /// Its image and named volumes have to be on the server already.
     pub fn put_package(&self, name: impl AsRef<str>, args: &PackagePutArgs) -> Call<Package> {
         let args = json!({ "name": name.as_ref(), "args": args });
         let client = self.clone();
@@ -796,19 +793,21 @@ impl Client {
         call.map(move |info| info.map(|info| Sandbox::new(client.clone(), info)))
     }
 
-    /// Resize the sandbox `id` as `args` says.
+    /// Resize the sandbox `id` as `args` says, answered as it is to be.
     pub(crate) fn resize_sandbox(
         &self,
         id: impl AsRef<str>,
         args: &SandboxResizeArgs,
-    ) -> Call<SandboxResources> {
+    ) -> Call<Sandbox> {
         let mut args = serde_json::to_value(args).expect("a resize serializes");
         args["id"] = json!(id.as_ref());
-        self.call(self.api.virtx_client_resize_sandbox, args)
+        let client = self.clone();
+        let call: Call<SandboxInfo> = self.call(self.api.virtx_client_resize_sandbox, args);
+        call.map(move |info| Sandbox::new(client.clone(), info))
     }
 
     /// Stop the sandbox `id`, end its jobs, and forget it, with everything it wrote outside
-    /// its volumes.
+    /// its named volumes.
     pub(crate) fn remove_sandbox(&self, id: impl AsRef<str>) -> Call<()> {
         let args = json!({ "id": id.as_ref() });
         self.call(self.api.virtx_client_remove_sandbox, args)
@@ -843,6 +842,8 @@ impl Client {
             "cmd": args.cmd,
             "stdin": args.stdin,
             "timeout_ms": args.timeout_ms,
+            "env": args.env,
+            "cwd": args.cwd,
         });
         let client = self.clone();
         let call: Call<SandboxJobInfo> = self.call(self.api.virtx_client_exec_sandbox, args);
@@ -931,6 +932,8 @@ impl Client {
             "cmd": args.cmd,
             "stdin": args.stdin,
             "timeout_ms": args.timeout_ms,
+            "env": args.env,
+            "cwd": args.cwd,
         });
         Events::new(
             self.api,

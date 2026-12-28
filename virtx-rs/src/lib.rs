@@ -65,12 +65,12 @@ pub use virtx_core::SandboxJob as SandboxJobInfo;
 /// What the server answers about a volume; a [`Volume`] carries it with its client.
 pub use virtx_core::VolumeListOutputItem as VolumeInfo;
 pub use virtx_core::{
-    Auth, DirEntry, Event, ImageDownloadOutput, ImageJobEnd, ImageJobEntry, ImageJobKind,
-    ImageListOutputItem, ImageName, ImagePruneOutput, ImageUploadOutput, LogEntry, Metadata,
-    MountSource, MountType, PackageAccess, PackageLimits, PackagePutArgs, PackageSandboxCreateArgs,
-    PortSide, PortSpec, Progress, Recipe, RegistryAuth, Role, SandboxCreateArgs, SandboxExecArgs,
-    SandboxExecItem, SandboxJobEnd, SandboxJobEndReason, SandboxJobEntry, SandboxJobKind,
-    SandboxPort, SandboxResizeArgs, SandboxResources, SandboxVolume, Source, Step,
-    VolumeMountListOutputItem,
+    Auth, DirEntry, EgressEffect, EgressPolicy, EgressRule, EgressTarget, Event,
+    ImageDownloadOutput, ImageJobEnd, ImageJobEntry, ImageJobKind, ImageListOutputItem, ImageName,
+    ImagePruneOutput, ImageUploadOutput, LogEntry, Metadata, PackageAccess, PackageLimits,
+    PackagePutArgs, PackageSandboxCreateArgs, PortSide, PortSpec, Progress, Recipe, RegistryAuth,
+    RemoteSource, Role, SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJobEnd,
+    SandboxJobEndReason, SandboxJobEntry, SandboxJobKind, SandboxPort, SandboxResizeArgs,
+    SandboxState, Source, SourceType, Step, VolumeMount, VolumeSource,
 };
 pub use volume::Volume;

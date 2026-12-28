@@ -125,6 +125,130 @@ Under `home`, each project's images, sandboxes and volumes are stored in `projec
 Sandboxes reach their volumes through virtio-fs shares. libkrun, the VM library VirtX uses, doesn't guarantee that a guest can't reach other directories on the same host filesystem. Put `home` on a dedicated filesystem that holds nothing else.
 </Aside>
 
+### Run it in a container
+
+Of the host, the server needs only `/dev/kvm`. A container given that device runs it as an ordinary user with no capabilities: it needs neither `--privileged` nor root.
+
+1. Download `virtx-server-tcp-linux-<arch>.tar.gz` from a [release](https://github.com/brekkylab/virtx/releases), and save this `Dockerfile` beside it. It is `virtx-server-tcp/Dockerfile` in the repository:
+
+   ```dockerfile
+   # virtx-server-tcp from a release's archive, which ADD unpacks. Build it in the directory the
+   # archive was downloaded to: docker build --build-arg ARCHIVE=<archive> -t virtx-server-tcp .
+   FROM ubuntu:24.04
+   # The system's CA certificates, which the server checks registries' and the provider's TLS against.
+   RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+   ARG ARCHIVE
+   ADD ${ARCHIVE} /opt/virtx/
+   # The home is the user's, as a new volume mounted on it is.
+   RUN mkdir -p /var/lib/virtx && chown 1000:1000 /var/lib/virtx
+   USER 1000:1000
+   WORKDIR /opt/virtx
+   EXPOSE 8470
+   ENTRYPOINT ["/opt/virtx/virtx-server-tcp", "serve", "--config", "/etc/virtx/server.json"]
+   ```
+
+2. Build the image, naming the archive:
+
+   ```sh
+   docker build --build-arg ARCHIVE=virtx-server-tcp-linux-x86_64.tar.gz -t virtx-server-tcp .
+   ```
+
+3. In `server.json`, set `"listen": "0.0.0.0:8470"`, every address inside the container, and `"home": "/var/lib/virtx"`.
+
+4. Give `home` a directory on a filesystem of its own, as the caution above says, owned by the image's user: `sudo chown 1000:1000 /srv/virtx`. Then run the server with the device, in the device's group:
+
+   ```sh
+   docker run -d --name virtx --restart unless-stopped \
+     --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
+     --cap-drop ALL --security-opt no-new-privileges \
+     -p 127.0.0.1:8470:8470 \
+     -v /srv/virtx:/var/lib/virtx \
+     -v "$PWD/server.json:/etc/virtx/server.json:ro" \
+     virtx-server-tcp
+   ```
+
+   `--group-add` gives the image's user `/dev/kvm`'s group on the host, so it can open the device. The port is published on the host's loopback address, for a proxy on the same machine.
+
+### Run it on Kubernetes
+
+A pod gets `/dev/kvm` from a device plugin, which offers the device of each node that has it as a resource for pods to request. Only the plugin runs privileged. With [generic-device-plugin](https://github.com/squat/generic-device-plugin), the resource is `devic.es/kvm`:
+
+```yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kvm-device-plugin
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels: { app: kvm-device-plugin }
+  template:
+    metadata:
+      labels: { app: kvm-device-plugin }
+    spec:
+      priorityClassName: system-node-critical
+      containers:
+        - name: generic-device-plugin
+          image: squat/generic-device-plugin
+          args:
+            - --device
+            - '{"name": "kvm", "groups": [{"count": 16, "paths": [{"path": "/dev/kvm"}]}]}'
+          securityContext: { privileged: true }
+          volumeMounts:
+            - { name: device-plugins, mountPath: /var/lib/kubelet/device-plugins }
+            - { name: dev, mountPath: /dev }
+      volumes:
+        - { name: device-plugins, hostPath: { path: /var/lib/kubelet/device-plugins } }
+        - { name: dev, hostPath: { path: /dev } }
+```
+
+Push the image you built to a registry your cluster pulls from, put `server.json` in a ConfigMap (`kubectl create configmap virtx --from-file=server.json`), and claim a volume for `home`, here `virtx-home`. The server's pod requests the device, and runs as the image's user in `/dev/kvm`'s group on the nodes, which `stat -c %g /dev/kvm` prints on one:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: virtx
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app: virtx }
+  template:
+    metadata:
+      labels: { app: virtx }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        supplementalGroups: [993] # /dev/kvm's group on the nodes
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: virtx
+          image: registry.example/virtx-server-tcp
+          ports:
+            - containerPort: 8470
+          resources:
+            limits: { devic.es/kvm: 1 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: home, mountPath: /var/lib/virtx }
+            - { name: config, mountPath: /etc/virtx }
+      volumes:
+        - name: home
+          persistentVolumeClaim: { claimName: virtx-home }
+        - name: config
+          configMap: { name: virtx }
+```
+
+The pod meets the `restricted` [Pod Security Standard](https://kubernetes.io/docs/concepts/security/pod-security-standards/), so it runs in a namespace that enforces it. One server uses a `home` at a time, hence one replica, replaced by stopping the old pod first. Reach it through a Service on port 8470, served over HTTPS as the next section says.
+
 ### Serve it over HTTPS
 
 The server speaks plain HTTP. Put a reverse proxy that terminates TLS in front of it, as for any HTTP service:
@@ -171,7 +295,7 @@ Users add each other to projects by user name, so with the default claim, teamma
 
    **Cause:** The token was not signed by `oidc.issuer` for its `client_id`, or it expired, or the provider has not verified the user's email.
 
-   **Fix:** Sign in again with `virtx login <url>`. With the default `username_claim`, verify the email at the provider, or set another claim.
+   **Fix:** Sign in again with `virtx login --force <url>`: without `--force`, a session that still gives a token is kept. With the default `username_claim`, verify the email at the provider, or set another claim.
 
 2. **`not signed in; run virtx login <the server's URL>`**
 
@@ -208,6 +332,12 @@ Users add each other to projects by user name, so with the default claim, teamma
    **Cause:** A scheme or a path in a registry, in `registry_mirror`, or in an issuer in `private_issuers`.
 
    **Fix:** Give only `host` or `host:port`.
+
+8. **`boot_failed`, from a server in a container, when a sandbox is created**
+
+   **Cause:** The container has no `/dev/kvm`, or its user is not in the device's group.
+
+   **Fix:** Run it with `--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)"`, as [Run it in a container](#run-it-in-a-container) shows. On Kubernetes, request `devic.es/kvm` and put the nodes' group of `/dev/kvm` in `supplementalGroups`.
 
 ## Next
 

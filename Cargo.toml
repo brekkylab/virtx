@@ -73,11 +73,10 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 tokio = "1"
 
-# rutabaga_gfx 0.1.85 on crates.io predates the Darwin sys layer (merged
-# 2026-09-02) and routes macOS to a stub backend that panics at runtime. Taken by path from
-# the submodule `3rdparty/rutabaga_gfx` until a release carries it: upstream's commit with
-# `3rdparty/_patches/rutabaga_gfx` applied in its tree by `cargo xtask init`. magma-gpu lives
-# in the same repository. This reaches libkrun's `rutabaga_gfx = "0.1.85"` too.
+# rutabaga_gfx's 0.1.90 release, taken by path from the submodule `3rdparty/rutabaga_gfx` for
+# `3rdparty/_patches/rutabaga_gfx`, which `cargo xtask init` applies in its tree: crates.io's
+# virgl_renderer does not build on Windows. magma-gpu lives in the same repository. This
+# reaches libkrun's `rutabaga_gfx = "0.1.90"` too.
 [patch.crates-io]
 rutabaga_gfx = { path = "3rdparty/rutabaga_gfx" }
 magma-gpu = { path = "3rdparty/rutabaga_gfx/third_party/mesa3d/src/virtio/magma-gpu-rs/lib" }

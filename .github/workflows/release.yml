@@ -36,7 +36,7 @@ jobs:
       actions: read
 
   # Every platform's `packages-<platform>`, with `@brekkylab/virtx` from Linux x86_64's (each
-  # packs it alike), and SHA256SUMS. A platform missing fails here.
+  # packs it alike), `packages-web`, and SHA256SUMS. A platform missing fails here.
   bundle:
     needs: pipeline
     runs-on: ubuntu-26.04
@@ -57,6 +57,8 @@ jobs:
             [ -d "$from" ] || { echo "::error::no packages-$platform"; fail=1; continue; }
             find "$from" -type f ! -name "brekkylab-virtx-$VERSION.tgz" -exec cp -v {} dist/release/ \;
           done
+          web="platforms/packages-web/brekkylab-virtx-web-$VERSION.tgz"
+          if [ -f "$web" ]; then cp -v "$web" dist/release/; else echo "::error::no @brekkylab/virtx-web"; fail=1; fi
           meta="platforms/packages-linux-x64-gnu/brekkylab-virtx-$VERSION.tgz"
           if [ -f "$meta" ]; then
             cp -v "$meta" dist/release/

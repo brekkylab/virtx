@@ -2,7 +2,7 @@
 name = "virtx"
 version = "0.3.0"
 edition = "2024"
-description = "microVM sandbox for AI agents: run commands in an isolated Linux VM from Rust, with no Docker or daemon to set up."
+description = "virtx, the open-source microVM sandbox for AI agents: run commands in an isolated Linux VM from Rust, with no Docker or daemon to set up."
 license = "Apache-2.0"
 repository = "https://github.com/brekkylab/virtx"
 readme = "../README.md"
@@ -37,3 +37,5 @@ log = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 # The server's wire, spoken by hand where the client has no call for it, and a provider's.
 reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
+# A job's times, read as the RFC 3339 times they are.
+chrono = { version = "0.4", default-features = false, features = ["std"] }

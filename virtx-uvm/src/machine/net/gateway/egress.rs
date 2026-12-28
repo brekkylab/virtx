@@ -16,8 +16,9 @@
 //! dropped.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use super::filter::Filter;
 use super::{LAN, resolver};
 use crate::machine::ClientRelay;
 use crate::outward::{Flow, Outward, Protocol};
@@ -35,6 +36,10 @@ pub(super) struct Egress {
     /// The embedder's say on each flow to the internet, and what it was given for this
     /// machine.
     pub(super) outward: Option<(Arc<dyn Outward>, serde_json::Value)>,
+    /// The sandbox's egress policy, enforced here on each flow's address and shared with the
+    /// resolver, which pins what an allowed name resolves to. `None` leaves the network
+    /// unfiltered.
+    pub(super) filter: Option<Arc<Mutex<Filter>>>,
 }
 
 /// Where a guest's TCP connection goes on this host, and what is sent there first.
@@ -57,6 +62,7 @@ impl Egress {
             resolver: resolver.map(|ip| SocketAddr::new(ip.into(), DNS_PORT)),
             client,
             outward: None,
+            filter: None,
         }
     }
 
@@ -68,6 +74,17 @@ impl Egress {
     ) -> Egress {
         self.outward = Some((outward, given));
         self
+    }
+
+    /// Each flow to the internet held to `filter`, the sandbox's egress policy, as well.
+    pub(super) fn with_filter(mut self, filter: Arc<Mutex<Filter>>) -> Egress {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// Whether the policy, where there is one, lets a flow reach `ip`.
+    fn passes(&self, ip: IpAddr) -> bool {
+        (self.filter.as_ref()).is_none_or(|filter| filter.lock().unwrap().reaches(ip))
     }
 
     /// Where a TCP connection the guest opened to `to` goes on this host, or `None` for
@@ -94,13 +111,18 @@ impl Egress {
             return None;
         }
         if to.ip() == LAN.nameserver || to.ip() == LAN.nameserver_v6 {
+            // Under a policy, the names it allows are read from UDP queries alone: one over TCP
+            // would reach the resolver past it.
+            if protocol == Protocol::Tcp && self.filter.is_some() {
+                return None;
+            }
             return self.resolver.filter(|_| to.port() == DNS_PORT);
         }
         let outward = || {
             (self.outward.as_ref())
                 .is_none_or(|(outward, given)| outward.outward(given, &Flow::new(to, protocol)))
         };
-        (routed(to.ip()) && outward()).then_some(to)
+        (routed(to.ip()) && self.passes(to.ip()) && outward()).then_some(to)
     }
 }
 
@@ -158,6 +180,8 @@ mod tests {
 
     use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
+    use virtx_core::{EgressPolicy, EgressTarget};
+
     impl Egress {
         /// Where a TCP connection to `to` goes, as [`route`](Egress::route) says.
         fn tcp(&self, to: SocketAddr) -> Option<SocketAddr> {
@@ -180,6 +204,7 @@ mod tests {
             resolver: Some(SocketAddr::new(Ipv4Addr::new(192, 168, 1, 1).into(), 53)),
             client: None,
             outward: None,
+            filter: None,
         }
     }
 
@@ -243,6 +268,19 @@ mod tests {
             assert_eq!(egress.tcp(SocketAddr::new(ip, 80)), None, "{ip}");
             assert_eq!(unnamed.tcp(dns), None, "{ip}");
         }
+    }
+
+    /// Under a policy, the nameserver takes no TCP, so no lookup goes past the policy, and an
+    /// address reaches only as the policy lets it.
+    #[test]
+    fn under_a_policy_the_nameserver_takes_no_tcp_and_an_address_goes_as_it_allows() {
+        let policy = EgressPolicy::new().allow(EgressTarget::Ip(PUBLIC.ip()));
+        let held = on().with_filter(Arc::new(Mutex::new(Filter::new(&policy))));
+        for ip in [IpAddr::from(LAN.nameserver), LAN.nameserver_v6.into()] {
+            assert_eq!(held.tcp(SocketAddr::new(ip, 53)), None, "{ip}");
+        }
+        assert_eq!(held.tcp(PUBLIC), Some(PUBLIC));
+        assert_eq!(held.tcp(PUBLIC_V6), None);
     }
 
     /// Without a network, nothing is reached, the nameserver included.

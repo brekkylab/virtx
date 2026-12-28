@@ -219,3 +219,26 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         }
     }
 }
+
+/// Whether a process of this host has `named` on its command line.
+pub fn process_running(named: &str) -> bool {
+    use std::process::{Command, Stdio};
+
+    #[cfg(unix)]
+    let mut find = Command::new("pgrep");
+    #[cfg(unix)]
+    find.args(["-f", named]);
+    // Given in the environment, so that PowerShell's own command line does not have it.
+    #[cfg(windows)]
+    let mut find = Command::new("powershell");
+    #[cfg(windows)]
+    find.env("NAMED", named).args([
+        "-NoProfile",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; \
+         $found = Get-CimInstance Win32_Process | \
+         Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:NAMED) }; \
+         if ($found) { exit 0 } else { exit 1 }",
+    ]);
+    find.stdout(Stdio::null()).status().unwrap().success()
+}

@@ -225,7 +225,7 @@ let client = Client::connect(
   - **主機：** <img src="https://cdn.simpleicons.org/linux/000000/ffffff" width="16"/> Linux · <img src="https://cdn.simpleicons.org/apple/000000/ffffff" width="16"/> macOS · <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/windows11/windows11-original.svg" width="16"/> Windows
 - **把代理當成應用程式發布：** 用 virtx 打造應用程式並交給使用者，每位使用者都有自己的沙箱，也不必維運後端。詳見[打造應用程式](https://virtx.sh/docs/tutorials/app-client/)。
 - **幾乎不用設定：** 裝好套件就能直接執行，不需要 Docker，也不用另外架設常駐程式。
-- **適用於任何代理框架：** 沙箱跟其他工具一樣，任何框架或程式碼代理都能呼叫。開源代理 SDK [Ailoy](https://github.com/brekkylab/ailoy) 就是其中之一。
+- **適用於任何代理框架：** 沙箱跟其他工具一樣，任何框架或程式碼代理都能呼叫。開源代理 SDK [Ailoy](https://ailoy.co/agent-sdk/) 就是其中之一。
 
 ## 系統需求
 
@@ -306,7 +306,7 @@ virtx 採用用戶端－伺服器架構。
 當沙箱需要根檔案系統以外的儲存空間時，就使用**磁碟區**。
 與可寫入層不同，磁碟區會掛載到某個路徑上，可以設為讀寫或唯讀，也能同時掛載到多個沙箱。
 沙箱移除後磁碟區仍會保留，而且不必透過沙箱，就能直接從程式碼讀寫其中的檔案。
-Notion、Google Drive、OneDrive 等遠端儲存空間也能以唯讀方式掛載到磁碟區中，讓沙箱把它們當成一般檔案。
+Notion、Google Drive、OneDrive 等遠端來源也能以唯讀方式加入磁碟區中，讓沙箱把它們當成一般檔案。
 
 ## 文件
 

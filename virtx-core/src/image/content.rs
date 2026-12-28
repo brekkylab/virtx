@@ -109,3 +109,154 @@ pub struct ImageUploadOutput {
     /// The digest of the manifest uploaded, as `algorithm:hex`.
     pub digest: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_stream_event_round_trips_as_json() {
+        let output = Event::<ImageDownloadOutput, String>::Output(ImageDownloadOutput {
+            digest: "sha256:abcd".into(),
+        });
+        let value = json!({"output": {"digest": "sha256:abcd"}});
+        assert_eq!(serde_json::to_value(&output).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<Event<ImageDownloadOutput, String>>(value).unwrap(),
+            output
+        );
+
+        let progress = Event::<ImageDownloadOutput, String>::Progress(Progress {
+            progress: 1,
+            total: Some(3),
+            content: Some("layer".into()),
+        });
+        let value = json!({"progress": {"progress": 1, "total": 3, "content": "layer"}});
+        assert_eq!(serde_json::to_value(&progress).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<Event<ImageDownloadOutput, String>>(value).unwrap(),
+            progress
+        );
+    }
+
+    #[test]
+    fn progress_leaves_out_what_it_lacks() {
+        let cases = [
+            (
+                Progress {
+                    progress: 1,
+                    total: None,
+                    content: None,
+                },
+                json!({"progress": {"progress": 1}}),
+            ),
+            (
+                Progress {
+                    progress: 2,
+                    total: None,
+                    content: Some("layer".to_string()),
+                },
+                json!({"progress": {"progress": 2, "content": "layer"}}),
+            ),
+        ];
+        for (progress, value) in cases {
+            let progress = Event::<ImageDownloadOutput, String>::Progress(progress);
+            assert_eq!(serde_json::to_value(&progress).unwrap(), value);
+            assert_eq!(
+                serde_json::from_value::<Event<ImageDownloadOutput, String>>(value).unwrap(),
+                progress
+            );
+        }
+    }
+
+    #[test]
+    fn the_args_have_the_keys_the_c_abi_takes() {
+        let tag = ImageTagArgs {
+            source: "alpine@sha256:abc".into(),
+            target: "mine:latest".into(),
+        };
+        let value = json!({"source": "alpine@sha256:abc", "target": "mine:latest"});
+        assert_eq!(serde_json::to_value(&tag).unwrap(), value);
+        assert_eq!(serde_json::from_value::<ImageTagArgs>(value).unwrap(), tag);
+
+        let untag = ImageUntagArgs {
+            reference: "mine:latest".into(),
+        };
+        let value = json!({"reference": "mine:latest"});
+        assert_eq!(serde_json::to_value(&untag).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ImageUntagArgs>(value).unwrap(),
+            untag
+        );
+
+        let remove = ImageRemoveArgs {
+            reference: "mine:latest".into(),
+        };
+        let value = json!({"reference": "mine:latest"});
+        assert_eq!(serde_json::to_value(&remove).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ImageRemoveArgs>(value).unwrap(),
+            remove
+        );
+
+        let download = ImageDownloadArgs {
+            reference: "alpine:latest".into(),
+            path: PathBuf::from("/tmp/alpine.tar"),
+        };
+        let value = json!({"reference": "alpine:latest", "path": "/tmp/alpine.tar"});
+        assert_eq!(serde_json::to_value(&download).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ImageDownloadArgs>(value).unwrap(),
+            download
+        );
+
+        let upload = ImageUploadArgs {
+            path: PathBuf::from("/tmp/alpine.tar"),
+            reference: "mine:latest".into(),
+        };
+        let value = json!({"path": "/tmp/alpine.tar", "reference": "mine:latest"});
+        assert_eq!(serde_json::to_value(&upload).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ImageUploadArgs>(value).unwrap(),
+            upload
+        );
+    }
+
+    #[test]
+    fn the_outputs_have_the_keys_the_c_abi_answers() {
+        let listed = ImageListOutputItem {
+            reference: "alpine:latest".into(),
+            digest: "sha256:deadbeef".into(),
+        };
+        let value = json!({"reference": "alpine:latest", "digest": "sha256:deadbeef"});
+        assert_eq!(serde_json::to_value(&listed).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ImageListOutputItem>(value).unwrap(),
+            listed
+        );
+
+        let downloaded = ImageDownloadOutput {
+            digest: "sha256:deadbeef".into(),
+        };
+        let value = json!({"digest": "sha256:deadbeef"});
+        assert_eq!(serde_json::to_value(&downloaded).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ImageDownloadOutput>(value).unwrap(),
+            downloaded
+        );
+
+        let uploaded = ImageUploadOutput {
+            digest: "sha256:deadbeef".into(),
+        };
+        let value = json!({"digest": "sha256:deadbeef"});
+        assert_eq!(serde_json::to_value(&uploaded).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<ImageUploadOutput>(value).unwrap(),
+            uploaded
+        );
+    }
+}

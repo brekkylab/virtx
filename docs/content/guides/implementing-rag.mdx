@@ -23,7 +23,7 @@ Keep the documents and the store in a [volume](/docs/tutorials/mounting-volumes/
 
 ```python
 from pathlib import Path
-from virtx import SandboxVolume
+from virtx import VolumeMount
 
 volume = await client.create_volume("manuals")
 await volume.create_dir_all("raw")
@@ -33,7 +33,7 @@ for path in Path("manuals").glob("*.pdf"):
 sandbox = await client.create_sandbox(
     "alpine:latest",
     abins=["docread", "index"],
-    volumes=[SandboxVolume(volume, "/data")],
+    volumes=[VolumeMount("/data", volume)],
     network=False,
 )
 ```

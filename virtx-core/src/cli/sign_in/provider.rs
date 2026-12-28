@@ -185,3 +185,57 @@ pub fn claims(id_token: &str) -> anyhow::Result<Value> {
         .context("not an ID token")?;
     serde_json::from_slice(&bytes).context("not an ID token")
 }
+
+#[cfg(test)]
+mod tests {
+    use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn claims_are_the_payload_of_a_well_formed_token() {
+        let claims_in = json!({"iss": "https://idp.example", "sub": "alice", "exp": 1});
+        let payload = URL_SAFE_NO_PAD.encode(claims_in.to_string());
+        let token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.signature");
+        assert_eq!(claims(&token).unwrap(), claims_in);
+    }
+
+    #[test]
+    fn claims_accept_trailing_padding_on_the_payload() {
+        let claims_in = json!({"sub": "bob"});
+        let payload = URL_SAFE.encode(claims_in.to_string());
+        assert!(payload.ends_with('='), "{payload} should be padded");
+        let token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.signature");
+        assert_eq!(claims(&token).unwrap(), claims_in);
+    }
+
+    #[test]
+    fn claims_read_the_payload_as_url_safe_base64() {
+        let claims_in = json!({"name": "Zoë"});
+        let payload = URL_SAFE_NO_PAD.encode(claims_in.to_string());
+        assert!(payload.contains('_'), "{payload} should be URL-safe");
+        let token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.signature");
+        assert_eq!(claims(&token).unwrap(), claims_in);
+    }
+
+    #[test]
+    fn claims_refuse_a_string_with_no_dot() {
+        let err = claims("eyJhbGciOiJSUzI1NiJ9").unwrap_err();
+        assert_eq!(err.to_string(), "not an ID token");
+    }
+
+    #[test]
+    fn claims_refuse_a_payload_that_is_not_base64() {
+        let err = claims("eyJhbGciOiJSUzI1NiJ9.not*base64!.signature").unwrap_err();
+        assert_eq!(err.to_string(), "not an ID token");
+    }
+
+    #[test]
+    fn claims_refuse_a_payload_that_is_not_json() {
+        let payload = URL_SAFE_NO_PAD.encode("not json");
+        let token = format!("eyJhbGciOiJSUzI1NiJ9.{payload}.signature");
+        let err = claims(&token).unwrap_err();
+        assert_eq!(err.to_string(), "not an ID token");
+    }
+}

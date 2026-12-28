@@ -78,3 +78,98 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(code: Option<&str>, written: Option<u64>) -> Error {
+        Error::Status {
+            status: 409,
+            code: code.map(String::from),
+            message: "the job has ended".into(),
+            written,
+        }
+    }
+
+    /// One of each variant that is not [`Error::Status`].
+    fn not_refusals() -> [Error; 4] {
+        [
+            Error::Library("library".into()),
+            Error::Call(Source::Transport, "call".into()),
+            Error::Json("json".into()),
+            Error::Argument("argument".into()),
+        ]
+    }
+
+    #[test]
+    fn a_refusal_is_the_servers() {
+        assert_eq!(
+            refusal(Some("ended"), Some(7)).source_kind(),
+            Source::Server
+        );
+    }
+
+    #[test]
+    fn a_call_error_keeps_the_source_it_carries() {
+        for source in [
+            Source::Server,
+            Source::Job,
+            Source::Transport,
+            Source::Client,
+        ] {
+            let error = Error::Call(source, "call".into());
+            assert_eq!(error.source_kind(), source);
+        }
+    }
+
+    #[test]
+    fn what_failed_here_is_the_clients() {
+        for error in [
+            Error::Library("library".into()),
+            Error::Json("json".into()),
+            Error::Argument("argument".into()),
+        ] {
+            assert_eq!(error.source_kind(), Source::Client, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_answers_its_status_code_and_written_count() {
+        let error = refusal(Some("ended"), Some(7));
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.code(), Some("ended"));
+        assert_eq!(error.written(), Some(7));
+    }
+
+    #[test]
+    fn a_refusal_without_a_code_or_written_count_answers_none_for_them() {
+        let error = refusal(None, None);
+        assert_eq!(error.status(), Some(409));
+        assert_eq!(error.code(), None);
+        assert_eq!(error.written(), None);
+    }
+
+    #[test]
+    fn only_a_refusal_has_a_status_code_or_written_count() {
+        for error in not_refusals() {
+            assert_eq!(error.status(), None, "{error:?}");
+            assert_eq!(error.code(), None, "{error:?}");
+            assert_eq!(error.written(), None, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn display_is_the_message_alone() {
+        assert_eq!(
+            refusal(Some("ended"), Some(7)).to_string(),
+            "the job has ended"
+        );
+        for (error, message) in not_refusals()
+            .into_iter()
+            .zip(["library", "call", "json", "argument"])
+        {
+            assert_eq!(error.to_string(), message, "{error:?}");
+        }
+    }
+}

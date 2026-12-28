@@ -9,17 +9,58 @@ import virtx from '../index.js'
 
 import { ALPINE, alpine, fixture, unique } from './fixture.mjs'
 
-const { Client, PortForwarder } = virtx
+const { Client, PortForwarder, VirtxError } = virtx
 
 test('a second library is refused', () => {
   assert.throws(() => virtx.load('/nonexistent/libvirtx_core'), /is open already/)
   assert.notEqual(virtx.libraryPath(), null)
 })
 
+test('a VirtxError keeps what it was made with', () => {
+  const err = new VirtxError('something failed')
+  assert.equal(err.message, 'something failed')
+  assert.equal(err.status, null)
+  assert.equal(err.body, null)
+  assert.equal(err.code, null)
+  assert.equal(err.source, 'client')
+
+  const withStatusAndBody = new VirtxError('service unavailable', 503, '<html>error</html>')
+  assert.equal(withStatusAndBody.message, 'service unavailable')
+  assert.equal(withStatusAndBody.status, 503)
+  assert.equal(withStatusAndBody.body, '<html>error</html>')
+})
+
 test('an image is named by its spelling', () => {
-  const digest = `sha256:${'0'.repeat(64)}`
-  assert.deepEqual(virtx.imageName(digest), { type: 'digest', digest })
-  assert.deepEqual(virtx.imageName('sha256:0'), { type: 'tag', tag: 'sha256:0' })
+  for (const digest of [`sha256:${'0'.repeat(64)}`, `sha512:${'a'.repeat(128)}`]) {
+    assert.deepEqual(virtx.imageName(digest), { type: 'digest', digest })
+  }
+  for (const tag of ['sha256:0', `sha256:${'A'.repeat(64)}`, `alpine@sha256:${'0'.repeat(64)}`]) {
+    assert.deepEqual(virtx.imageName(tag), { type: 'tag', tag })
+  }
+})
+
+test('an image is named by the object it was given', () => {
+  const name = { type: 'tag', tag: 'alpine:3.20' }
+  assert.equal(virtx.imageName(name), name)
+})
+
+test('a recipe chains steps and gives them in wire order', () => {
+  const recipe = new virtx.Recipe('alpine:3.20')
+  assert.equal(recipe.run('apk add jq'), recipe)
+  assert.equal(recipe.env('A', '1'), recipe)
+  assert.equal(recipe.workdir('/app'), recipe)
+  assert.deepEqual(recipe.toJSON(), {
+    v: 1,
+    base: 'alpine:3.20',
+    steps: [{ run: 'apk add jq' }, { env: { key: 'A', value: '1' } }, { workdir: '/app' }],
+  })
+})
+
+test('a recipe copies the steps it was given', () => {
+  const steps = [{ run: 'apk add jq' }]
+  const recipe = new virtx.Recipe('alpine:3.20', steps).workdir('/app')
+  assert.deepEqual(steps, [{ run: 'apk add jq' }])
+  assert.deepEqual(recipe.toJSON().steps, [{ run: 'apk add jq' }, { workdir: '/app' }])
 })
 
 test('a client over HTTP sends its token and project', async () => {

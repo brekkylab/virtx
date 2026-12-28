@@ -179,6 +179,7 @@ async fn step_further(
         sandbox_disk: None,
         // A step's root image is its own, which no later machine boots again.
         snapshots: None,
+        samples: None,
     };
     let vm = vm.to_vec();
     let machine =

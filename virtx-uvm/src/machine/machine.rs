@@ -180,12 +180,19 @@ pub(crate) fn grow_upper(
     let _ = std::fs::remove_file(part);
     let grown = File::create_new(part)
         .map_err(|e| Error::io(format!("creating {}", part.display()), e))
-        .and_then(|file| Ok(tree.to_ext4(sparse(file), size)?))
+        .and_then(|file| {
+            let file = sparse(file);
+            tree.to_ext4(&file, size)?;
+            // On the host's disk before it replaces the one there, which may be on it already.
+            file.sync_all()
+                .map_err(|e| Error::io(format!("syncing {}", part.display()), e))
+        })
         .and_then(|()| {
             before_move().map_err(|e| Error::io(format!("growing {}", path.display()), e))
         })
         .and_then(|()| {
             std::fs::rename(part, path)
+                .and_then(|()| crate::durable::sync_dir(path))
                 .map_err(|e| Error::io(format!("moving {} into place", part.display()), e))
         });
     if grown.is_err() {

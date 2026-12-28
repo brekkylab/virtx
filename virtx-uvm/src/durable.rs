@@ -1,6 +1,7 @@
-//! The server's own state on its disk -- a project's record, a sandbox's, a volume's mounts, an
-//! image store's files -- each file replaced whole and synced ([`replace`]): what a crash or a
-//! power loss leaves of one is what it was or what it was to be, never part of either.
+//! The server's own state on its disk -- a project's record, a sandbox's, a package, a grant, a
+//! volume's sources, an image store's files -- each file replaced whole and synced ([`replace`]):
+//! what a crash or a power loss leaves of one is what it was or what it was to be, never part of
+//! either.
 
 use std::{
     fs::{self, File},
@@ -11,7 +12,7 @@ use std::{
 /// `path` replaced by what `write` writes to `part`, a file beside it: `part` synced, renamed
 /// over `path`, and their directory synced, so that the rename is on the disk too. One whose
 /// write fails is not left.
-pub(crate) fn replace(
+pub fn replace(
     path: &Path,
     part: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,

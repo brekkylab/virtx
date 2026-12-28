@@ -8,7 +8,7 @@
 mod admission;
 pub mod backend;
 pub mod disks;
-mod durable;
+pub mod durable;
 mod files;
 mod fstree;
 mod image;

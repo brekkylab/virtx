@@ -20,6 +20,7 @@ use virtx_core::Step;
 
 use super::store::{self, Store};
 use crate::fstree::{self, FsTree};
+use crate::lock::Locked;
 use crate::machine::wire::CtrlResp;
 use crate::machine::{self, Machine, MachineConfig, MachineSpec};
 
@@ -148,8 +149,8 @@ async fn step_further(
         let (store, layers) = (store.clone(), layers.clone());
         tokio::task::spawn_blocking(move || store.insert_rootfs(&layers)).await??
     };
-    let scratch = Scratch::new()?;
-    let upper = scratch.0.join("layer.ext4");
+    let scratch = tokio::task::spawn_blocking(Scratch::new).await??;
+    let upper = scratch.dir.join("layer.ext4");
     let made = upper.clone();
     tokio::task::spawn_blocking(move || machine::create_upper(&made, crate::DEFAULT_DISK_GIB))
         .await??;
@@ -264,13 +265,14 @@ fn written(store: &Store, disk: &Path) -> Result<Option<Digest>> {
     Ok(Some(store.insert_layer(&upper)?))
 }
 
-/// The upper disk a layer's machine writes to, in a directory of the temp directory's that
-/// goes with it.
 /// A build step's upper disk, in a directory of the temp directory that is this process's and
 /// this step's, removed as the step ends. Its `lock`, held for as long as the step runs, says
 /// whether the process that made it is gone: [`sweep`](Scratch::sweep) removes those a crash
 /// left, which hold a whole layer's disk each.
-struct Scratch(PathBuf, Option<File>);
+struct Scratch {
+    dir: PathBuf,
+    lock: Option<Locked>,
+}
 
 /// Where in the temp directory a build step's scratch is.
 const SCRATCH: &str = "virtx-uvm-layer-";
@@ -284,24 +286,30 @@ impl Scratch {
         static LAYERS: AtomicU64 = AtomicU64::new(0);
         let temp = std::env::temp_dir();
         Scratch::sweep(&temp);
-        let dir = temp.join(format!(
-            "{SCRATCH}{}-{}",
-            std::process::id(),
-            LAYERS.fetch_add(1, Ordering::Relaxed)
-        ));
-        let made = |e| Error::Io {
-            context: format!("making {}", dir.display()),
-            source: e,
-        };
-        fs::create_dir_all(&dir).map_err(made)?;
-        let lock = File::create(dir.join("lock"))
-            .and_then(|file| file.lock().map(|()| file))
-            .map_err(made)?;
-        Ok(Scratch(dir, Some(lock)))
+        loop {
+            let dir = temp.join(format!(
+                "{SCRATCH}{}-{}",
+                std::process::id(),
+                LAYERS.fetch_add(1, Ordering::Relaxed)
+            ));
+            let made = |e| Error::Io {
+                context: format!("making {}", dir.display()),
+                source: e,
+            };
+            fs::create_dir_all(&dir).map_err(made)?;
+            let lock = File::create(dir.join("lock"))
+                .and_then(|file| file.lock().map(|()| Locked::new(file)))
+                .map_err(made)?;
+            // One a sweep found before it was locked, and removed, is a lock on nothing.
+            if dir.join("lock").exists() {
+                let lock = Some(lock);
+                return Ok(Scratch { dir, lock });
+            }
+        }
     }
 
-    /// Each scratch in `temp` whose process is gone removed: its `lock` free, or, with none,
-    /// [`SCRATCH_GRACE`] old.
+    /// Each scratch in `temp` whose process is gone removed: its `lock` free, and held as it is
+    /// removed, or, with none, [`SCRATCH_GRACE`] old.
     fn sweep(temp: &Path) {
         let Ok(entries) = fs::read_dir(temp) else {
             return;
@@ -311,25 +319,28 @@ impl Scratch {
                 continue;
             }
             let dir = entry.path();
-            let left = match File::open(dir.join("lock")) {
-                Ok(lock) => lock.try_lock().is_ok(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::metadata(&dir)
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= SCRATCH_GRACE)),
-                Err(_) => false,
+            let _held = match File::open(dir.join("lock")) {
+                Ok(lock) if lock.try_lock().is_ok() => Some(Locked::new(lock)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && old(&dir) => None,
+                _ => continue,
             };
-            if left {
-                let _ = fs::remove_dir_all(&dir);
-            }
+            let _ = fs::remove_dir_all(&dir);
         }
     }
+}
+
+/// Whether `path` was last changed [`SCRATCH_GRACE`] ago or more.
+fn old(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= SCRATCH_GRACE))
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
         // Let go of first: Windows removes no file still open.
-        drop(self.1.take());
-        let _ = fs::remove_dir_all(&self.0);
+        drop(self.lock.take());
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 

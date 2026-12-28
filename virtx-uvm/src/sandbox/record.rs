@@ -98,6 +98,14 @@ impl Record {
             file.write_all(&bytes)
         })
     }
+
+    /// Write it as [`write`](Record::write) does, but not synced, for its jobs alone: a command
+    /// is answered once its job is in the record, and would wait for the disk each time.
+    pub(super) fn write_jobs(&self, dir: &Path, id: &str) -> io::Result<()> {
+        let part = Record::part(dir, id);
+        fs::write(&part, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(&part, Record::path(dir, id))
+    }
 }
 
 #[cfg(test)]

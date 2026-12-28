@@ -435,6 +435,7 @@ mod tests {
                 upper_device: "/dev/vdb".into(),
                 upper_fstype: "ext4".into(),
                 mounts: mounts.iter().copied().cloned().collect(),
+                reopening: false,
                 network: None,
                 workdir: "/".into(),
                 seed: Vec::new(),

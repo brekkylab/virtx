@@ -661,7 +661,24 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
     for each in &asked.mounts {
         match each {
             wire::Mount::Share { tag, at } => {
-                fs::create_dir_all(at)?;
+                if let Err(e) = fs::create_dir_all(at) {
+                    if !tag.starts_with(wire::MOUNT_TAG) {
+                        return Err(e);
+                    }
+                    let why = format!("a named volume at {at}: {e}");
+                    // A file in the way keeps writes out of the underlying directory.
+                    // A job can remove it before the next boot.
+                    if asked.reopening
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::NotADirectory | io::ErrorKind::AlreadyExists
+                        )
+                    {
+                        warn(format!("{why}; booting without it"));
+                        continue;
+                    }
+                    return Err(io::Error::new(e.kind(), why));
+                }
                 mount(Some(tag), at, Some("virtiofs"), 0, None)?;
             }
             wire::Mount::Disk { at, .. } => {

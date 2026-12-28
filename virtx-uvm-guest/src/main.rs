@@ -992,12 +992,12 @@ fn serve() -> io::Result<()> {
             CtrlReq::Signal { id, signal } => unsafe {
                 libc::kill(-(id as libc::pid_t), signal);
             },
-            // As libkrun's init ends the machine once its workload has.
-            // SAFETY: neither takes anything but plain values.
-            CtrlReq::Shutdown => unsafe {
-                libc::sync();
-                libc::reboot(libc::RB_AUTOBOOT);
-            },
+            CtrlReq::Shutdown => {
+                // SAFETY: sync takes no arguments and reboot takes a plain value.
+                unsafe { libc::sync() };
+                send(&out, &CtrlResp::ShutdownSynced);
+                unsafe { libc::reboot(libc::RB_AUTOBOOT) };
+            }
             // On a thread of its own, so the agent answers pings while a sync takes a while.
             CtrlReq::Sync => {
                 let out = Arc::clone(&out);

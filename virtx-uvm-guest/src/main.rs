@@ -1764,6 +1764,11 @@ mod tests {
         assert_eq!(
             look.recv_timeout(THRASH_LOOK * 2),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "the watcher looked with no command to watch"
+        );
+        assert_eq!(
+            *watched.waits.0.lock().unwrap(),
+            1,
             "the watcher woke with no command to watch"
         );
         watched.add(PathBuf::from("/a command"));

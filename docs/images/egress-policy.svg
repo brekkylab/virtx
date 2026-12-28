@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="20 20 1660 610" width="1660" height="610" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<g fill="none" stroke="#7a71e0" stroke-width="3" stroke-dasharray="12 10">
+<rect x="40" y="80" width="1060" height="470" rx="24"/>
+<rect x="1240" y="80" width="420" height="470" rx="24"/>
+</g>
+<g font-size="36" font-weight="700" fill="#7a71e0">
+<text x="64" y="62">Server machine</text>
+<text x="1264" y="62">Internet</text>
+</g>
+<rect x="80" y="115" width="350" height="400" rx="20" fill="#3a3f4b" stroke="#6b7180" stroke-width="2"/>
+<rect x="600" y="115" width="460" height="400" rx="20" fill="#2b2f38" stroke="#5c6270" stroke-width="2"/>
+<g fill="#3d3a6b" stroke="#7a71e0" stroke-width="2">
+<rect x="100" y="188" width="310" height="44" rx="8"/>
+<rect x="100" y="263" width="310" height="44" rx="8"/>
+<rect x="100" y="358" width="310" height="44" rx="8"/>
+<rect x="100" y="443" width="310" height="44" rx="8"/>
+<rect x="620" y="188" width="420" height="44" rx="8"/>
+<rect x="620" y="263" width="420" height="44" rx="8"/>
+<rect x="1290" y="188" width="320" height="44" rx="8"/>
+<rect x="1290" y="263" width="320" height="44" rx="8"/>
+</g>
+<g fill="none" stroke="#858b97" stroke-width="2" stroke-dasharray="7 6">
+<rect x="1290" y="358" width="320" height="44" rx="8"/>
+<rect x="1290" y="443" width="320" height="44" rx="8"/>
+</g>
+<g font-size="30" font-weight="700" fill="#ffffff" text-anchor="middle">
+<text x="255" y="161">Sandbox</text>
+<text x="830" y="161">Gateway</text>
+</g>
+<g font-size="19" text-anchor="middle" fill="#e4e2ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+<text x="255" y="216">pypi.org</text>
+<text x="255" y="291">files.pythonhosted.org</text>
+<text x="255" y="386">example.com</text>
+<text x="255" y="471">1.1.1.1:443</text>
+<text x="1450" y="216">pypi.org</text>
+<text x="1450" y="291">files.pythonhosted.org</text>
+</g>
+<g font-size="18" text-anchor="middle" fill="#e4e2ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+<text x="830" y="216">allow domain pypi.org</text>
+<text x="830" y="291">allow domain files.pythonhosted.org</text>
+</g>
+<g font-size="19" text-anchor="middle" fill="#7d8390" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+<text x="1450" y="386">example.com</text>
+<text x="1450" y="471">1.1.1.1:443</text>
+</g>
+<g font-size="24" font-weight="700" fill="#ffffff" text-anchor="middle">
+<text x="830" y="378">The name does not resolve</text>
+<text x="830" y="463">The connection is refused</text>
+</g>
+<g font-size="18" fill="#a9afbb" text-anchor="middle">
+<text x="830" y="402">no rule allows the name</text>
+<text x="830" y="487">no rule allows the address</text>
+</g>
+<g fill="none" stroke="#7a71e0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+<path d="M414 210 H614"/><path d="M600 198 L614 210 L600 222"/>
+<path d="M414 285 H614"/><path d="M600 273 L614 285 L600 297"/>
+<path d="M1044 210 H1284"/><path d="M1270 198 L1284 210 L1270 222"/>
+<path d="M1044 285 H1284"/><path d="M1270 273 L1284 285 L1270 297"/>
+</g>
+<g fill="none" stroke="#d9606a" stroke-width="5" stroke-linecap="round">
+<path d="M414 380 H552"/><path d="M562 370 L582 390 M582 370 L562 390"/>
+<path d="M414 465 H552"/><path d="M562 455 L582 475 M582 455 L562 475"/>
+</g>
+<g font-size="22" fill="#7d8390">
+<path d="M64 597 H124" fill="none" stroke="#7a71e0" stroke-width="5" stroke-linecap="round"/>
+<path d="M110 585 L124 597 L110 609" fill="none" stroke="#7a71e0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="140" y="605">a rule allows it: the name resolves, and the connection goes</text>
+<path d="M860 597 H900 M910 587 L930 607 M930 587 L910 607" fill="none" stroke="#d9606a" stroke-width="5" stroke-linecap="round"/>
+<text x="948" y="605">no rule allows it: it ends at the gateway, outside the sandbox</text>
+</g>
+</svg>

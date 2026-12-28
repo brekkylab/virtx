@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="20 20 1660 610" width="1660" height="610" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<g fill="none" stroke="#7a71e0" stroke-width="3" stroke-dasharray="12 10">
+<rect x="620" y="80" width="1040" height="290" rx="24"/>
+<rect x="620" y="460" width="1040" height="150" rx="24"/>
+</g>
+<g font-size="32" font-weight="700" fill="#7a71e0">
+<text x="644" y="62">The sandbox's own disk, removed with the sandbox</text>
+<text x="644" y="442">A volume's storage, kept when the sandbox is removed</text>
+</g>
+<rect x="40" y="80" width="420" height="530" rx="20" fill="#3a3f4b" stroke="#6b7180" stroke-width="2"/>
+<g fill="#3d3a6b" stroke="#7a71e0" stroke-width="2">
+<rect x="70" y="143" width="360" height="44" rx="8"/>
+<rect x="70" y="273" width="360" height="44" rx="8"/>
+<rect x="70" y="513" width="360" height="44" rx="8"/>
+</g>
+<g fill="#2b2f38" stroke="#5c6270" stroke-width="2">
+<rect x="650" y="110" width="390" height="110" rx="16"/>
+<rect x="650" y="240" width="390" height="110" rx="16"/>
+<rect x="650" y="480" width="390" height="110" rx="16"/>
+</g>
+<g font-weight="700" fill="#ffffff" text-anchor="middle">
+<text x="250" y="124" font-size="30">Sandbox</text>
+<text x="845" y="160" font-size="28">Writable layer</text>
+<text x="845" y="290" font-size="28">Anonymous volume</text>
+<text x="845" y="530" font-size="28">Named volume</text>
+</g>
+<g font-size="20" text-anchor="middle" fill="#e4e2ff" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+<text x="250" y="172">/</text>
+<text x="250" y="302">/var/lib/docker</text>
+<text x="250" y="542">/notes</text>
+</g>
+<g font-size="19" fill="#a9afbb" text-anchor="middle">
+<text x="845" y="192">over the image, as the root's overlay</text>
+<text x="845" y="322">a directory outside that overlay</text>
+<text x="845" y="562">sandboxes mount it by its name</text>
+</g>
+<g font-size="22" fill="#7d8390">
+<text x="1068" y="158">An overlay cannot have its upper directory here,</text>
+<text x="1068" y="187">and Docker mounts one for each container</text>
+<text x="1068" y="288">An overlay can have its upper directory here,</text>
+<text x="1068" y="317">so Docker can keep its storage in it</text>
+<text x="1068" y="528">Its files outlive the sandbox, and other</text>
+<text x="1068" y="557">sandboxes can mount it at the same time</text>
+</g>
+<g fill="none" stroke="#7a71e0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+<path d="M434 165 H644"/><path d="M630 153 L644 165 L630 177"/>
+<path d="M434 295 H644"/><path d="M630 283 L644 295 L630 307"/>
+<path d="M434 535 H644"/><path d="M630 523 L644 535 L630 547"/>
+</g>
+</svg>

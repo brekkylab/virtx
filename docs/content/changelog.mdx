@@ -6,9 +6,123 @@ tableOfContents:
 ---
 
 import { Aside } from "@astrojs/starlight/components";
+import egressPolicy from "../images/egress-policy.svg";
 import portForwarding from "../images/port-forwarding.svg";
+import volumeMounts from "../images/volume-mounts.svg";
 
 What changed in each release of VirtX, newest first. Each release's full notes, the pull requests behind them and the files to download are on [GitHub releases](https://github.com/brekkylab/virtx/releases).
+
+## v0.4.0
+
+*Unreleased*
+
+### Choosing where a sandbox can connect
+
+An `egress_policy`, given as a sandbox is created, holds its network to the destinations you name: with one, a connection goes only where an `allow` rule matches it and no `deny` rule does. See [Networks and ports](/docs/tutorials/networks-ports/#only-where-it-needs-to-go).
+
+```python
+policy = EgressPolicy().allow("domain", "pypi.org").allow("domain", "files.pythonhosted.org")
+sandbox = await client.create_sandbox("python:3.12-slim", egress_policy=policy)
+```
+
+<img src={egressPolicy.src} width={egressPolicy.width} height={egressPolicy.height} alt="An egress policy that allows pypi.org and files.pythonhosted.org: the sandbox's connections to both go through the gateway to the internet, example.com does not resolve, and a connection to 1.1.1.1:443 is refused." />
+
+- **A name** resolves only where a `host` or `domain` rule allows it.
+- **An address** is reached only where an allowed name resolved to it, or an `ip` or `cidr` rule allows it.
+
+The policy is held at the sandbox's gateway, outside the guest, so a process cannot get around it by ignoring a proxy setting or bringing its own resolver. It lets through addresses, not names, so another site behind the same CDN as an allowed one is reached too.
+
+### Running Docker on a sandbox's own disk
+
+An entry of `volumes` with a path and no volume is an **anonymous volume**: a directory of the sandbox's own disk, outside the overlay that is its root. Docker mounts an overlay for each container it runs. Linux refuses one whose upper directory is on the root, and takes one there. See [Mounting volumes](/docs/tutorials/mounting-volumes/#give-a-sandbox-an-anonymous-volume).
+
+```python
+sandbox = await client.create_sandbox(
+    "docker:dind",
+    disk_gib=16,
+    volumes=[VolumeMount("/var/lib/docker")],
+)
+```
+
+<img src={volumeMounts.src} width={volumeMounts.width} height={volumeMounts.height} alt="Where a sandbox's paths are kept: its root is on its own disk, in the writable layer over the image; /var/lib/docker is an anonymous volume, a directory of that disk outside the overlay; /notes is a named volume, whose storage is kept when the sandbox is removed." />
+
+An anonymous volume starts empty, counts against `disk_gib`, and is removed with the sandbox.
+
+<Aside type="caution" title="Breaking changes">
+
+A Notion, Google Drive or OneDrive store in a volume is now a *source* of it, and "mount" means only a volume mounted into a sandbox. ([#540](https://github.com/brekkylab/virtx/pull/540)) `resize` answers the sandbox. ([#490](https://github.com/brekkylab/virtx/pull/490))
+
+| v0.3.0 | v0.4.0 |
+| --- | --- |
+| `SandboxVolume(volume, path)` in Python | `VolumeMount(path, volume)`, the path first |
+| `.volume(name, path)`, `.readonly_volume(name, path)` in Rust | `.volume(VolumeMount::new(path).volume(name))`, with `.readonly()` on the `VolumeMount` |
+| `volume.mount(path, source)` | `volume.add_source(path, source)`, `addSource` in Node.js |
+| `volume.mounts()` | `volume.sources()` |
+| `volume.unmount(path)` | `volume.remove_source(path)`, `removeSource` in Node.js |
+| `MountSource`, `MountType`, `VolumeMountListOutputItem` | `RemoteSource`, `SourceType`, `VolumeSource` |
+| `mount_type`, `mountType` in Node.js | `source_type`, `sourceType` in Node.js |
+| `SandboxResources`, with `up` | `Sandbox`, with `state` |
+
+- **Update the client and the server together.** The server answers a volume's sources at `/volumes/{name}/sources/`, not `/mounts/`, so between v0.3.0 and v0.4.0 the calls for them are answered `404`. The sources a volume already has are kept.
+- **On a Windows host, a volume v0.4.0 has mounted does not go back.** v0.3.0 shows its files' owners and modes as they were before that. ([#544](https://github.com/brekkylab/virtx/pull/544))
+- **Rust:** `Step` has a `Copy` variant, so a `match` that names each one needs an arm for it. ([#548](https://github.com/brekkylab/virtx/pull/548))
+- **C ABI:** `virtx_client_create_volume_mount`, `virtx_client_list_volume_mount` and `virtx_client_remove_volume_mount` end in `_source`. ([#540](https://github.com/brekkylab/virtx/pull/540))
+
+</Aside>
+
+### Features
+
+#### Sandboxes and network
+- Egress policy: a sandbox's network held to the names and addresses its rules allow. ([#539](https://github.com/brekkylab/virtx/pull/539))
+- Environment variables and a working directory for a command, as `exec`'s `env` and `cwd`. ([#538](https://github.com/brekkylab/virtx/pull/538))
+- A sandbox's state (`up`, `parked` or `exited`), size, creation time and tag in the server's answers. ([#490](https://github.com/brekkylab/virtx/pull/490))
+- Start and end times of a sandbox's jobs. ([#485](https://github.com/brekkylab/virtx/pull/485))
+- CPU and memory use of each sandbox's machine, for a server built over virtx on a Linux or macOS host. ([#542](https://github.com/brekkylab/virtx/pull/542))
+
+#### Images and volumes
+- Anonymous volumes: directories of a sandbox's own disk, where an overlay mounts and Docker runs containers. ([#524](https://github.com/brekkylab/virtx/pull/524))
+- `copy` in a recipe and `COPY` in a Dockerfile: a file or directory of your machine in the image. Only `virtx-stdio`, the server a client starts on its own machine, builds one; `virtx-server-tcp` refuses it with `400`. ([#548](https://github.com/brekkylab/virtx/pull/548))
+- A volume's remote stores as its sources, apart from the volumes mounted into a sandbox. ([#540](https://github.com/brekkylab/virtx/pull/540))
+- Image references with a registry's port, such as `localhost:5000/name:tag`. ([#509](https://github.com/brekkylab/virtx/pull/509))
+
+#### Clients and servers
+- `@brekkylab/virtx-web` built, tested and published to npm with each release. ([#455](https://github.com/brekkylab/virtx/pull/455))
+- `virtx login` without a new sign-in while the session it keeps still works, and `--force` for one. ([#483](https://github.com/brekkylab/virtx/pull/483))
+- `virtx-server-tcp` in a container or on Kubernetes without privileges, given `/dev/kvm` and its group. ([#525](https://github.com/brekkylab/virtx/pull/525))
+
+#### Machines and built-in programs
+- Guest kernel on Linux 7.3, from libkrunfw 6.0.0. ([#454](https://github.com/brekkylab/virtx/pull/454))
+- libkrun 2.0.0. On a Windows host, the first mount of a volume an earlier release made takes longer, as its files' owners and modes are brought over. ([#544](https://github.com/brekkylab/virtx/pull/544))
+- `display` on the image's own Xvfb where it has one, for programs that draw with OpenGL. ([#449](https://github.com/brekkylab/virtx/pull/449))
+
+### Fixes
+- Docker's start with its defaults in a sandbox on a Windows host. ([#501](https://github.com/brekkylab/virtx/pull/501))
+- `ELOOP` or `ENOTDIR` for a request on a symlink or junction in a volume on a Windows host, as on a Linux host. ([#456](https://github.com/brekkylab/virtx/pull/456))
+- Owner and mode of a volume's file kept through an open with `O_TRUNC` on a Windows host. ([#486](https://github.com/brekkylab/virtx/pull/486))
+- Stop of `virtx-server-tcp` no longer held up by a client that follows a log. ([#541](https://github.com/brekkylab/virtx/pull/541))
+- Bold in `virtx rmi`'s question under an empty `NO_COLOR`. ([#511](https://github.com/brekkylab/virtx/pull/511))
+- Python types that type checkers accept, for `complete()`, `log()`, image transfers, `Client.spawn()` and the C library's functions. ([#477](https://github.com/brekkylab/virtx/pull/477), [#469](https://github.com/brekkylab/virtx/pull/469), [#493](https://github.com/brekkylab/virtx/pull/493), [#531](https://github.com/brekkylab/virtx/pull/531))
+
+### Docs
+- Early access to GPU sandboxes on VirtX cloud, and where to ask for it. ([#452](https://github.com/brekkylab/virtx/pull/452))
+- Port-forwarding examples on a service their sandbox's image has. ([#470](https://github.com/brekkylab/virtx/pull/470))
+- Where Chrome listens and writes its port, in Driving your browser. ([#492](https://github.com/brekkylab/virtx/pull/492))
+- Troubleshooting for built-in programs. ([#482](https://github.com/brekkylab/virtx/pull/482))
+- CLI reference with `--quiet`, `--digests`, `login --scope`, the Images options' long forms and a Dockerfile from stdin. ([#464](https://github.com/brekkylab/virtx/pull/464), [#523](https://github.com/brekkylab/virtx/pull/523))
+- `VIRTX_PREFAULT_MEMORY` and `NO_COLOR` among the environment variables. ([#494](https://github.com/brekkylab/virtx/pull/494), [#508](https://github.com/brekkylab/virtx/pull/508))
+- Links to Ailoy for building the agent, in the overview and README, and package descriptions that say virtx is open source. ([#498](https://github.com/brekkylab/virtx/pull/498), [#505](https://github.com/brekkylab/virtx/pull/505), [#506](https://github.com/brekkylab/virtx/pull/506))
+
+### CI, tests and maintenance
+- Bug report form, and a pull request template with this repository's commands. ([#545](https://github.com/brekkylab/virtx/pull/545), [#499](https://github.com/brekkylab/virtx/pull/499))
+- `AGENTS.md` on the machine tests' variables and the `browser` abin's downloads. ([#504](https://github.com/brekkylab/virtx/pull/504), [#507](https://github.com/brekkylab/virtx/pull/507))
+- `docread`'s build from scratch, with docling's own crates held to its version. ([#543](https://github.com/brekkylab/virtx/pull/543))
+- Guest kernel build with retries of its source download. ([#502](https://github.com/brekkylab/virtx/pull/502))
+- `cargo xtask init` on the submodule URLs in `.gitmodules`, with dependency updates. ([#532](https://github.com/brekkylab/virtx/pull/532))
+- actions/setup-node 7.2.0 and astral-sh/setup-uv 10.4.2. ([#481](https://github.com/brekkylab/virtx/pull/481))
+- Unit tests for `virtx-core`'s image, sandbox, volume, project and package clients. ([#463](https://github.com/brekkylab/virtx/pull/463), [#471](https://github.com/brekkylab/virtx/pull/471), [#488](https://github.com/brekkylab/virtx/pull/488), [#528](https://github.com/brekkylab/virtx/pull/528))
+- Unit tests for the `virtx` command. ([#462](https://github.com/brekkylab/virtx/pull/462), [#495](https://github.com/brekkylab/virtx/pull/495), [#527](https://github.com/brekkylab/virtx/pull/527), [#529](https://github.com/brekkylab/virtx/pull/529), [#530](https://github.com/brekkylab/virtx/pull/530))
+- Tests for the Rust, Python and Node.js packages that need no server. ([#453](https://github.com/brekkylab/virtx/pull/453), [#503](https://github.com/brekkylab/virtx/pull/503), [#533](https://github.com/brekkylab/virtx/pull/533), [#534](https://github.com/brekkylab/virtx/pull/534), [#535](https://github.com/brekkylab/virtx/pull/535), [#536](https://github.com/brekkylab/virtx/pull/536))
+- Unit tests for the guest agent and the `browser` abin. ([#433](https://github.com/brekkylab/virtx/pull/433), [#487](https://github.com/brekkylab/virtx/pull/487), [#496](https://github.com/brekkylab/virtx/pull/496))
 
 ## v0.3.0
 

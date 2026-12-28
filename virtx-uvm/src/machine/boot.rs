@@ -392,6 +392,17 @@ pub(super) fn boot(
             payload.append_cmdline("pci=off");
         }
     }
+    // A vCPU with nothing to do polls for up to 25 us before it halts, where its last halt was no
+    // longer than that: two processes that wait on each other, as a pipe's two ends do, then go
+    // on without the halt and the interrupt between vCPUs that each turn takes of the hypervisor.
+    // The driver is KVM's guests' alone, and loads by itself only where the host says a vCPU has
+    // a CPU to itself. No longer than 25 us, since the host's CPU is polled away from the
+    // machines beside this one.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    payload.append_cmdline(
+        "cpuidle_haltpoll.force=1 haltpoll.guest_halt_poll_ns=25000 \
+         haltpoll.guest_halt_poll_grow_start=10000",
+    );
 
     let mut boot_root =
         FsDevice::new_null(ROOT_TAG).map_err(|e| Error::vmm("making the boot root", e))?;

@@ -119,8 +119,6 @@ impl Watched {
     /// is the first command watched: a watcher with commands to look at is not parked.
     fn add(&self, own: PathBuf) {
         let mut commands = self.commands.lock().unwrap();
-        // The watcher parks only while the map is empty, so only the empty-to-non-empty
-        // transition has a waiter to wake, and the check is made under the map's lock.
         let first = commands.is_empty();
         commands.insert(own, Thrash::default());
         drop(commands);

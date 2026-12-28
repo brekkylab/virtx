@@ -4,6 +4,7 @@ description: "Create a volume, mount it into sandboxes, and add remote sources s
 ---
 
 import { Tabs, TabItem } from "@astrojs/starlight/components";
+import volumeMounts from "../../images/volume-mounts.svg";
 
 A **volume** is named storage that exists apart from any sandbox.
 You mount it at a path in a sandbox, read-write or read-only, and it is kept when the sandbox is removed.
@@ -162,6 +163,9 @@ Docker mounts one for a container it runs, its upper directory in Docker's stora
 With that on the root, `dockerd` in the `docker:dind` image starts and pulls an image, and `docker run` then fails as it mounts the container's overlay.
 
 An **anonymous volume** is a directory of the sandbox's own disk, outside that overlay, mounted at the path you give.
+
+<img src={volumeMounts.src} width={volumeMounts.width} height={volumeMounts.height} alt="Where three paths of a sandbox are kept. / is the writable layer over the image, on the sandbox's own disk, where an overlay cannot have its upper directory. /var/lib/docker is an anonymous volume, a directory of the same disk outside that overlay, where one can. Both are removed with the sandbox. /notes is a named volume, whose storage is kept when the sandbox is removed, and which other sandboxes can mount at the same time." />
+
 An entry of `volumes` with a path and no volume makes one:
 
 <Tabs syncKey="lang">

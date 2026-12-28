@@ -14,7 +14,7 @@ An image can be built from a recipe in code, or from a Dockerfile.
 
 ### From a recipe
 
-A recipe is a base image plus the steps to run on it: `.run(command)`, `.env(key, value)`, and `.workdir(directory)`, chained in the order they run. In Rust, each is a `.step(...)`: `Step::run`, `Step::env` and `Step::workdir`.
+A recipe is a base image plus the steps to run on it: `.run(command)`, `.env(key, value)`, `.workdir(directory)` and `.copy(source, destination)`, chained in the order they run. In Rust, each is a `.step(...)`: `Step::run`, `Step::env`, `Step::workdir` and `Step::copy`. A `copy` puts a file or directory of your machine, named by its absolute path, into the image; only a server spawned on your machine builds it.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -56,7 +56,7 @@ let digest = client.build_image(recipe, "jq:latest").complete(true).await?;
 
 ### From a Dockerfile
 
-VirtX reads a Dockerfile as a recipe, so it supports a subset of Dockerfile syntax: a single stage with only `FROM`, `RUN`, `ENV` (in the `ENV key=value` form) and `WORKDIR`, and no `AS` stage name. Any other instruction fails with an error that names its line.
+VirtX reads a Dockerfile as a recipe, so it supports a subset of Dockerfile syntax: a single stage with only `FROM`, `RUN`, `ENV` (in the `ENV key=value` form), `WORKDIR` and `COPY` (one source and one destination, no flags), and no `AS` stage name. A `COPY`'s relative source is under the directory `virtx build` is given, and is read from your machine, so a Dockerfile with one is built by a spawned server, not one over `--host`. Any other instruction fails with an error that names its line.
 
 ```dockerfile
 FROM alpine:latest
@@ -324,11 +324,11 @@ From a shell, `virtx image prune` does the same. `virtx-server-tcp` also prunes 
 
    **Fix:** Remove the sandbox, or let the build finish, then try again.
 
-4. **`Dockerfile:N: … is not one of FROM, RUN, ENV and WORKDIR`**
+4. **`Dockerfile:N: … is not one of FROM, RUN, ENV, WORKDIR and COPY`**
 
-   **Cause:** The Dockerfile uses another instruction, such as `COPY`, `CMD` or `USER`.
+   **Cause:** The Dockerfile uses another instruction, such as `CMD` or `USER`.
 
-   **Fix:** Drop it. Put files in with [Reading and writing files](/docs/tutorials/reading-writing-files/), and start programs with `exec`.
+   **Fix:** Drop it, and start programs with `exec`.
 
 5. **`Dockerfile:N: ENV with a bare word …`**
 

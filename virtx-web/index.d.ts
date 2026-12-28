@@ -63,7 +63,11 @@ export type ImageName = ImageTag | ImageDigest
 /** A full `sha256:` or `sha512:` digest is a digest, any other string a tag. */
 export function imageName(image: string | ImageName): ImageName
 
-export type Step = { run: string } | { env: { key: string; value: string } } | { workdir: string }
+export type Step =
+  | { run: string }
+  | { env: { key: string; value: string } }
+  | { workdir: string }
+  | { copy: { from: string; to: string } }
 
 /** A base and the steps over it. Each step returns the recipe, so they chain. */
 export class Recipe {
@@ -76,6 +80,8 @@ export class Recipe {
   env(key: string, value: string): this
   /** Where later steps run, and the built image's working directory. */
   workdir(directory: string): this
+  /** The file or directory at `source`, an absolute path on the server's machine, at `destination` in the image: built only by a server on this machine, as `Client.spawn` starts one. */
+  copy(source: string, destination: string): this
   toJSON(): { v: 1; base: string; steps: Step[] }
 }
 

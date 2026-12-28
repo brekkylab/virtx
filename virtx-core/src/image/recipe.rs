@@ -59,9 +59,10 @@ impl Recipe {
     /// Takes text rather than a path, since its origin (a file, a request, a rendered template)
     /// is the caller's business; refusal line numbers point into the text given.
     ///
-    /// One stage, and only `FROM`, `RUN`, `ENV` and `WORKDIR`. Anything else is refused at its
-    /// line: an image with `CMD` or `USER` is not what this would build, and there is no side
-    /// channel to report what was skipped.
+    /// One stage, and only `FROM`, `RUN`, `ENV`, `WORKDIR` and `COPY`. Anything else is refused
+    /// at its line: an image with `CMD` or `USER` is not what this would build, and there is no
+    /// side channel to report what was skipped. A `COPY` keeps its source as written: a relative
+    /// one is relative to a build context this text does not know, which the caller resolves.
     ///
     /// ```
     /// # use virtx_core::{Recipe, Step};
@@ -195,9 +196,32 @@ impl Recipe {
                     );
                     steps.push(Step::Workdir(rest.to_string()));
                 }
+                // One source and one destination, as words or as a JSON array for paths with
+                // spaces. No flags: a copy is owned by root and keeps each file's mode.
+                "COPY" => {
+                    anyhow::ensure!(
+                        !rest.starts_with("--"),
+                        "Dockerfile:{line}: COPY with a flag — this copies as root, keeping \
+                         each file's mode, and takes none"
+                    );
+                    let words: Vec<String> = match rest.starts_with('[') {
+                        true => serde_json::from_str(rest).with_context(|| {
+                            format!(
+                                "Dockerfile:{line}: COPY's array is not a JSON array of strings"
+                            )
+                        })?,
+                        false => rest.split_whitespace().map(str::to_owned).collect(),
+                    };
+                    let [from, to] = <[String; 2]>::try_from(words).map_err(|_| {
+                        anyhow::anyhow!(
+                            "Dockerfile:{line}: COPY takes one source and one destination"
+                        )
+                    })?;
+                    steps.push(Step::Copy { from, to });
+                }
                 other => anyhow::bail!(
-                    "Dockerfile:{line}: {other} is not one of FROM, RUN, ENV and WORKDIR, \
-                     which is all a declaration has"
+                    "Dockerfile:{line}: {other} is not one of FROM, RUN, ENV, WORKDIR and \
+                     COPY, which is all a declaration has"
                 ),
             }
         }
@@ -265,6 +289,14 @@ pub enum Step {
 
     /// Where later steps run, and the built image's working directory.
     Workdir(String),
+
+    /// The file or directory at `from` on the machine the server runs on, an absolute path,
+    /// put at `to` in the image, owned by root and with each file's mode: a file at `to`, or
+    /// in it where `to` ends with `/` or is a directory; a directory's contents under `to`.
+    /// A relative `to` is under the working directory.
+    ///
+    /// Only a server on the client's own machine builds one, as it reads that machine's files.
+    Copy { from: String, to: String },
 }
 
 impl Step {
@@ -285,12 +317,20 @@ impl Step {
     pub fn workdir(dir: impl Into<String>) -> Self {
         Step::Workdir(dir.into())
     }
+
+    /// The file or directory at `from` on the server's machine, put at `to` in the image.
+    pub fn copy(from: impl Into<String>, to: impl Into<String>) -> Self {
+        Step::Copy {
+            from: from.into(),
+            to: to.into(),
+        }
+    }
 }
 
 /// A bare string is a `RUN`.
 ///
 /// `RUN` is the only instruction that is a single string, so a lone command is unambiguous.
-/// Other steps have no conversion; use [`Step::env`] and [`Step::workdir`].
+/// Other steps have no conversion; use [`Step::env`], [`Step::workdir`] and [`Step::copy`].
 impl From<&str> for Step {
     fn from(command: &str) -> Self {
         Step::run(command)
@@ -310,6 +350,7 @@ impl fmt::Display for Step {
             Step::Run(command) => write!(f, "RUN {command}"),
             Step::Env { key, value } => write!(f, "ENV {key}={value}"),
             Step::Workdir(dir) => write!(f, "WORKDIR {dir}"),
+            Step::Copy { from, to } => write!(f, "COPY {from} {to}"),
         }
     }
 }
@@ -401,12 +442,32 @@ mod tests {
             ),
             (
                 "FROM a\nCMD [\"sh\"]",
-                "Dockerfile:2: CMD is not one of FROM, RUN, ENV and WORKDIR",
+                "Dockerfile:2: CMD is not one of FROM, RUN, ENV, WORKDIR and COPY",
             ),
             // A continued instruction is at the line it starts on, and those after it count on.
             (
                 "FROM a\nRUN a \\\n  b\nUSER me",
                 "Dockerfile:4: USER is not one of",
+            ),
+            (
+                "FROM a\nCOPY",
+                "Dockerfile:2: COPY takes one source and one destination",
+            ),
+            (
+                "FROM a\nCOPY a",
+                "Dockerfile:2: COPY takes one source and one destination",
+            ),
+            (
+                "FROM a\nCOPY a b c",
+                "Dockerfile:2: COPY takes one source and one destination",
+            ),
+            (
+                "FROM a\nCOPY --chown=1 a b",
+                "Dockerfile:2: COPY with a flag",
+            ),
+            (
+                "FROM a\nCOPY [\"a\", 1]",
+                "Dockerfile:2: COPY's array is not",
             ),
             ("# nothing\n", "this Dockerfile has no FROM"),
         ] {
@@ -416,18 +477,39 @@ mod tests {
     }
 
     #[test]
+    fn copy_takes_its_source_as_written_and_an_array_for_paths_with_spaces() {
+        let read = Recipe::from_dockerfile(
+            "FROM a\nCOPY bin/app /usr/local/bin/\nCOPY [\"my dir\", \"/opt/my dir\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read.steps,
+            [
+                Step::copy("bin/app", "/usr/local/bin/"),
+                Step::copy("my dir", "/opt/my dir"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_recipe_is_written_with_its_version_and_reads_back_as_it_was() {
         let recipe = Recipe::new("alpine:3.20")
             .step("true")
             .step(Step::env("A", "1"))
-            .step(Step::workdir("/w"));
+            .step(Step::workdir("/w"))
+            .step(Step::copy("/src/app", "/app"));
         let written = serde_json::to_value(&recipe).unwrap();
         assert_eq!(
             written,
             json!({
                 "v": 1,
                 "base": "alpine:3.20",
-                "steps": [{"run": "true"}, {"env": {"key": "A", "value": "1"}}, {"workdir": "/w"}],
+                "steps": [
+                    {"run": "true"},
+                    {"env": {"key": "A", "value": "1"}},
+                    {"workdir": "/w"},
+                    {"copy": {"from": "/src/app", "to": "/app"}},
+                ],
             })
         );
         assert_eq!(serde_json::from_value::<Recipe>(written).unwrap(), recipe);
@@ -456,6 +538,10 @@ mod tests {
         assert_eq!(Step::run("apk add jq").to_string(), "RUN apk add jq");
         assert_eq!(Step::env("TZ", "UTC").to_string(), "ENV TZ=UTC");
         assert_eq!(Step::workdir("/work").to_string(), "WORKDIR /work");
+        assert_eq!(
+            Step::copy("/src/app", "/app").to_string(),
+            "COPY /src/app /app"
+        );
         assert_eq!(Step::from(String::from("true")), Step::run("true"));
     }
 }

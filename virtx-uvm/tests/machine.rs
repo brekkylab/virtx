@@ -2600,6 +2600,33 @@ async fn a_sandbox_bridges_a_network_namespace_as_a_container_engine_does(home: 
     close(sandbox).await;
 }
 
+/// CRIU in a sandbox checkpoints a process, which is then gone, and restores it: with its pid, and
+/// going on from what it held in memory.
+async fn a_sandbox_s_process_is_checkpointed_and_restored(home: Home) {
+    let mut args = SandboxCreateArgs::new(DEBIAN);
+    args.memory_mib = Some(1024);
+    let sandbox = home.sandbox(&args, None).await;
+    let criu =
+        "{ apt-get update && apt-get install -y --no-install-recommends criu; } >/tmp/apt 2>&1 \\
+            || { tail -5 /tmp/apt; exit 9; }
+        cd /tmp && mkdir kept
+        criu check >said 2>&1 || { cat said; exit 1; }
+        setsid sh -c 'i=0; while :; do i=$((i + 1)); echo $i > /tmp/count; sleep 0.05; done' \\
+            </dev/null >/dev/null 2>&1 &
+        pid=$!
+        until [ \"$(cat count 2>/dev/null)\" -ge 20 ] 2>/dev/null; do sleep 0.05; done
+        criu dump -t $pid -D kept >said 2>&1 || { tail -5 said; exit 2; }
+        wait $pid
+        at=$(cat count); rm count
+        criu restore -d -D kept >said 2>&1 || { tail -5 said; exit 3; }
+        until [ -s count ]; do sleep 0.05; done
+        kill -0 $pid || exit 4
+        [ \"$(cat count)\" -gt $at ] || exit 5";
+    let ran = run(&sandbox, &["sh", "-c", criu], None).await.unwrap();
+    assert_eq!(ran, (vec![], 0));
+    close(sandbox).await;
+}
+
 async fn a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config(home: Home) {
     let mut args = SandboxCreateArgs::new(DEBIAN);
     args.memory_mib = Some(1024);
@@ -4582,6 +4609,7 @@ fn main() -> ExitCode {
         a_sandbox_s_port_on_local_is_reached_while_it_is_taken,
         a_sandbox_s_iptables_adds_the_rules_a_container_engine_does,
         a_sandbox_bridges_a_network_namespace_as_a_container_engine_does,
+        a_sandbox_s_process_is_checkpointed_and_restored,
         the_embedder_decides_and_hears_of_each_flow_to_the_internet,
         a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config,
         a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it,

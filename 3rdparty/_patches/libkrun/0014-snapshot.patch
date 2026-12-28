@@ -11,23 +11,23 @@ KVM on x86_64 alone. A snapshot is a host's own: its vCPU state names the host's
 
 It can go once libkrun saves and restores a machine itself, with the devices virtx attaches.
 ---
- src/arch/src/x86_64/linux/msr.rs               |   5 +
- src/devices/src/virtio/console/device.rs       |  75 ++-
- src/devices/src/virtio/console/port.rs         |   5 +
- src/devices/src/virtio/device.rs               |  96 ++++
- src/devices/src/virtio/fs/device.rs            |  52 ++-
- src/devices/src/virtio/fs/server.rs            |  12 +-
- src/devices/src/virtio/mmio.rs                 |  15 +
- src/devices/src/virtio/mod.rs                  |   1 +
- src/devices/src/virtio/snapshot.rs             |  70 +++
- src/libkrun/src/api/vmm_builder.rs             |  38 ++
- src/libkrun/src/vmm/builder.rs                 | 133 ++++--
- src/libkrun/src/vmm/device_manager/kvm/mmio.rs |   8 +-
- src/libkrun/src/vmm/linux/vstate.rs            | 127 +++++-
- src/libkrun/src/vmm/mod.rs                     |  46 +-
- src/libkrun/src/vmm/resources.rs               |   5 +
- src/libkrun/src/vmm/snapshot.rs                | 604 +++++++++++++++++++++++++
- 16 files changed, 1198 insertions(+), 94 deletions(-)
+ src/arch/src/x86_64/linux/msr.rs              |   5 +
+ src/devices/src/virtio/console/device.rs      |  75 ++-
+ src/devices/src/virtio/console/port.rs        |   5 +
+ src/devices/src/virtio/device.rs              |  96 +++
+ src/devices/src/virtio/fs/device.rs           |  52 +-
+ src/devices/src/virtio/fs/server.rs           |  12 +-
+ src/devices/src/virtio/mmio.rs                |  15 +
+ src/devices/src/virtio/mod.rs                 |   1 +
+ src/devices/src/virtio/snapshot.rs            |  70 ++
+ src/libkrun/src/api/vmm_builder.rs            |  38 ++
+ src/libkrun/src/vmm/builder.rs                | 133 +++-
+ .../src/vmm/device_manager/kvm/mmio.rs        |   8 +-
+ src/libkrun/src/vmm/linux/vstate.rs           | 127 +++-
+ src/libkrun/src/vmm/mod.rs                    |  46 +-
+ src/libkrun/src/vmm/resources.rs              |   5 +
+ src/libkrun/src/vmm/snapshot.rs               | 611 ++++++++++++++++++
+ 16 files changed, 1205 insertions(+), 94 deletions(-)
  create mode 100644 src/devices/src/virtio/snapshot.rs
  create mode 100644 src/libkrun/src/vmm/snapshot.rs
 
@@ -1219,10 +1219,10 @@ index bf1b5f75..605a4961 100644
  
 diff --git a/src/libkrun/src/vmm/snapshot.rs b/src/libkrun/src/vmm/snapshot.rs
 new file mode 100644
-index 00000000..41da26ce
+index 00000000..ad9519ab
 --- /dev/null
 +++ b/src/libkrun/src/vmm/snapshot.rs
-@@ -0,0 +1,604 @@
+@@ -0,0 +1,611 @@
 +//! A paused machine written to a directory, and read back to restore it in a fresh process on
 +//! the same host: KVM x86_64 only.
 +//!
@@ -1325,6 +1325,13 @@ index 00000000..41da26ce
 +        .collect()
 +}
 +
++/// Whether `page`, a page at most, is all zero: compared whole rather than byte by byte, since
++/// every page of the guest's RAM is asked of while the guest is paused.
++fn is_zero(page: &[u8]) -> bool {
++    static ZERO: [u8; PAGE] = [0; PAGE];
++    page == &ZERO[..page.len()]
++}
++
 +/// The guest's RAM into `path`, region after region, leaving a hole for every zero page.
 +fn write_memory(path: &Path, mem: &GuestMemoryMmap) -> io::Result<()> {
 +    let file = File::create(path)?;
@@ -1338,14 +1345,14 @@ index 00000000..41da26ce
 +        while page < len {
 +            let end = (page + PAGE).min(len);
 +            // Runs of non-zero pages are written at once.
-+            if bytes[page..end].iter().all(|b| *b == 0) {
++            if is_zero(&bytes[page..end]) {
 +                page = end;
 +                continue;
 +            }
 +            let mut run_end = end;
 +            while run_end < len {
 +                let next = (run_end + PAGE).min(len);
-+                if bytes[run_end..next].iter().all(|b| *b == 0) {
++                if is_zero(&bytes[run_end..next]) {
 +                    break;
 +                }
 +                run_end = next;

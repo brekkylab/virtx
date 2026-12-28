@@ -2024,48 +2024,25 @@ const BODY_LIMIT: usize = 2 << 20;
 
 /// A request's body, whole: refused `413` `too_large` past [`BODY_LIMIT`], and `400` `invalid` if
 /// it broke off, as any refusal here is, in the protocol's envelope rather than as text.
-///
-/// A body past the limit is still read to its end, and what comes after the limit let go of as
-/// it comes, before it is refused: answered with its body unread, the connection is closed with
-/// it unread and reset, on any system, so a client still sending sees the reset and never the
-/// `413`. The files endpoints read the rest of a body for the same reason. What is read has no
-/// bound: a client that sends a JSON body here has been let in already, and may write a file of
-/// any size.
 struct Whole(Bytes);
 
 impl<S: Send + Sync> FromRequest<S> for Whole {
     type Rejection = Refused;
 
     async fn from_request(request: Request, _: &S) -> Result<Self, Refused> {
-        let mut body = request.into_body();
-        let mut whole = Vec::new();
-        let mut over = false;
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| invalid(format!("the body broke off: {e}")))?;
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
-            if over {
-                continue;
-            }
-            if whole.len() + data.len() > BODY_LIMIT {
-                over = true;
-                whole = Vec::new();
-                continue;
-            }
-            whole.extend_from_slice(&data);
-        }
-        if over {
-            return Err(refused(
+        let body = http_body_util::Limited::new(request.into_body(), BODY_LIMIT);
+        match body.collect().await {
+            Ok(whole) => Ok(Whole(whole.to_bytes())),
+            Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(refused(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "too_large",
                 format!(
                     "the body is over the server's limit of {} MiB",
                     BODY_LIMIT >> 20
                 ),
-            ));
+            )),
+            Err(e) => Err(invalid(format!("the body broke off: {e}"))),
         }
-        Ok(Whole(Bytes::from(whole)))
     }
 }
 

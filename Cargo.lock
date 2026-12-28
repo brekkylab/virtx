@@ -3953,6 +3953,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "http",
+ "http-body",
  "http-body-util",
  "http-over-x",
  "jsonwebtoken",

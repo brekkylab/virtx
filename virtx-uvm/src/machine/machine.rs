@@ -50,7 +50,7 @@ pub struct MachineConfig {
     /// command it runs, is given. Its entrypoint and command are not run.
     pub config: Config,
 
-    /// The disk its writes go to, the overlay's upper layer: one [`create_upper`] made, which no
+    /// The disk its writes go to, the overlay's upper layer: one `create_upper` made, which no
     /// other machine runs over while this one does.
     pub upper: PathBuf,
 
@@ -538,7 +538,7 @@ impl Machine {
     }
 
     /// Have the guest put what it has written on its disks and end, killing it if it has not
-    /// by [`STOP_TIMEOUT`], and answer once its process has ended and let go of what it held,
+    /// by `STOP_TIMEOUT`, and answer once its process has ended and let go of what it held,
     /// so [`recv`](Machine::recv) ends.
     pub fn stop(&self) {
         let _ = wire::send(&mut *self.ctrlin.lock().unwrap(), &CtrlReq::Shutdown);
@@ -562,7 +562,7 @@ impl Machine {
     /// Ask `request` of the guest's files, with `data` for a [`Write`](IoReq::Write),
     /// and wait for the answer, with what it read for a [`Read`](IoReq::Read). One
     /// request at a time: another waits until this one is answered, and neither waits past
-    /// [`IO_TIMEOUT`]. One given up on is not asked, unless it already was.
+    /// `IO_TIMEOUT`. One given up on is not asked, unless it already was.
     pub fn io(&self, request: &IoReq, data: &[u8]) -> Result<(IoResp, Vec<u8>)> {
         let deadline = Instant::now() + IO_TIMEOUT;
         let (answer, answered) = mpsc::sync_channel(1);

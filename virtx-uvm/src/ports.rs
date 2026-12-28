@@ -67,7 +67,7 @@ fn tcp_websocket(
 
 /// `/sandboxes/{id}/ports/{port}` of `sandbox`, a WebSocket of `virtx.tcp` carrying a TCP
 /// connection to the port in its machine: closed at once, saying why, when the port is not
-/// reached, such as while no machine runs. Refused as [`tcp_websocket`] says, and
+/// reached, such as while no machine runs. Refused as `tcp_websocket` says, and
 /// [`NotFound`](SandboxError::NotFound) for a port the sandbox was not made with.
 pub fn port(
     sandbox: &Arc<Sandbox>,
@@ -147,7 +147,7 @@ fn close_reason(said: &str) -> String {
 /// taken by this client while it is open, and the next connection a process makes to it carried
 /// in it. The connection is said with an empty binary message; the client answers it with
 /// another once it has reached what the port is, and the process's `connect` succeeds then, or
-/// closes the WebSocket, which refuses it. Refused as [`tcp_websocket`] says, and
+/// closes the WebSocket, which refuses it. Refused as `tcp_websocket` says, and
 /// [`NotFound`](SandboxError::NotFound) for a port the sandbox was not made with: before the port
 /// is taken, so a request refused takes no connection.
 pub fn client_port(

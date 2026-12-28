@@ -3437,6 +3437,37 @@ async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Hom
     home.volumes.remove("data").unwrap();
 }
 
+/// A sandbox's requests to a volume are done by the vCPU that asks, with no interrupt to say so,
+/// but for one that may take as long as a file is large, such as an `fsync`: its vCPU would run
+/// nothing else until it was done.
+async fn a_volume_s_requests_are_done_by_the_vcpu_that_asks_but_the_long_ones(home: Home) {
+    home.volumes.create("here").unwrap();
+    let args = SandboxCreateArgs {
+        volumes: vec![VolumeMount {
+            volume: Some("here".into()),
+            path: "/here".into(),
+            readonly: false,
+        }],
+        ..small()
+    };
+    let sandbox = home.sandbox(&args, None).await;
+    let count = "shares=\" $(cd /sys/bus/virtio/drivers/virtiofs && echo virtio*) \"
+        interrupts() {
+            awk -v shares=\"$shares\" 'index(shares, \" \" $NF \" \") { for (i = 2; i < NF; i++) if ($i ~ /^[0-9]+$/) n += $i }
+                END { print n + 0 }' /proc/interrupts
+        }
+        before=$(interrupts)
+        dd if=/dev/zero of=/here/small bs=1k count=1000 2>/dev/null
+        written=$(interrupts)
+        for i in $(seq 100); do echo $i >> /here/synced; fsync /here/synced; done
+        synced=$(interrupts)
+        [ $((written - before)) -lt 100 ] && echo written
+        [ $((synced - written)) -ge 100 ] && echo synced";
+    let (lines, _) = run(&sandbox, &["sh", "-c", count], None).await.unwrap();
+    assert_eq!(lines, ["written", "synced"]);
+    close(sandbox).await;
+}
+
 /// A volume's file that a write through `>` empties keeps its owner and mode: the guest's
 /// kernel opens a file it has looked up with `O_TRUNC` for that write, rather than creating
 /// it. A writer without CAP_FSETID, as `nobody` is and root is not, also clears its setuid
@@ -4603,6 +4634,7 @@ fn main() -> ExitCode {
         a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_runs,
         a_machine_that_did_not_start_tells_why_without_this_host_s_paths,
         a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go,
+        a_volume_s_requests_are_done_by_the_vcpu_that_asks_but_the_long_ones,
         a_sandbox_mounting_many_volumes_reaches_each,
         a_parked_sandbox_holds_its_volume_against_removal,
         a_volume_mounted_over_etc_is_left_without_a_resolver_file,

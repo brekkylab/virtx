@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khj809 <onsealeatang@gmail.com>
+Date: Tue, 29 Dec 2026 02:10:00 +0900
+Subject: virtiofs-long-requests: a request that may take the host long goes to the device's worker, not to a synchronous queue
+
+## Why virtx needs it
+
+A volume is a virtio-fs share, whose requests go to a synchronous queue where the device has them: the vCPU that asks runs the host's side of it itself, and nothing of the guest until it is done. An `fsync` waits for everything written to the file to reach the host's storage, so a sandbox of one vCPU stops for as long: about 3 seconds for 2 GB, its other processes and the agent with it.
+
+## What it changes
+
+`fsync` of a file or a directory, `syncfs`, `fallocate` and `copy_file_range` go to the worker's queue, as upstream has a blocking lock go there. Each of them may move or wait for as much data as a file has; every other request is bounded by the size of one.
+
+## When it can go
+
+When the kernel libkrunfw bundles sends these to the request queues itself, or gives a request on a synchronous queue a way to be finished later.
+---
+ fs/fuse/virtio_fs.c | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
+index 4de15d9..a2bbd39 100644
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -1582,6 +1582,26 @@ out:
+ 	return ret;
+ }
+ 
++/*
++ * Whether a request may take the host long: a wait for another task's lock, or for as much
++ * data as a file has. On a synchronous queue its vCPU would run nothing until it is done.
++ */
++static bool virtio_fs_req_is_long(const struct fuse_req *req)
++{
++	switch (req->in.h.opcode) {
++	case FUSE_SETLKW:
++	case FUSE_FSYNC:
++	case FUSE_FSYNCDIR:
++	case FUSE_SYNCFS:
++	case FUSE_FALLOCATE:
++	case FUSE_COPY_FILE_RANGE:
++	case FUSE_COPY_FILE_RANGE_64:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+ {
+ 	unsigned int cpu, queue_id;
+@@ -1595,9 +1615,8 @@ static void virtio_fs_send_req(struct fuse_iqueue *fiq, struct fuse_req *req)
+ 
+ 	fs = fiq->priv;
+ 	cpu = raw_smp_processor_id();
+-	/* A blocking lock can wait for another task on the same vCPU. */
+ 	if (!test_bit(FR_BACKGROUND, &req->flags) &&
+-	    req->in.h.opcode != FUSE_SETLKW && cpu < fs->num_sync_queues)
++	    !virtio_fs_req_is_long(req) && cpu < fs->num_sync_queues)
+ 		queue_id = VQ_REQUEST + fs->num_request_queues + cpu;
+ 	else
+ 		queue_id = fs->mq_map[cpu];
+-- 
+2.50.0

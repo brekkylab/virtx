@@ -242,7 +242,7 @@ jobs:
         id: cache
         with:
           path: build/krunfw
-          key: kernel-${{ matrix.arch }}-${{ matrix.kernels }}-${{ hashFiles('3rdparty/_scripts/build-libkrunfw.sh', '3rdparty/_patches/libkrunfw/*.patch') }}
+          key: kernel-${{ matrix.arch }}-${{ matrix.kernels }}-${{ hashFiles('3rdparty/_scripts/build-libkrunfw.sh', '3rdparty/_patches/libkrunfw/**/*.patch') }}
 
       - name: Kernel
         if: steps.cache.outputs.cache-hit != 'true'

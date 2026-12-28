@@ -146,6 +146,14 @@ impl Watched {
         }
         commands
     }
+
+    /// Looks at the commands every [`THRASH_LOOK`], parked while there is none.
+    fn watch(&self, mut look: impl FnMut(&mut BTreeMap<PathBuf, Thrash>)) -> ! {
+        loop {
+            look(&mut self.watching());
+            thread::sleep(THRASH_LOOK);
+        }
+    }
 }
 
 /// Kill each command whose memory has run out, as the kernel's OOM killer kills one whose
@@ -170,8 +178,8 @@ fn watch_thrashing() {
             .unwrap_or(0)
     };
     let read = |own: &Path, file: &str| fs::read_to_string(own.join(file)).unwrap_or_default();
-    loop {
-        for (own, thrash) in WATCHED.watching().iter_mut() {
+    WATCHED.watch(|commands| {
+        for (own, thrash) in commands {
             if thrash.killed {
                 continue;
             }
@@ -195,8 +203,7 @@ fn watch_thrashing() {
                 thrash.killed = fs::write(own.join("cgroup.kill"), "1").is_ok();
             }
         }
-        thread::sleep(THRASH_LOOK);
-    }
+    })
 }
 
 /// How often the guest's memory is said, once the host has asked ([`CtrlReq::Memory`]).
@@ -1819,38 +1826,22 @@ mod tests {
         looking.join().unwrap();
     }
 
-    /// Runs [`watch_thrashing`]'s loop -- wait for commands to look at, look at them, sleep
-    /// [`THRASH_LOOK`] -- saying the commands of every look, until the test stops reading them.
-    fn watching_loop(
-        watched: &Arc<Watched>,
-    ) -> (
-        std::sync::mpsc::Receiver<Vec<PathBuf>>,
-        thread::JoinHandle<()>,
-    ) {
-        let (looked, look) = std::sync::mpsc::channel();
-        let looking = thread::spawn({
-            let watched = Arc::clone(watched);
-            move || loop {
-                let commands = watched.watching();
-                if looked
-                    .send(commands.keys().cloned().collect::<Vec<_>>())
-                    .is_err()
-                {
-                    return;
-                }
-                drop(commands);
-                thread::sleep(THRASH_LOOK);
-            }
-        });
-        (look, looking)
-    }
-
     /// Once the last command is removed the watcher parks again, and a command added after it
     /// has parked wakes it again.
     #[test]
     fn the_watcher_parks_again_after_the_last_command_is_removed() {
         let watched = Arc::new(Watched::new());
-        let (look, looking) = watching_loop(&watched);
+        let (looked, look) = std::sync::mpsc::channel();
+        thread::spawn({
+            let watched = Arc::clone(&watched);
+            move || {
+                watched.watch(|commands| {
+                    looked
+                        .send(commands.keys().cloned().collect::<Vec<_>>())
+                        .unwrap();
+                })
+            }
+        });
         parked(&watched, 1);
         for (n, own) in ["/the first command", "/the second command"]
             .into_iter()
@@ -1870,9 +1861,6 @@ mod tests {
                 "the watcher looked with no command to watch"
             );
         }
-        drop(look);
-        watched.add(PathBuf::from("/a command to stop on"));
-        looking.join().unwrap();
     }
 
     /// While another command is watched, removing one leaves the watcher looking, not parked.

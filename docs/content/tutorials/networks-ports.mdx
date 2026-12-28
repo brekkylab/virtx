@@ -4,6 +4,7 @@ description: "Let a sandbox reach out to the network, and reach services running
 ---
 
 import { Tabs, TabItem } from "@astrojs/starlight/components";
+import egressPolicy from "../../images/egress-policy.svg";
 import portForwarding from "../../images/port-forwarding.svg";
 
 Traffic crosses a sandbox in two directions, set separately:
@@ -67,6 +68,8 @@ A rule only narrows what the network reaches: a private address stays out of rea
 Names take no wildcard: `domain` covers the names under it, and `*.pypi.org` matches none of them.
 
 In the example below, the sandbox installs from PyPI, which needs `pypi.org` for the index and `files.pythonhosted.org` for the files, and reaches nothing else:
+
+<img src={egressPolicy.src} width={egressPolicy.width} height={egressPolicy.height} alt="A sandbox whose policy allows the domains pypi.org and files.pythonhosted.org. Its connections to both pass the gateway, outside the sandbox, and reach the internet. No rule allows example.com, so the name does not resolve, and none allows 1.1.1.1, so a connection to 1.1.1.1:443 is refused." />
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">

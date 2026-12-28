@@ -1168,6 +1168,20 @@ mod tests {
         keys.abort();
     }
 
+    /// A COPY reads the files of its server's machine, which is not its client's here: a build
+    /// with one is refused before it starts.
+    #[tokio::test]
+    async fn a_build_with_a_copy_is_refused() {
+        let served = Served::spawn("build-copy").await;
+        let build = r#"{"reference": "copied:1", "recipe": {"v": 1, "base": "scratch",
+            "steps": [{"copy": {"from": "/etc/hosts", "to": "/etc/"}}]}}"#;
+        let (status, body) = served
+            .send("POST", "images/jobs/build/", Some("demo"), build)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("only virtx-stdio"), "{body}");
+    }
+
     /// What `job` failed with, once it has ended.
     async fn failed(client: &Client, job: ImageJob) -> String {
         // A guard against a hang, not a measure of anything.

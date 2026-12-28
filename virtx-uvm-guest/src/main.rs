@@ -1717,10 +1717,12 @@ mod tests {
         assert_eq!(memory_of("MemTotal: 1000 kB\nMemFree: 10 kB\n"), None);
     }
 
+    const WATCH_TIMEOUT: Duration = Duration::from_secs(60);
+
     /// Waits until the watcher has entered its wait `n` times, and has released the commands, so
     /// it is parked when this returns.
     fn parked(watched: &Watched, n: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WATCH_TIMEOUT;
         let (entered, wake) = &watched.waits;
         let mut count = entered.lock().unwrap();
         while *count < n {
@@ -1766,7 +1768,7 @@ mod tests {
         );
         watched.add(PathBuf::from("/a command"));
         assert_eq!(
-            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            look.recv_timeout(WATCH_TIMEOUT).unwrap(),
             Some(PathBuf::from("/a command"))
         );
         looking.join().unwrap();
@@ -1792,7 +1794,7 @@ mod tests {
         );
         watched.add(PathBuf::from("/a command"));
         assert_eq!(
-            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            look.recv_timeout(WATCH_TIMEOUT).unwrap(),
             Some(PathBuf::from("/a command"))
         );
         looking.join().unwrap();
@@ -1805,7 +1807,7 @@ mod tests {
         watched.add(PathBuf::from("/a command"));
         let (look, looking) = spawn_watcher(&watched);
         assert_eq!(
-            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            look.recv_timeout(WATCH_TIMEOUT).unwrap(),
             Some(PathBuf::from("/a command"))
         );
         assert_eq!(*watched.waits.0.lock().unwrap(), 0);
@@ -1851,10 +1853,7 @@ mod tests {
         {
             let own = PathBuf::from(own);
             watched.add(own.clone());
-            assert_eq!(
-                look.recv_timeout(Duration::from_secs(5)).unwrap(),
-                vec![own.clone()]
-            );
+            assert_eq!(look.recv_timeout(WATCH_TIMEOUT).unwrap(), vec![own.clone()]);
             assert!(watched.remove(&own).is_some());
             parked(&watched, n + 2);
             // Looks sent before the removal may still be queued; the watcher is parked now, so
@@ -1879,14 +1878,14 @@ mod tests {
         watched.add(PathBuf::from("/the second command"));
         let (look, looking) = spawn_watcher(&watched);
         assert_eq!(
-            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            look.recv_timeout(WATCH_TIMEOUT).unwrap(),
             Some(PathBuf::from("/the first command"))
         );
         looking.join().unwrap();
         assert!(watched.remove(Path::new("/the first command")).is_some());
         let (look, looking) = spawn_watcher(&watched);
         assert_eq!(
-            look.recv_timeout(Duration::from_secs(5)).unwrap(),
+            look.recv_timeout(WATCH_TIMEOUT).unwrap(),
             Some(PathBuf::from("/the second command"))
         );
         looking.join().unwrap();

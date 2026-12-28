@@ -63,7 +63,7 @@ A Notion, Google Drive or OneDrive store in a volume is now a *source* of it, an
 | `mount_type`, `mountType` in Node.js | `source_type`, `sourceType` in Node.js |
 | `SandboxResources`, with `up` | `Sandbox`, with `state` |
 
-- **Update the client and the server together.** The server answers a volume's sources at `/volumes/{name}/sources/`, not `/mounts/`, so between v0.3.0 and v0.4.0 the calls for them are answered `404`. The sources a volume already has are kept.
+- **Update the client and the server together.** The server answers a volume's sources at `/volumes/{name}/sources/`, not `/mounts/`, so while only one of the two is v0.4.0, the calls for them fail with `404`, `no endpoint here`. The sources a volume already has are kept.
 - **On a Windows host, a volume v0.4.0 has mounted does not go back.** v0.3.0 shows its files' owners and modes as they were before that. ([#544](https://github.com/brekkylab/virtx/pull/544))
 - **Rust:** `Step` has a `Copy` variant, so a `match` that names each one needs an arm for it. ([#548](https://github.com/brekkylab/virtx/pull/548))
 - **C ABI:** `virtx_client_create_volume_mount`, `virtx_client_list_volume_mount` and `virtx_client_remove_volume_mount` end in `_source`. ([#540](https://github.com/brekkylab/virtx/pull/540))

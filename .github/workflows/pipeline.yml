@@ -41,12 +41,12 @@
 #
 # # Platforms
 #
-# | server         | client          | built on (see Runners)               | tried on         |
-# |----------------|-----------------|--------------------------------------|------------------|
-# | macos-aarch64  | darwin-arm64    | macos-15                             | macos-15         |
-# | windows-x86_64 | win32-x64-msvc  | windows-2025                         | windows-2025     |
-# | linux-x86_64   | linux-x64-gnu   | ubuntu-26.04, in manylinux_2_28      | ubuntu-22.04     |
-# | linux-aarch64  | linux-arm64-gnu | ubuntu-26.04-arm, in manylinux_2_28  | ubuntu-22.04-arm |
+# | server         | client          | built on (see Runners)              | tried on                  |
+# |----------------|-----------------|-------------------------------------|---------------------------|
+# | macos-aarch64  | darwin-arm64    | blacksmith-6vcpu-macos-15           | blacksmith-6vcpu-macos-15 |
+# | windows-x86_64 | win32-x64-msvc  | windows-2025                        | windows-2025              |
+# | linux-x86_64   | linux-x64-gnu   | ubuntu-26.04, in manylinux_2_28     | ubuntu-22.04              |
+# | linux-aarch64  | linux-arm64-gnu | ubuntu-26.04-arm, in manylinux_2_28 | ubuntu-22.04-arm          |
 #
 # # The glibc floor
 #
@@ -59,10 +59,16 @@
 #
 # # Runners
 #
-# Every job is on GitHub's runners but one: `tests (windows-x86_64)`, which boots machines on the
-# Windows hypervisor platform (WHP), which no GitHub runner has -- they have no nested
-# virtualization. It asks for `[self-hosted, windows, x64, whp]`, which two kinds of brekkylab's
-# own runners answer, whichever is free first:
+# Every job is on GitHub's runners but macOS's and `tests (windows-x86_64)`.
+#
+# macOS's, `build` and `packages`, are on Blacksmith's M4 Macs, whose image is GitHub's of the
+# same macOS: GitHub cancels a job no runner of its own took within 15 minutes, and its arm64
+# Macs are often short.
+#
+# `tests (windows-x86_64)` boots machines on the Windows hypervisor platform (WHP), which no
+# GitHub runner has -- they have no nested virtualization. It asks for
+# `[self-hosted, windows, x64, whp]`, which two kinds of brekkylab's own runners answer,
+# whichever is free first:
 #
 # - a spot EC2 instance in ap-northeast-2 with nested virtualization (brekkylab/aws-ci-runners'
 #   `whp` kind, of any type with 8 vCPUs and 32 GiB or more that has it), launched for the job and
@@ -441,7 +447,7 @@ jobs:
         include:
           - release: macos-aarch64
             platform: darwin-arm64
-            hosted: macos-15
+            hosted: blacksmith-6vcpu-macos-15
             arch: aarch64
             target: aarch64-apple-darwin
           - release: windows-x86_64
@@ -833,7 +839,7 @@ jobs:
         include:
           - release: macos-aarch64
             platform: darwin-arm64
-            runner: macos-15
+            runner: blacksmith-6vcpu-macos-15
           - release: windows-x86_64
             platform: win32-x64-msvc
             runner: windows-2025

@@ -176,8 +176,9 @@ fi
 
 cd "$SRC"
 # The tree is shared by the targets one tag, kernel commit and patches build, so a library
-# another target linked here would be copied out with this one's.
-rm -f libkrunfw*
+# another target linked here would be copied out with this one's, and the `kernel.c` made for
+# it, aligned as its host has it, linked into this one's.
+rm -f libkrunfw* kernel.c
 # The kernel's source is cloned by make's own rule, which configures it too, and tried again
 # here, since the rule tries once and leaves what a cut clone made.
 if [ "$(git -C "$KERNEL_SOURCES" rev-parse HEAD 2>/dev/null)" != "$KERNEL_COMMIT" ]; then

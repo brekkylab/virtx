@@ -7,7 +7,7 @@ Subject: criu: checkpoint and restore of a process, and the socket diagnostics i
 
 A program in a sandbox checkpoints a process and restores it, there or in another sandbox, with CRIU. Upstream's configs leave out `CONFIG_CHECKPOINT_RESTORE`, without which there is no `/proc/sys/kernel/ns_last_pid` and no `prctl(PR_SET_MM)`, and CRIU refuses to start. Its x86_64 and Windows configs also leave out the sock_diag modules CRIU lists sockets with, and its aarch64 config two of them: `Error (criu/sockets.c:216): sockets: Diag module missing`. `ss` reads the same modules.
 
-With the patch, `criu check` passes, and a process dumped with `criu dump` goes on from where it was after `criu restore`.
+With the patch, `criu check` passes, and a process dumped with `criu dump` goes on from where it was after `criu restore`. On x86_64 that takes CRIU 4.1 or later, whatever the config: an older one does not know the vDSO kernels have had since 6.13.
 
 ## What it changes
 

@@ -52,6 +52,10 @@ const ALPINE: &str = "alpine:3.20";
 /// An image on glibc and bash, as most are: the base of Python's.
 const DEBIAN: &str = "debian:bookworm-slim";
 
+/// Debian's release whose CRIU, 4.1, knows the vDSO of an x86_64 kernel since 6.13; the one before
+/// it has 3.17, which takes it for a broken one.
+const DEBIAN_WITH_CRIU: &str = "debian:trixie-slim";
+
 /// The image a GPU sandbox is made of: edge, the one Alpine whose repositories carry venus's
 /// guest driver (`mesa-vulkan-virtio`); no stable branch does yet. Pulled only for the GPU's
 /// test.
@@ -2603,7 +2607,7 @@ async fn a_sandbox_bridges_a_network_namespace_as_a_container_engine_does(home: 
 /// CRIU in a sandbox checkpoints a process, which is then gone, and restores it: with its pid, and
 /// going on from what it held in memory.
 async fn a_sandbox_s_process_is_checkpointed_and_restored(home: Home) {
-    let mut args = SandboxCreateArgs::new(DEBIAN);
+    let mut args = SandboxCreateArgs::new(DEBIAN_WITH_CRIU);
     args.memory_mib = Some(1024);
     let sandbox = home.sandbox(&args, None).await;
     let criu =
@@ -4515,9 +4519,9 @@ fn main() -> ExitCode {
     // the feature, the test fails -- the sandbox is refused -- rather than passing on nothing.
     let gpu = env::var_os("VIRTX_TEST_GPU").is_some_and(|v| v == "1");
     let pulled: &[&str] = if gpu {
-        &[ALPINE, DEBIAN, GPU_IMAGE]
+        &[ALPINE, DEBIAN, DEBIAN_WITH_CRIU, GPU_IMAGE]
     } else {
-        &[ALPINE, DEBIAN]
+        &[ALPINE, DEBIAN, DEBIAN_WITH_CRIU]
     };
     // Through Docker Hub's mirror, as a server with `registry_mirror` pulls: Docker Hub's own
     // limit on anonymous pulls is per address, which a runner shares with its whole network.

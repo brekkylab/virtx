@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -251,14 +251,14 @@ impl Store {
     }
 
     /// Keep `project` as its record, whole: written beside, and renamed over, so that the
-    /// project is there once it is all written.
+    /// project is there once it is all written, and synced ([`crate::durable::replace`]).
     pub fn write(&self, project: &Project) -> Result<()> {
         let dir = self.path(&project.id);
         fs::create_dir_all(&dir).map_err(|e| Error::io(format!("making {}", dir.display()), e))?;
         let (path, part) = (dir.join("project.json"), dir.join("project.json.part"));
         let bytes = serde_json::to_vec_pretty(project).map_err(|e| Error::Other(e.into()))?;
-        fs::write(&part, bytes).map_err(|e| Error::io(format!("writing {}", part.display()), e))?;
-        fs::rename(&part, &path).map_err(|e| Error::io(format!("writing {}", path.display()), e))
+        crate::durable::replace(&path, &part, |file| file.write_all(&bytes))
+            .map_err(|e| Error::io(format!("writing {}", path.display()), e))
     }
 
     /// Forget project `id`, its record removed, so that no request reaches it while its

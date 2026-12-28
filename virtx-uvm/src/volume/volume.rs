@@ -8,6 +8,8 @@
 //!   volume/<name>/mounts.json   its sources, credentials and all: readable by this user alone
 //!   volume/<name>/lock          what a machine that mounts it, or a removal of it, holds
 //!   volume/<name>/writing       what a conditional write over the files API holds as it lands
+//!   volume/<name>/changing      what a change to its sources holds as it is made
+//!   volume/.<name>.*.removing   what is left of one being deleted, removed as the store opens
 //!   volume/<name>/attributes    on Windows, that its files' owners, modes and xattrs are where
 //!                               libkrun 2.0.0 reads them, and held as they are brought there
 //! ```
@@ -105,6 +107,14 @@ impl Store {
         let root = root.into();
         let dir = root.join("volume");
         fs::create_dir_all(&dir).map_err(|e| Error::io(format!("making {}", dir.display()), e))?;
+        // What a delete cut short left of a volume, under a name none can have ([`delete`]).
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') && name.ends_with(".removing") {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
         Ok(Store { root })
     }
 
@@ -189,7 +199,7 @@ impl Store {
 /// A volume, opened: its files' root, and the sources in it.
 pub struct Volume {
     name: String,
-    /// Its own directory: `files/`, `mounts.json`, the lock and `writing`.
+    /// Its own directory: `files/`, `mounts.json`, the lock, `writing` and `changing`.
     dir: PathBuf,
     root: Dir,
     sources: Vec<Source>,
@@ -229,14 +239,7 @@ impl Volume {
             io::ErrorKind::NotFound => Error::Unknown(name.clone()),
             _ => Error::io(format!("opening {}", at.display()), e),
         })?;
-        let table = dir.join("mounts.json");
-        let sources = match fs::read(&table) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                Error::io(format!("reading {}", table.display()), io::Error::other(e))
-            })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(Error::io(format!("reading {}", table.display()), e)),
-        };
+        let sources = read_sources(&dir)?;
         Ok(Volume {
             name,
             dir,
@@ -326,6 +329,7 @@ impl Volume {
                 "a source cannot be at the volume's root".into(),
             ));
         }
+        let _changing = self.changing()?;
         let clash = self.sources.iter().find(|kept| {
             relative(&kept.path).is_ok_and(|other| at.starts_with(&other) || other.starts_with(&at))
         });
@@ -357,6 +361,7 @@ impl Volume {
     /// Take away the source at `path`, and the directory it was shown in if that is empty.
     pub fn remove_source(&mut self, path: &str) -> Result<()> {
         let at = relative(path)?;
+        let _changing = self.changing()?;
         let before = self.sources.len();
         self.sources
             .retain(|source| relative(&source.path).map_or(true, |other| other != at));
@@ -616,25 +621,41 @@ impl Volume {
         }
     }
 
+    /// The volume's `changing` lock, held until what this answers drops, and its sources read
+    /// again under it: a change to them -- this process's or another's, from another request --
+    /// is made to the sources as they are, never to a copy one before it has changed since. A
+    /// lock of its own, waited for: nothing holds it but a change being made, where a
+    /// conditional write may hold `writing` for as long as a copy out of a store takes.
+    fn changing(&mut self) -> Result<Locked> {
+        let at = self.dir.join("changing");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&at)
+            .and_then(|file| file.lock().map(|()| Locked::new(file)))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => Error::Unknown(self.name.clone()),
+                _ => Error::io(format!("locking {}", at.display()), e),
+            })?;
+        self.sources = read_sources(&self.dir)?;
+        Ok(lock)
+    }
+
     /// Write the sources readable by this user alone, beside their name, and move them under it
-    /// once whole.
+    /// once whole and synced ([`crate::durable::replace`]).
     fn keep(&self) -> Result<()> {
         let at = self.dir.join("mounts.json");
         let part = self.dir.join("mounts.json.part");
-        let written = File::create(&part)
-            .and_then(|file| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                }
-                serde_json::to_writer(file, &self.sources).map_err(io::Error::other)
-            })
-            .and_then(|()| fs::rename(&part, &at));
-        if written.is_err() {
-            let _ = fs::remove_file(&part);
-        }
-        written.map_err(|e| Error::io(format!("writing {}", at.display()), e))
+        crate::durable::replace(&at, &part, |file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            serde_json::to_writer(file, &self.sources).map_err(io::Error::other)
+        })
+        .map_err(|e| Error::io(format!("writing {}", at.display()), e))
     }
 
     /// `e`, from an operation on `path` in this volume.
@@ -659,7 +680,23 @@ fn delete(dir: &Path, name: &str, alone: Hold) -> Result<()> {
         uuid::Uuid::new_v4().simple()
     ));
     fs::rename(dir, &gone).map_err(|e| Error::io(format!("removing {}", dir.display()), e))?;
-    fs::remove_dir_all(&gone).map_err(|e| Error::io(format!("removing {}", gone.display()), e))
+    match fs::remove_dir_all(&gone) {
+        // Another process opening the store removed it first.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed.map_err(|e| Error::io(format!("removing {}", gone.display()), e)),
+    }
+}
+
+/// The sources of the volume whose own directory is `dir`, as `mounts.json` keeps them: none
+/// if it has none.
+fn read_sources(dir: &Path) -> Result<Vec<Source>> {
+    let table = dir.join("mounts.json");
+    match fs::read(&table) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| Error::io(format!("reading {}", table.display()), io::Error::other(e))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(Error::io(format!("reading {}", table.display()), e)),
+    }
 }
 
 fn lock(dir: &Path, name: &str) -> Result<File> {
@@ -1015,6 +1052,62 @@ mod tests {
         ] {
             assert!(!volume.answers(path), "{path}");
         }
+    }
+
+    /// Two changes to a volume's sources, each through a handle opened before the other's change
+    /// -- two requests at once -- are both kept: a change is made to the sources as they are.
+    #[test]
+    fn sources_changed_through_two_handles_at_once_are_both_kept() {
+        let scratch = Scratch::new("sources-at-once");
+        scratch.0.create("v").unwrap();
+        let notion = || RemoteSource::Notion {
+            api_key: "k".into(),
+        };
+        let mut one = scratch.0.open("v").unwrap();
+        let mut two = scratch.0.open("v").unwrap();
+        one.add_source("a".into(), notion()).unwrap();
+        two.add_source("b".into(), notion()).unwrap();
+        let paths = |volume: &Volume| -> Vec<String> {
+            volume.sources().iter().map(|s| s.path.clone()).collect()
+        };
+        assert_eq!(paths(&scratch.0.open("v").unwrap()), ["a", "b"]);
+
+        one.remove_source("b").unwrap();
+        assert_eq!(paths(&scratch.0.open("v").unwrap()), ["a"]);
+    }
+
+    /// A volume's sources are changed while a conditional write holds it, which may be for as
+    /// long as a copy out of a store takes.
+    #[test]
+    fn a_source_is_added_while_a_conditional_write_holds_the_volume() {
+        let scratch = Scratch::new("sources-writing");
+        let mut volume = scratch.0.create("v").unwrap();
+        let writing = File::create(volume.path().join("writing")).unwrap();
+        writing.lock().unwrap();
+        let (done, added) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let source = RemoteSource::Notion {
+                api_key: "k".into(),
+            };
+            let _ = done.send(volume.add_source("a".into(), source));
+        });
+        added
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("it waits for the write")
+            .unwrap();
+    }
+
+    /// What a delete cut short left of a volume is gone once its store is opened again, and the
+    /// volumes beside it stay.
+    #[test]
+    fn what_a_delete_cut_short_left_is_gone_when_the_store_opens() {
+        let scratch = Scratch::new("removing-left");
+        scratch.0.create("kept").unwrap();
+        let left = scratch.0.root().join("volume").join(".gone.0123.removing");
+        fs::create_dir_all(left.join("files")).unwrap();
+        let store = Store::new(scratch.0.root()).unwrap();
+        assert!(!left.exists());
+        assert_eq!(store.list().unwrap(), ["kept"]);
     }
 
     #[test]

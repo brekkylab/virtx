@@ -789,7 +789,7 @@ impl Sandbox {
         let jobs = self.jobs();
         if let Some(record) = &mut *self.record.lock().unwrap() {
             record.jobs = jobs;
-            if let Err(e) = record.write(&self.dir, &self.id) {
+            if let Err(e) = record.write_jobs(&self.dir, &self.id) {
                 eprintln!("sandbox {}'s jobs not kept: {e}", self.id);
             }
         }

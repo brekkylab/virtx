@@ -227,7 +227,10 @@ impl Store {
                 fs::remove_file(&part)
                     .map_err(|e| Error::io(format!("removing {}", part.display()), e))?;
             } else {
+                // Synced, as what names it is: a layer built here cannot be pulled again.
+                sync(&part)?;
                 fs::rename(&part, &path)
+                    .and_then(|()| crate::durable::sync_dir(&path))
                     .map_err(|e| Error::io(format!("moving {} into place", path.display()), e))?;
             }
             Ok(digest)
@@ -1074,13 +1077,31 @@ impl Store {
 }
 
 /// Write `path` with `write`, and only then give it that name: a write that stops part-way
-/// leaves nothing under it, and of two writers of one name the last rename wins.
+/// leaves nothing under it, of two writers of one name the last rename wins, and a power loss
+/// leaves the old or the new.
 fn write_atomically(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let part = write_part(path, write)?;
+    // Synced before it is named, and its directory after: a power loss leaves the name on the
+    // old bytes or the new. A layer pulled, which can be pulled again, is not synced so.
+    if let Err(e) = sync(&part) {
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
     fs::rename(&part, path).map_err(|e| {
         let _ = fs::remove_file(&part);
         Error::io(format!("moving {} into place", path.display()), e)
-    })
+    })?;
+    crate::durable::sync_dir(path)
+        .map_err(|e| Error::io(format!("syncing {}'s directory", path.display()), e))
+}
+
+/// Put what is written to the file at `path` on the disk.
+fn sync(path: &Path) -> Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| Error::io(format!("syncing {}", path.display()), e))
 }
 
 /// Write a file beside `path` with `write`, and answer with it, for the caller to name. It is

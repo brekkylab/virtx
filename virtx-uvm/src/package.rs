@@ -13,7 +13,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -163,8 +163,8 @@ impl Steady<'_> {
         };
         let part = self.store.dir.join(format!("{name}.json.part"));
         let json = serde_json::to_vec_pretty(&package).expect("a package is JSON");
-        fs::write(&part, json).map_err(|e| io_error(&part, e))?;
-        fs::rename(&part, &path).map_err(|e| io_error(&path, e))?;
+        crate::durable::replace(&path, &part, |file| file.write_all(&json))
+            .map_err(|e| io_error(&path, e))?;
         Ok((package, made))
     }
 

@@ -11,7 +11,7 @@
 //! ```
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -107,8 +107,7 @@ impl Grants {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no sandbox's id"))?;
         let json = serde_json::to_vec_pretty(grant).map_err(io::Error::other)?;
         let part = path.with_extension("json.part");
-        fs::write(&part, json)?;
-        fs::rename(&part, &path)
+        virtx_uvm::durable::replace(&path, &part, |file| file.write_all(&json))
     }
 
     /// The grant of sandbox `sandbox`, if it was made of a package.

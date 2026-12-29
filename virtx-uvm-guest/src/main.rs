@@ -660,10 +660,7 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
     let mut disks = disks.into_iter();
     for each in &asked.mounts {
         match each {
-            wire::Mount::Share { tag, at } => {
-                fs::create_dir_all(at)?;
-                mount(Some(tag), at, Some("virtiofs"), 0, None)?;
-            }
+            wire::Mount::Share { tag, at } => mount_share(tag, at, asked.reopening)?,
             wire::Mount::Disk { at, .. } => {
                 let (dir, made) = disks.next().expect("one opened for each");
                 let mounted = fs::create_dir_all(at).and_then(|()| {
@@ -705,6 +702,22 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
         warn(format!("standing in {}: {e}; in / instead", asked.workdir));
     }
     Ok(())
+}
+
+fn mount_share(tag: &str, at: &str, reopening: bool) -> io::Result<()> {
+    if let Err(e) = fs::create_dir_all(at) {
+        if !tag.starts_with(wire::MOUNT_TAG) {
+            return Err(e);
+        }
+        let why = format!("a named volume at {at}: {e}");
+        // Let a job repair the mount point before the next boot.
+        if reopening {
+            warn(format!("{why}; booting without it"));
+            return Ok(());
+        }
+        return Err(io::Error::new(e.kind(), why));
+    }
+    mount(Some(tag), at, Some("virtiofs"), 0, None)
 }
 
 /// Say `said` of a boot that goes on without something it was asked for, in the kernel's log,
@@ -1593,6 +1606,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_uncreatable_directory_only_skips_a_named_share_on_reopen() {
+        let dir = scratch("long-mount-point");
+        let path = dir.join("a".repeat(256));
+        let at = path.to_str().unwrap();
+        let named = format!("{}0", wire::MOUNT_TAG);
+
+        let first = mount_share(&named, at, false).unwrap_err();
+        assert_eq!(first.kind(), io::ErrorKind::InvalidFilename);
+        assert!(first.to_string().contains(at));
+        let system = mount_share("system", at, true).unwrap_err();
+        assert_eq!(system.raw_os_error(), Some(libc::ENAMETOOLONG));
+        mount_share(&named, at, true).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -4,8 +4,8 @@
 //! answer each such port's loopback address, its `url`, which is reached as it is where no other
 //! address is asked for. Otherwise the forwarder listens at that address, and each connection to
 //! it is carried to the `url` where there is one, and in a WebSocket of the subprotocol
-//! `virtx.tcp` to `/sandboxes/{id}/ports/{port}` where there is none, its bytes as binary
-//! messages, with the requests' credentials and project: over TCP, a connection of its own,
+//! `virtx.tcp.half-close` or `virtx.tcp` to `/sandboxes/{id}/ports/{port}` where there is none.
+//! It carries binary messages with the requests' credentials and project: over TCP, a connection,
 //! upgraded from HTTP/1.1; over stdio, a stream of the HTTP/2 connection the requests go by.
 //!
 //! A port on local is reached by the sandbox's processes at `10.0.2.2`, each of their
@@ -51,8 +51,9 @@ use http_over_x::segment;
 
 use crate::{Error, PortSide, warning};
 
-/// The WebSocket subprotocol a port's TCP is carried in.
+/// Sandbox ports prefer half-close. Ports on local always use `virtx.tcp`.
 const TCP_SUBPROTOCOL: &str = "virtx.tcp";
+const HALF_CLOSE: &str = "virtx.tcp.half-close";
 
 /// How much of a port's TCP one message carries at most.
 const CHUNK: usize = 64 << 10;
@@ -60,7 +61,7 @@ const CHUNK: usize = 64 << 10;
 /// How long reaching what a connection is carried to may take before it is closed.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a WebSocket of `virtx.tcp` that has sent its close waits for the server's.
+/// How long a port WebSocket that has sent its close waits for the server's.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// Why a connection through a forwarder failed: its WebSocket refused, the server not reached,
@@ -204,7 +205,7 @@ impl PortForwarder {
     /// A port in the sandbox with the `url` a server on this machine answered for it is reached
     /// there, unless another local address is asked for, whose connections are carried there.
     /// Without one, each connection to the local address is carried to
-    /// `/sandboxes/{id}/ports/{port}` in a WebSocket of `virtx.tcp`, in the project `client`
+    /// `/sandboxes/{id}/ports/{port}` in a WebSocket, in the project `client`
     /// names as it is opened. A port on local is taken as the module says.
     pub fn open<C>(
         client: C,
@@ -490,16 +491,25 @@ async fn forward(
             Ok(())
         }
         Reached::Tunnel(path) => {
-            let socket = (client.wire())
-                .websocket(path, client.headers(), Some(TCP_SUBPROTOCOL))
-                .await
-                .map_err(refusal)?;
-            carry(accepted, socket, Some(failures)).await
+            // Offer one name at a time: the wire does not report which the server chose.
+            let open = |protocol| {
+                client
+                    .wire()
+                    .websocket(path, client.headers(), Some(protocol))
+            };
+            let (socket, halves) = match open(HALF_CLOSE).await.map_err(refusal) {
+                Ok(socket) => (socket, true),
+                Err(e) if e.status == Some(400) && e.code.as_deref() == Some("invalid") => {
+                    (open(TCP_SUBPROTOCOL).await.map_err(refusal)?, false)
+                }
+                Err(e) => return Err(e),
+            };
+            carry(accepted, socket, Some(failures), halves).await
         }
     }
 }
 
-/// Why a WebSocket of `virtx.tcp` did not open: the server's refusal, with its status and code,
+/// Why a port WebSocket did not open: the server's refusal, with its status and code,
 /// or the server not reached.
 fn refusal(error: http_over_x::Error) -> ForwardError {
     let error = Error::from(error);
@@ -527,13 +537,14 @@ enum End {
     Failed(String),
 }
 
-/// Each direction ends with an empty binary message. For a sandbox port, the first binary
+/// With half-close, an empty binary message ends one direction. For a sandbox port, the first binary
 /// message, even an immediate FIN, says it was reached. A target on local was reached
 /// before the connection was accepted.
 async fn carry(
     mut tcp: TcpStream,
     socket: WebSocket,
     mut waiting: Option<&Failures>,
+    halves: bool,
 ) -> Result<(), ForwardError> {
     let (mut sink, mut messages) = socket.split();
     let (mut from, mut to) = tcp.split();
@@ -545,6 +556,7 @@ async fn carry(
         }
         tokio::select! {
             read = from.read(&mut buffer), if !read_all => match read {
+                Ok(0) if !halves => break End::Client,
                 Err(_) => break End::Client,
                 Ok(n) => {
                     read_all = n == 0;
@@ -570,7 +582,7 @@ async fn carry(
                     if let Some(failures) = waiting.take() {
                         failures.reached();
                     }
-                    if bytes.is_empty() {
+                    if halves && bytes.is_empty() {
                         written_all = true;
                         if to.shutdown().await.is_err() {
                             break End::Client;
@@ -708,7 +720,7 @@ async fn reach_target(mut socket: WebSocket, target: String, failures: Arc<Failu
     failures.reached();
     let _ = reached.set_nodelay(true);
     if socket.send(Message::Binary(Bytes::new())).await.is_ok() {
-        let _ = carry(reached, socket, None).await;
+        let _ = carry(reached, socket, None, true).await;
     }
 }
 
@@ -759,7 +771,7 @@ mod tests {
                     let first = sandbox == "late" && late.fetch_add(1, SeqCst) == 0;
                     let offered = headers
                         .get(header::SEC_WEBSOCKET_PROTOCOL)
-                        .is_some_and(|value| value == TCP_SUBPROTOCOL);
+                        .is_some_and(|value| value == HALF_CLOSE);
                     if !["open", "deaf", "gone", "late"].contains(&sandbox.as_str()) || !offered {
                         return (
                             StatusCode::NOT_FOUND,
@@ -777,14 +789,14 @@ mod tests {
                     }
                     if sandbox == "deaf" || first {
                         // Closed at once, as a port nothing listens on is.
-                        return upgrade.protocols([TCP_SUBPROTOCOL]).on_upgrade(
+                        return upgrade.protocols([HALF_CLOSE]).on_upgrade(
                             |mut socket| async move {
                                 let _ = socket.send(ws::Message::Close(None)).await;
                             },
                         );
                     }
                     if sandbox == "gone" {
-                        return upgrade.protocols([TCP_SUBPROTOCOL]).on_upgrade(
+                        return upgrade.protocols([HALF_CLOSE]).on_upgrade(
                             |mut socket| async move {
                                 let frame = ws::CloseFrame {
                                     code: 1011,
@@ -795,7 +807,7 @@ mod tests {
                         );
                     }
                     upgrade
-                        .protocols([TCP_SUBPROTOCOL])
+                        .protocols([HALF_CLOSE])
                         .on_upgrade(|mut socket| async move {
                             while let Some(Ok(message)) = socket.recv().await {
                                 if let ws::Message::Binary(_) = message
@@ -992,19 +1004,25 @@ mod tests {
             axum::routing::any(move |upgrade: WebSocketUpgrade| {
                 let heard = heard.clone();
                 async move {
-                    upgrade
-                        .protocols([TCP_SUBPROTOCOL])
-                        .on_upgrade(move |mut socket| async move {
-                            let mut said = Vec::new();
-                            while let Some(Ok(ws::Message::Binary(bytes))) = socket.recv().await {
-                                if bytes.is_empty() {
-                                    let _ = socket.send(ws::Message::Binary(Bytes::new())).await;
-                                    break;
-                                }
-                                said.extend_from_slice(&bytes);
-                            }
-                            let _ = heard.send(said);
-                        })
+                    // A server that only speaks virtx.tcp ends on Close, not an empty message.
+                    let upgrade = upgrade.protocols([TCP_SUBPROTOCOL]);
+                    if upgrade.selected_protocol().is_none() {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({
+                                "error": {"code": "invalid", "message": "expected virtx.tcp"}
+                            })),
+                        )
+                            .into_response();
+                    }
+                    upgrade.on_upgrade(move |mut socket| async move {
+                        let mut said = Vec::new();
+                        while let Some(Ok(ws::Message::Binary(bytes))) = socket.recv().await {
+                            assert!(!bytes.is_empty());
+                            said.extend_from_slice(&bytes);
+                        }
+                        let _ = heard.send(said);
+                    })
                 }
             }),
         );
@@ -1033,7 +1051,7 @@ mod tests {
             "/sandboxes/{sandbox}/ports/{port}",
             axum::routing::any(|upgrade: WebSocketUpgrade| async move {
                 upgrade
-                    .protocols([TCP_SUBPROTOCOL])
+                    .protocols([HALF_CLOSE])
                     .on_upgrade(move |mut socket| async move {
                         // Answer only after the client's FIN, then leave the Close unanswered.
                         while let Some(Ok(ws::Message::Binary(bytes))) = socket.recv().await {

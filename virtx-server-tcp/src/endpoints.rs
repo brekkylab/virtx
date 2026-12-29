@@ -1748,16 +1748,15 @@ async fn sandbox_remove(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// `/sandboxes/{id}/ports/{port}`, a WebSocket of `virtx.tcp` to the port in the sandbox, as
+/// `/sandboxes/{id}/ports/{port}`, a WebSocket to the port in the sandbox, as
 /// [`virtx_uvm::ports::port`] answers it.
 async fn sandbox_port(
     Extension(home): Extension<Arc<Home>>,
     Segments((id, port)): Segments<(String, u16)>,
-    headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Answer {
     let sandbox = home.sandbox(&id)?;
-    Ok(virtx_uvm::ports::port(&sandbox, port, &headers, upgrade)?)
+    Ok(virtx_uvm::ports::port(&sandbox, port, upgrade)?)
 }
 
 /// `/sandboxes/{id}/client-ports/{port}`, a WebSocket of `virtx.tcp` that takes the port on
@@ -1765,13 +1764,10 @@ async fn sandbox_port(
 async fn sandbox_client_port(
     Extension(home): Extension<Arc<Home>>,
     Segments((id, port)): Segments<(String, u16)>,
-    headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Answer {
     let sandbox = home.sandbox(&id)?;
-    Ok(virtx_uvm::ports::client_port(
-        sandbox, port, &headers, upgrade,
-    )?)
+    Ok(virtx_uvm::ports::client_port(sandbox, port, upgrade)?)
 }
 
 async fn sandbox_job_list(

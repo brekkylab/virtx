@@ -382,8 +382,10 @@ The `POST` and every `GET` answer each as `{port, on, url?, label?}`, in the ord
 
 A port in the sandbox is reserved when the sandbox is made.
 
-- A port is reached by opening `/sandboxes/{id}/ports/{port}` as a WebSocket of the subprotocol `virtx.tcp`, a request as any other, with its credentials and its project: one connection to the port in each, its TCP carried as binary messages. It is refused `404`, `not_found`, for a port the sandbox was not made with in the sandbox, `426` unless it opens a WebSocket, and `400` unless of the subprotocol. A server that could not reach the port at all, such as while no VM runs, SHOULD close it with a reason saying why, for a person.
-- Each direction ends independently. An empty binary message means its sender has finished writing. The receiver shuts down the write half of its TCP connection and keeps forwarding the other direction. The WebSocket closes once both directions have ended, or on failure.
+- A port is reached by opening `/sandboxes/{id}/ports/{port}` as a WebSocket of the subprotocol `virtx.tcp.half-close` or `virtx.tcp`, a request as any other, with its credentials and its project: one connection to the port in each, its TCP carried as binary messages. It is refused `404`, `not_found`, for a port the sandbox was not made with in the sandbox, `426` unless it opens a WebSocket, and `400`, `invalid`, unless it offers a supported subprotocol. A server that could not reach the port at all, such as while no VM runs, SHOULD close it with a reason saying why, for a person.
+- The server prefers `virtx.tcp.half-close` when both names are offered. A client that offers only `virtx.tcp.half-close` and receives `400`, `invalid`, can retry with `virtx.tcp`.
+- With `virtx.tcp`, an empty binary message carries no bytes and has no effect. EOF in either direction closes the WebSocket.
+- With `virtx.tcp.half-close`, each direction ends independently. An empty binary message means its sender has finished writing. The receiver shuts down the write half of its TCP connection and keeps forwarding the other direction. The WebSocket closes once both directions have ended, or on failure.
 - A server on the client's machine MAY also answer its `url`, a loopback address such as `http://127.0.0.1:54123` on a port it picks, where the port is reached as it is. Only that machine reaches it. A server reachable from other machines answers no `url`.
 - A client reaches a port from its own machine through a forwarder it opens there, which opens such a WebSocket for each connection to it, or reaches the `url` where there is one.
 - A connection reaches whatever in the sandbox listens on that port, whichever address it listens on, and is closed when nothing does.
@@ -405,7 +407,7 @@ Any number of WebSockets may take a port at once, of one client or of several, a
 
 1. The server holds the WebSocket until a process connects to the port, and then sends an empty binary message. The process's `connect` waits.
 2. The client connects to what the port is on its machine. Reached, it answers with an empty binary message, and the process's `connect` succeeds. Not reached, it closes the WebSocket, and the process's `connect` is refused.
-3. After these two messages the connection carries TCP as a port in the sandbox does. An empty binary message now ends only its sender's direction.
+3. After these two messages the connection carries TCP as a sandbox port using `virtx.tcp.half-close` does. An empty binary message now ends only its sender's direction.
 
 A client that keeps a port taken opens another WebSocket as soon as one is sent a connection.
 A connection that comes while no WebSocket is waiting, of a port one has waited on within a time the server chooses, waits for one for that time, and is refused after it.

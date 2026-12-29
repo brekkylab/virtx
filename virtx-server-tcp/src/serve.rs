@@ -1977,16 +1977,16 @@ mod tests {
         );
 
         // Its port is reached as before: parked, no machine runs to reach the port in, which
-        // the close says. A WebSocket of no `virtx.tcp`, a request that opens none, and a port
+        // the close says. A WebSocket of neither protocol, a request that opens none, and a port
         // it was not made with are refused.
         let port = served.port_url("sandboxes/kept/ports/8080");
-        let mut socket = Served::open(&port, "demo", Some("virtx.tcp"))
-            .await
-            .unwrap();
-        let Some(Ok(tungstenite::Message::Close(Some(frame)))) = socket.next().await else {
-            panic!("the WebSocket was not closed with a reason");
-        };
-        assert!(frame.reason.contains("no machine runs"), "{}", frame.reason);
+        for protocol in ["virtx.tcp", "virtx.tcp.half-close"] {
+            let mut socket = Served::open(&port, "demo", Some(protocol)).await.unwrap();
+            let Some(Ok(tungstenite::Message::Close(Some(frame)))) = socket.next().await else {
+                panic!("the WebSocket was not closed with a reason");
+            };
+            assert!(frame.reason.contains("no machine runs"), "{}", frame.reason);
+        }
         assert_eq!(Served::open(&port, "demo", None).await.err(), Some(400));
         let (status, _) = served
             .send("GET", "sandboxes/kept/ports/8080", Some("demo"), "")
@@ -2034,6 +2034,12 @@ mod tests {
         std::fs::write(dir.join("kept.json"), record.to_string()).unwrap();
 
         let port = served.port_url("sandboxes/kept/client-ports/9222");
+        assert_eq!(
+            Served::open(&port, "demo", Some("virtx.tcp.half-close"))
+                .await
+                .err(),
+            Some(400)
+        );
         let mut taken = Served::open(&port, "demo", Some("virtx.tcp"))
             .await
             .unwrap();

@@ -51,9 +51,11 @@ with await PortForwarder.open(sandbox, 5900) as forwarder:
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
+Save the program as `.mjs`, or set `"type": "module"` in its `package.json`: `import` and top-level `await` need an ES module.
+
 ```js
-const readline = require('node:readline/promises')
-const { PortForwarder, Recipe } = require('@brekkylab/virtx')
+import readline from 'node:readline/promises'
+import { PortForwarder, Recipe } from '@brekkylab/virtx'
 
 await client.buildImage(
   new Recipe('debian:bookworm-slim').run(

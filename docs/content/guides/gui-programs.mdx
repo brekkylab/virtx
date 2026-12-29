@@ -152,7 +152,7 @@ Without a GPU, the program draws in software.
 
 ## Draw with the GPU
 
-In a sandbox with a [GPU](/docs/tutorials/using-gpus/), a Vulkan program draws on this screen with the host's GPU, through the venus driver every sandbox has.
+In a sandbox with a [GPU](/docs/tutorials/using-gpus/), a Vulkan program draws on this screen with the host's GPU, through the venus driver in [`/alib`](/docs/tutorials/using-gpus/#what-the-sandbox-brings).
 The image needs the X libraries that driver draws with: libxcb and its extensions, libX11-xcb and libxshmfence, which Debian's `mesa-vulkan-drivers` installs.
 Without one of them, the program is told the screen cannot be presented to, and its error output names the library.
 

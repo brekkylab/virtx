@@ -99,6 +99,11 @@ class Recipe {
     return this
   }
 
+  copy(source, destination) {
+    this.steps.push({ copy: { from: source, to: destination } })
+    return this
+  }
+
   toJSON() {
     return { v: 1, base: this.base, steps: this.steps }
   }

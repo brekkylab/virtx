@@ -1,4 +1,4 @@
-use std::sync::{OnceLock, atomic::Ordering};
+use std::sync::{LazyLock, OnceLock, atomic::Ordering};
 use std::{
     env,
     ffi::OsString,
@@ -307,17 +307,51 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Options> {
     Ok(options)
 }
 
+struct Workspace {
+    root: PathBuf,
+    target: PathBuf,
+}
+
+static WORKSPACE: LazyLock<Workspace> = LazyLock::new(|| {
+    workspace().unwrap_or_else(|error| {
+        eprintln!("xtask: {error:#}");
+        std::process::exit(1);
+    })
+});
+
+// Checkouts sharing a target directory can run the same xtask binary. Ask cargo in the
+// current checkout for both paths, including a target set in .cargo/config.toml.
+fn workspace() -> anyhow::Result<Workspace> {
+    let out = cargo()
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("running cargo metadata")?;
+    ensure!(out.status.success(), "cargo metadata failed");
+    let metadata: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let path = |key: &str| {
+        metadata[key]
+            .as_str()
+            .map(PathBuf::from)
+            .with_context(|| format!("no {key} in cargo metadata"))
+    };
+    let root = path("workspace_root")?;
+    ensure!(
+        root.join("xtask/Cargo.toml").is_file(),
+        "run xtask from a virtx checkout"
+    );
+    Ok(Workspace {
+        root,
+        target: path("target_directory")?,
+    })
+}
+
 fn root_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask is inside the workspace")
-        .to_path_buf()
+    WORKSPACE.root.clone()
 }
 
 fn target_path() -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root_path().join("target"))
+    WORKSPACE.target.clone()
 }
 
 fn guest_target() -> anyhow::Result<&'static str> {

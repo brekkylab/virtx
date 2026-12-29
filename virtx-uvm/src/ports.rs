@@ -90,7 +90,7 @@ pub fn port(
     let activity = sandbox.activity();
     Ok(upgrade.on_upgrade(move |mut socket| async move {
         match activity.sandbox().connect(port).await {
-            Ok(reached) => carry(socket, reached).await,
+            Ok(reached) => carry_halves(socket, reached).await,
             Err(e) => {
                 let frame = CloseFrame {
                     code: close_code::ERROR,
@@ -100,38 +100,6 @@ pub fn port(
             }
         }
     }))
-}
-
-/// Carry bytes between `socket` and `reached` until either ends: what is read from `reached` as
-/// binary messages, and the binary messages to it.
-async fn carry(mut socket: WebSocket, mut reached: TcpStream) {
-    let (mut from, mut to) = reached.split();
-    let mut buffer = vec![0u8; CHUNK];
-    loop {
-        tokio::select! {
-            read = from.read(&mut buffer) => match read {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let message = Message::Binary(Bytes::copy_from_slice(&buffer[..n]));
-                    if socket.send(message).await.is_err() {
-                        break;
-                    }
-                }
-            },
-            received = socket.recv() => match received {
-                Some(Ok(Message::Binary(bytes))) => {
-                    if to.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-                // Answered by the socket itself.
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                // Text is no TCP's, and anything else is the end.
-                Some(Ok(Message::Text(_) | Message::Close(_)) | Err(_)) | None => break,
-            },
-        }
-    }
-    let _ = socket.send(Message::Close(None)).await;
 }
 
 /// `said` as a close's reason, which a WebSocket holds 123 bytes of: cut at a character's end.
@@ -235,12 +203,13 @@ async fn carry_halves(mut socket: WebSocket, mut reached: TcpStream) {
                 Err(_) => break,
             },
             received = socket.recv() => match received {
-                Some(Ok(Message::Binary(bytes))) if bytes.is_empty() => {
-                    written_all = true;
-                    let _ = to.shutdown().await;
-                }
-                Some(Ok(Message::Binary(bytes))) => {
-                    if to.write_all(&bytes).await.is_err() {
+                Some(Ok(Message::Binary(bytes))) if !written_all => {
+                    if bytes.is_empty() {
+                        written_all = true;
+                        if to.shutdown().await.is_err() {
+                            break;
+                        }
+                    } else if to.write_all(&bytes).await.is_err() {
                         break;
                     }
                 }

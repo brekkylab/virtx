@@ -43,6 +43,8 @@ pub(super) struct TcpFlow {
 /// Where an opening connection is, each step waited on in turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Opening {
+    /// A published port accepted on the host, waiting for the guest to accept it.
+    Published,
     /// The host socket's connect, not yet answered.
     Connecting,
     /// Connected, and this much of the greeting written.
@@ -112,7 +114,7 @@ impl TcpFlow {
         Ok(TcpFlow {
             handle: sockets.add(socket),
             host,
-            opening: Opening::Open,
+            opening: Opening::Published,
             greeting: Vec::new(),
             host_done: false,
             guest_done: false,
@@ -193,6 +195,12 @@ impl TcpFlow {
         };
         loop {
             match self.opening {
+                Opening::Published => match socket.state() {
+                    State::SynSent | State::SynReceived | State::Closed if !socket.can_recv() => {
+                        return Some(Interest::default());
+                    }
+                    _ => self.opening = Opening::Open,
+                },
                 Opening::Connecting if !ready => return Some(WRITE),
                 Opening::Connecting => match self.host.take_error() {
                     Ok(None) => self.opening = Opening::Greeting(0),
@@ -245,6 +253,11 @@ impl TcpFlow {
     }
 
     pub(super) fn close(self, sockets: &mut SocketSet) {
+        // A guest that refused the connection sent a reset. A FIN would tell the
+        // forwarder the port was reached and is still reading.
+        if self.opening == Opening::Published {
+            let _ = self.host.set_linger(Some(std::time::Duration::ZERO));
+        }
         sockets.remove(self.handle);
     }
 

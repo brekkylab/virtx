@@ -462,7 +462,7 @@ async fn accept(
     }
 }
 
-/// Carry `accepted` to where `reached` says over `client`, until either ends.
+/// Carry `accepted` to where `reached` says over `client`, until both directions end.
 async fn forward(
     client: &Client,
     mut accepted: TcpStream,
@@ -494,7 +494,7 @@ async fn forward(
                 .websocket(path, client.headers(), Some(TCP_SUBPROTOCOL))
                 .await
                 .map_err(refusal)?;
-            carry(accepted, socket, failures).await
+            carry(accepted, socket, Some(failures)).await
         }
     }
 }
@@ -527,25 +527,32 @@ enum End {
     Failed(String),
 }
 
-/// Carry bytes between `tcp` and `socket` until either ends: what is read from `tcp` as binary
-/// messages, and the binary messages to `tcp`. The port's first byte is said to `failures` as
-/// reached. Ended by the server before the port sent a byte, what was seen.
+/// Each direction ends with an empty binary message. For a sandbox port, the first binary
+/// message, even an immediate FIN, says it was reached. A target on local was reached
+/// before the connection was accepted.
 async fn carry(
     mut tcp: TcpStream,
     socket: WebSocket,
-    failures: &Failures,
+    mut waiting: Option<&Failures>,
 ) -> Result<(), ForwardError> {
     let (mut sink, mut messages) = socket.split();
     let (mut from, mut to) = tcp.split();
     let mut buffer = vec![0u8; CHUNK];
-    let mut answered = false;
+    let (mut read_all, mut written_all) = (false, false);
     let end = loop {
+        if read_all && written_all {
+            break End::Client;
+        }
         tokio::select! {
-            read = from.read(&mut buffer) => match read {
-                Ok(0) | Err(_) => break End::Client,
+            read = from.read(&mut buffer), if !read_all => match read {
+                Err(_) => break End::Client,
                 Ok(n) => {
+                    read_all = n == 0;
                     let message = Message::Binary(Bytes::copy_from_slice(&buffer[..n]));
                     if let Err(e) = sink.send(message).await {
+                        if waiting.is_none() {
+                            break End::Client;
+                        }
                         // Closed where the server's close is read soon after.
                         let closing = tokio::time::timeout(Duration::from_secs(1), messages.next());
                         break match closing.await {
@@ -559,15 +566,20 @@ async fn carry(
                 }
             },
             received = messages.next() => match received {
-                Some(Ok(Message::Binary(bytes))) => {
-                    if !answered {
-                        answered = true;
+                Some(Ok(Message::Binary(bytes))) if !written_all => {
+                    if let Some(failures) = waiting.take() {
                         failures.reached();
                     }
-                    if to.write_all(&bytes).await.is_err() {
+                    if bytes.is_empty() {
+                        written_all = true;
+                        if to.shutdown().await.is_err() {
+                            break End::Client;
+                        }
+                    } else if to.write_all(&bytes).await.is_err() {
                         break End::Client;
                     }
                 }
+                Some(Ok(Message::Binary(_))) => break End::Client,
                 Some(Ok(Message::Close(close))) => {
                     break End::Closed(close.map(|close| close.reason).filter(|r| !r.is_empty()));
                 }
@@ -579,7 +591,7 @@ async fn carry(
     };
     drop(tcp);
     close(sink, messages).await;
-    if answered {
+    if waiting.is_none() {
         return Ok(());
     }
     let before = "before the port sent a byte";
@@ -696,47 +708,8 @@ async fn reach_target(mut socket: WebSocket, target: String, failures: Arc<Failu
     failures.reached();
     let _ = reached.set_nodelay(true);
     if socket.send(Message::Binary(Bytes::new())).await.is_ok() {
-        carry_halves(reached, socket).await;
+        let _ = carry(reached, socket, None).await;
     }
-}
-
-/// Carry bytes between `tcp` and `socket` until both directions have ended: what is read from
-/// `tcp` as binary messages, and its end as an empty one; the binary messages to `tcp`, and an
-/// empty one as the other end's, `tcp`'s writing shut. A half-close so reaches each end, and an
-/// answer to it still comes back. Ended at once by a failure, or a close.
-async fn carry_halves(mut tcp: TcpStream, socket: WebSocket) {
-    let (mut sink, mut messages) = socket.split();
-    let (mut from, mut to) = tcp.split();
-    let mut buffer = vec![0u8; CHUNK];
-    let (mut read_all, mut written_all) = (false, false);
-    while !(read_all && written_all) {
-        tokio::select! {
-            read = from.read(&mut buffer), if !read_all => match read {
-                Ok(n) => {
-                    read_all = n == 0;
-                    let message = Message::Binary(Bytes::copy_from_slice(&buffer[..n]));
-                    if sink.send(message).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            },
-            received = messages.next() => match received {
-                Some(Ok(Message::Binary(bytes))) if bytes.is_empty() => {
-                    written_all = true;
-                    let _ = to.shutdown().await;
-                }
-                Some(Ok(Message::Binary(bytes))) => {
-                    if to.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            },
-        }
-    }
-    drop(tcp);
-    close(sink, messages).await;
 }
 
 /// Close the WebSocket `sink` and `messages` are the halves of once the server has read all that
@@ -1024,6 +997,10 @@ mod tests {
                         .on_upgrade(move |mut socket| async move {
                             let mut said = Vec::new();
                             while let Some(Ok(ws::Message::Binary(bytes))) = socket.recv().await {
+                                if bytes.is_empty() {
+                                    let _ = socket.send(ws::Message::Binary(Bytes::new())).await;
+                                    break;
+                                }
                                 said.extend_from_slice(&bytes);
                             }
                             let _ = heard.send(said);
@@ -1058,9 +1035,18 @@ mod tests {
                 upgrade
                     .protocols([TCP_SUBPROTOCOL])
                     .on_upgrade(move |mut socket| async move {
-                        // What the connection said, then the WebSocket held and not read.
-                        let _ = socket.recv().await;
-                        std::future::pending::<()>().await;
+                        // Answer only after the client's FIN, then leave the Close unanswered.
+                        while let Some(Ok(ws::Message::Binary(bytes))) = socket.recv().await {
+                            if bytes.is_empty() {
+                                let reply = ws::Message::Binary(Bytes::from_static(b"back"));
+                                socket.send(reply).await.unwrap();
+                                socket
+                                    .send(ws::Message::Binary(Bytes::new()))
+                                    .await
+                                    .unwrap();
+                                std::future::pending::<()>().await;
+                            }
+                        }
                     })
             }),
         );
@@ -1074,7 +1060,8 @@ mod tests {
             let mut rest = Vec::new();
             let read =
                 tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest)).await;
-            assert!(matches!(read, Ok(Ok(0))), "{read:?}");
+            assert!(matches!(read, Ok(Ok(4))), "{read:?}");
+            assert_eq!(rest, b"back");
         };
         tokio::select! {
             () = ended => {}

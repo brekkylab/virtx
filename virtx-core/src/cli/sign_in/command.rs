@@ -3,6 +3,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, bail};
+use clap::builder::FalseyValueParser;
 use clap::{Args, Subcommand};
 use serde_json::json;
 
@@ -42,6 +43,10 @@ pub(in crate::cli) enum SignInCommand {
         /// another `--scope`, or in place of that session.
         #[arg(long)]
         force: bool,
+        /// Show the page to approve the code at without opening it in a browser.
+        // An empty value, `0`, `false`, `no` and the like leave it off.
+        #[arg(long, env = "VIRTX_NO_BROWSER", value_parser = FalseyValueParser::new())]
+        no_browser: bool,
     },
     /// Print an ID token, refreshed.
     Token {
@@ -67,7 +72,12 @@ pub(in crate::cli) fn run(provider: &ProviderArgs, command: SignInCommand) -> u8
         let sign_in = sign_in(provider, server, &dir)?;
         let refused = std::env::var_os(http_over_x::TOKEN_REFUSED).is_some();
         match command {
-            SignInCommand::Login { scope, force, .. } => login(&dir, &sign_in, &scope, force, open),
+            SignInCommand::Login {
+                scope,
+                force,
+                no_browser,
+                ..
+            } => login(&dir, &sign_in, &scope, force, opener(no_browser, open)),
             SignInCommand::Token { json } => {
                 let kept = token(&dir, &sign_in, refused)?;
                 match json {
@@ -267,6 +277,15 @@ fn logout(dir: &Path, sign_in: &SignIn) -> anyhow::Result<()> {
     session.forget_id()?;
     eprintln!("Signed out.");
     Ok(())
+}
+
+/// `open`, or with `no_browser` an opener that does nothing.
+fn opener(no_browser: bool, open: impl FnOnce(&str)) -> impl FnOnce(&str) {
+    move |page| {
+        if !no_browser {
+            open(page);
+        }
+    }
 }
 
 /// Open `url` in the person's browser, if there is one to open it in: the page is printed
@@ -535,6 +554,16 @@ mod tests {
             let mut opened = None;
             announce("ABCD", page, |page| opened = Some(page.to_owned()));
             assert_eq!(opened.as_deref(), opens, "{page}");
+        }
+    }
+
+    #[test]
+    fn no_browser_opens_no_page() {
+        let page = "https://idp.example/device?user_code=ABCD";
+        for no_browser in [false, true] {
+            let mut opened = false;
+            announce("ABCD", page, opener(no_browser, |_| opened = true));
+            assert_eq!(opened, !no_browser);
         }
     }
 

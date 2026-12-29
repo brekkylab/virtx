@@ -1,4 +1,4 @@
-//! Writing an [`FsTree`](crate::FsTree) as an EROFS image.
+//! Writing an [`FsTree`] as an EROFS image.
 //!
 //! # Why this is three passes
 //!

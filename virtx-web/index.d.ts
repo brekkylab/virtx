@@ -360,6 +360,8 @@ export interface SandboxInfo {
   ports?: SandboxPort[]
   /** virtx's own programs it has at `/abin`, if it was made with some. */
   abins?: string[]
+  /** The named volumes mounted into it, not its anonymous ones, if it was made with some; absent from an older server. */
+  volumes?: SandboxVolume[]
   /** Why it takes nothing but `remove`, for one its server could not know again after a restart. */
   error?: string
 }
@@ -383,6 +385,7 @@ export class Sandbox extends Files implements SandboxInfo {
   createdAt?: string
   ports?: SandboxPort[]
   abins?: string[]
+  volumes?: SandboxVolume[]
   error?: string
   /** Start `cmd` in it: the job, and its output as the job's `log`. */
   exec(cmd: string[], options?: SandboxExecOptions): StartedJob<SandboxJob, SandboxJobEntry>
@@ -426,6 +429,15 @@ export interface SandboxPort {
 
 /** A sandbox's port to make it with: a number for a port in the sandbox that says nothing more, or one that says its side, `'sandbox'` unless it says otherwise, and what it is for, up to 128 characters. */
 export type PortSpec = number | { port: number; on?: PortSide; label?: string }
+
+/** A named volume mounted into a sandbox, as it was made with it. */
+export interface SandboxVolume {
+  /** Which volume, by name, as `getVolume` takes it. */
+  volume: string
+  /** Where it appears to processes. */
+  path: string
+  readonly: boolean
+}
 
 /** What an egress rule matches: one host by name, a domain and every name under it, an IP address, or every address in a CIDR block, such as `203.0.113.0/24`. */
 export type EgressTarget = { host: string } | { domain: string } | { ip: string } | { cidr: string }

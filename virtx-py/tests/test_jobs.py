@@ -28,6 +28,7 @@ from virtx import (
     SandboxJobKind,
     SandboxPort,
     SandboxState,
+    SandboxVolume,
     Stderr,
     Stdout,
     VirtxError,
@@ -66,6 +67,7 @@ async def test_a_sandbox_runs_a_command_whose_log_ends_with_its_code(client: Cli
     assert isinstance(sandbox.created_at, datetime)
     assert sandbox.created_at.utcoffset() == timedelta(0)
     assert sandbox.abins == ["index"]
+    assert sandbox.volumes == [SandboxVolume(volume.name, "/data", readonly=True)]
     assert [(p.port, p.label) for p in sandbox.ports] == [(8000, None), (5173, "dev server")]
     assert VolumeMount("/data", volume).to_dict() == {
         "volume": volume.name,
@@ -76,6 +78,7 @@ async def test_a_sandbox_runs_a_command_whose_log_ends_with_its_code(client: Cli
     got = await client.get_sandbox(sandbox.id)
     assert got.id == sandbox.id and got.abins == ["index"]
     assert got.created_at == sandbox.created_at
+    assert got.volumes == sandbox.volumes
     # Over stdio each port's loopback address, made or asked for again.
     assert all(p.url is not None for p in sandbox.ports)
     assert got.ports == sandbox.ports

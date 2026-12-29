@@ -639,9 +639,9 @@ class Project {
 }
 
 // A sandbox the server holds, as making it or asking for it answered (`id`, `image`, `tag`,
-// `state`, `running`, `vcpus`, `memoryMib`, `diskGib`, `createdAt`, `ports`), and the client that
-// reaches it, to run processes in it and read and write its files, its root as its processes see
-// it. Dropping it leaves the sandbox; `remove` removes it.
+// `state`, `running`, `vcpus`, `memoryMib`, `diskGib`, `createdAt`, `ports`, `volumes`), and the
+// client that reaches it, to run processes in it and read and write its files, its root as its
+// processes see it. Dropping it leaves the sandbox; `remove` removes it.
 class Sandbox extends Files {
   constructor(client, info) {
     super()

@@ -66,6 +66,11 @@ pub struct Sandbox {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abins: Vec<String>,
 
+    /// The named volumes mounted into it, in the order asked for. An anonymous one, which is part
+    /// of its own disk, is not among them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<SandboxVolume>,
+
     /// Why it takes nothing but its `DELETE`, for one a server could not know again after it
     /// restarted: `exited`, and every other request about it refused `409`, `ended`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,6 +104,8 @@ struct SandboxRead {
     #[serde(default)]
     abins: Vec<String>,
     #[serde(default)]
+    volumes: Vec<SandboxVolume>,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -121,6 +128,7 @@ impl From<SandboxRead> for Sandbox {
             created_at: read.created_at,
             ports: read.ports,
             abins: read.abins,
+            volumes: read.volumes,
             error: read.error,
         }
     }
@@ -606,6 +614,20 @@ impl<'de> Deserialize<'de> for PortSpec {
     }
 }
 
+/// A named volume mounted into a sandbox, as it was asked for with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxVolume {
+    /// Which volume, by name.
+    pub volume: String,
+
+    /// Where it appears to processes.
+    pub path: String,
+
+    /// Whether it is mounted read-only.
+    #[serde(default)]
+    pub readonly: bool,
+}
+
 /// Where a volume is mounted into a sandbox, and which: one kept under a name, or an anonymous
 /// one. Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -915,6 +937,27 @@ mod tests {
         };
         let value = serde_json::to_value(&unnamed).unwrap();
         assert!(value.get("name").is_none(), "{value}");
+    }
+
+    #[test]
+    fn a_sandbox_says_its_volumes_and_one_with_none_leaves_them_out() {
+        let volumes = json!([{"volume": "data", "path": "/data", "readonly": true}]);
+        let mounting = made(json!({"volumes": volumes}));
+        assert_eq!(
+            mounting.volumes,
+            [SandboxVolume {
+                volume: "data".into(),
+                path: "/data".into(),
+                readonly: true,
+            }]
+        );
+        assert_eq!(serde_json::to_value(&mounting).unwrap()["volumes"], volumes);
+
+        // As a server before `volumes` answers.
+        let without = made(json!({}));
+        assert_eq!(without.volumes, []);
+        let value = serde_json::to_value(&without).unwrap();
+        assert!(value.get("volumes").is_none(), "{value}");
     }
 
     #[test]

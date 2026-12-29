@@ -140,6 +140,23 @@ class VolumeMount:
         return {"volume": volume, "path": self.path, "readonly": self.readonly}
 
 
+@dataclass(frozen=True)
+class SandboxVolume:
+    """A named volume mounted into a sandbox, as it was made with it."""
+
+    volume: str
+    """Which volume, by name, as ``get_volume`` takes it."""
+
+    path: str
+    """Where it appears to processes."""
+
+    readonly: bool = False
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> SandboxVolume:
+        return cls(value["volume"], value["path"], value.get("readonly", False))
+
+
 def create_args(
     image: str | ImageName,
     *,
@@ -234,6 +251,9 @@ class Sandbox(Files):
     abins: list[str] = field(default_factory=list)
     """virtx's own programs it has at ``/abin``."""
 
+    volumes: list[SandboxVolume] = field(default_factory=list)
+    """The named volumes mounted into it, not its anonymous ones; empty from an older server."""
+
     error: str | None = None
     """Why it takes nothing but ``remove``, for one its server could not know again after a
     restart."""
@@ -254,6 +274,7 @@ class Sandbox(Files):
             created_at=_time(value.get("created_at")),
             ports=[SandboxPort.from_dict(port) for port in value.get("ports", ())],
             abins=list(value.get("abins", ())),
+            volumes=[SandboxVolume.from_dict(volume) for volume in value.get("volumes", ())],
             error=value.get("error"),
         )
 

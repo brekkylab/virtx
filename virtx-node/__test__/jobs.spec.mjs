@@ -52,14 +52,16 @@ describe('against virtx-stdio', () => {
 
   test('a command in a sandbox is a job whose log ends with its code', async () => {
     await alpine(client)
+    const volume = await client.createVolume(unique('volume'))
     const sandbox = await client.createSandbox(ALPINE, {
       diskGib: 4,
       abins: ['index'],
       ports: [8000, { port: 5173, label: 'dev server' }],
-      volumes: [{ path: '/scratch' }],
+      volumes: [{ path: '/data', volume, readonly: true }, { path: '/scratch' }],
     })
     assert.deepEqual([sandbox.state, sandbox.running], ['up', true])
     assert.deepEqual(sandbox.abins, ['index'])
+    assert.deepEqual(sandbox.volumes, [{ volume: volume.name, path: '/data', readonly: true }])
     assert.deepEqual(
       sandbox.ports.map(({ url, ...port }) => port),
       [
@@ -70,6 +72,7 @@ describe('against virtx-stdio', () => {
     assert.ok(sandbox.ports.every(({ url }) => typeof url === 'string'))
     const again = await client.getSandbox(sandbox.id)
     assert.deepEqual(again.abins, ['index'])
+    assert.deepEqual(again.volumes, sandbox.volumes)
     assert.equal(again.id, sandbox.id)
     // Over stdio each port's loopback address, made or asked for again.
     assert.deepEqual(again.ports, sandbox.ports)
@@ -105,6 +108,7 @@ describe('against virtx-stdio', () => {
     await assert.rejects(got.job(job.id), { status: 404 })
     await sandbox.remove()
     await assert.rejects(client.getSandbox(sandbox.id), { status: 404 })
+    await volume.remove()
   })
 
   test('a sandbox is found by its name, which no other has', async () => {

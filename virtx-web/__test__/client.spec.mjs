@@ -103,11 +103,14 @@ test("a sandbox's job is started, its log iterated and its end answered, and it 
   if (!(await client.listImage()).some((image) => image.reference.endsWith(ALPINE))) {
     await client.pullImage(ALPINE).complete()
   }
-  const sandbox = await client.createSandbox(ALPINE, { memoryMib: 512 })
+  const volume = await client.createVolume()
+  const volumes = [{ path: '/data', volume, readonly: true }, { path: '/scratch' }]
+  const sandbox = await client.createSandbox(ALPINE, { memoryMib: 512, volumes })
   try {
     assert.deepEqual([sandbox.state, sandbox.running], ['up', true])
     assert.equal(sandbox.tag, ALPINE)
     assert.equal(sandbox.memoryMib, 512)
+    assert.deepEqual(sandbox.volumes, [{ volume: volume.name, path: '/data', readonly: true }])
     assert.ok(Number.isInteger(sandbox.vcpus) && Number.isInteger(sandbox.diskGib))
     assert.ok(!Number.isNaN(Date.parse(sandbox.createdAt)), sandbox.createdAt)
 
@@ -152,6 +155,7 @@ test("a sandbox's job is started, its log iterated and its end answered, and it 
     assert.equal(resized.createdAt, sandbox.createdAt)
   } finally {
     await sandbox.remove()
+    await volume.remove()
     await client.close()
   }
 })

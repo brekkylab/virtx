@@ -27,7 +27,7 @@ use http::{HeaderMap, Method, Request, StatusCode, header};
 use virtx_core::{
     EgressPolicy, EgressTarget, ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxExecArgs,
     SandboxJobEnd, SandboxJobEndReason, SandboxJobEntry, SandboxPort, SandboxResizeArgs,
-    SandboxState, Step, VolumeMount,
+    SandboxState, SandboxVolume, Step, VolumeMount,
 };
 use virtx_uvm::backend::{Backing, Held, Refusal, Stored, Wanted};
 use virtx_uvm::disks::{Disks, DynStorage, Held as DiskHeld, MachineDisk, set_disks};
@@ -420,6 +420,33 @@ async fn a_kept_sandbox_is_known_again_past_its_server_parked_with_what_it_wrote
     // Deleted, it goes with its record.
     close(Arc::clone(again)).await;
     assert_eq!(home.left(), Vec::<String>::new());
+}
+
+async fn a_sandbox_answers_its_named_volumes_as_asked_past_its_server_too(home: Home) {
+    for name in ["data", "docs"] {
+        home.volumes.create(name).unwrap();
+    }
+    let args = small()
+        .volume(VolumeMount::new("//data/").volume("data"))
+        .volume("/scratch")
+        .volume(VolumeMount::new("/docs").volume("docs").readonly());
+    let sandbox = home.making(&args, None, true).await.unwrap();
+    let mounted = |volume: &str, path: &str, readonly| SandboxVolume {
+        volume: volume.into(),
+        path: path.into(),
+        readonly,
+    };
+    let named = [
+        mounted("data", "//data/", false),
+        mounted("docs", "/docs", true),
+    ];
+    assert_eq!(sandbox.answer().volumes, named);
+
+    leave(sandbox).await;
+    let known = home.kept();
+    assert_eq!(known.len(), 1);
+    assert_eq!(known[0].answer().volumes, named);
+    close(Arc::clone(&known[0])).await;
 }
 
 async fn a_kept_sandbox_whose_machine_ends_on_its_own_has_exited_past_its_server(home: Home) {
@@ -4597,6 +4624,7 @@ fn main() -> ExitCode {
         sandboxes_made_at_once_each_run_their_own,
         a_sandbox_closed_twice_at_once_ends_once,
         a_kept_sandbox_is_known_again_past_its_server_parked_with_what_it_wrote,
+        a_sandbox_answers_its_named_volumes_as_asked_past_its_server_too,
         a_kept_sandbox_whose_machine_ends_on_its_own_has_exited_past_its_server,
         a_kept_sandbox_whose_making_is_cut_short_leaves_nothing,
         a_sandbox_is_made_under_an_id_given_it,

@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use virtx_core::{
     ImageName, PortSide, PortSpec, SandboxCreateArgs, SandboxExecArgs, SandboxJob,
     SandboxJobEndReason, SandboxJobEntry, SandboxPort, SandboxResizeArgs, SandboxState,
+    SandboxVolume,
 };
 
 use super::client_ports::{ClientPortTaker, ClientPorts};
@@ -749,6 +750,15 @@ impl Sandbox {
             State::Exited => SandboxState::Exited,
         };
         let spec = self.config.lock().unwrap().spec.clone();
+        let volumes = (self.args.lock().unwrap().volumes.iter())
+            .filter_map(|asked| {
+                Some(SandboxVolume {
+                    volume: asked.volume.clone()?,
+                    path: asked.path.clone(),
+                    readonly: asked.readonly,
+                })
+            })
+            .collect();
         virtx_core::Sandbox {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -762,6 +772,7 @@ impl Sandbox {
             created_at: Some(self.created_at.clone()),
             ports: self.ports_opened.clone(),
             abins: self.abins.clone(),
+            volumes,
             error: None,
         }
     }
@@ -1852,9 +1863,9 @@ impl Unknown {
         &self.why
     }
 
-    /// It as a sandbox is answered, `exited`, why in `error`, with no ports, since none is
-    /// open: its image, tag and size as its record says, where it reads -- otherwise no image,
-    /// no size, and made when its disk was.
+    /// It as a sandbox is answered, `exited`, why in `error`, with no ports or volumes, since
+    /// none is open or held: its image, tag and size as its record says, where it reads --
+    /// otherwise no image, no size, and made when its disk was.
     pub fn answer(&self) -> virtx_core::Sandbox {
         let args = self.record.as_ref().map(|record| &record.args);
         let image = args.and_then(|args| match &args.image {
@@ -1875,6 +1886,7 @@ impl Unknown {
             created_at: Some(self.made.created_at.clone()),
             ports: Vec::new(),
             abins: Vec::new(),
+            volumes: Vec::new(),
             error: Some(format!(
                 "not known again since its server restarted: {}",
                 self.why

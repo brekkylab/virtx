@@ -94,6 +94,8 @@ sandbox.exec(&SandboxExecArgs::new(["cat", "/data/config.json"])).complete(true)
 Set `readonly` to mount it read-only: `VolumeMount("/data", volume, readonly=True)` in Python, `{ path: '/data', volume, readonly: true }` in Node.js, or `VolumeMount::new("/data").volume(volume.name()).readonly()` in Rust.
 A sandbox can mount several volumes. They are mounted in the order you list them, so a later volume can be mounted inside an earlier one. Two volumes at the same path are rejected.
 
+A sandbox's `volumes` (`info().volumes` in Rust) name the volumes it mounts, each with its `path` and whether it is `readonly`. To find the sandboxes that use a volume, look for its name there in what `list_sandbox` returns.
+
 If the image's working directory is under a volume's path and the volume doesn't have it, the sandbox makes that directory in the volume as its VM boots. The volume keeps it, empty, even though no command wrote it. On a read-only mount the directory can't be made, and commands run in `/` instead.
 
 ## Add a remote source inside it

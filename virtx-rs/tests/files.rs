@@ -1,6 +1,6 @@
 //! The files of a volume and a sandbox, against the fixture's `virtx-stdio`.
 
-use virtx::{Files, RemoteSource, SandboxCreateArgs, SourceType, VolumeMount};
+use virtx::{Files, RemoteSource, SandboxCreateArgs, SandboxVolume, SourceType, VolumeMount};
 
 mod common;
 
@@ -186,6 +186,12 @@ fn a_sandbox_s_files_are_its_own_and_go_with_it() {
         .unwrap();
     let got = client.get_sandbox(on_handles.id()).wait().unwrap();
     assert_eq!(got.info().abins, ["index"]);
+    let mounted = SandboxVolume {
+        volume: volume.name().to_owned(),
+        path: "/data".into(),
+        readonly: true,
+    };
+    assert_eq!(got.info().volumes, [mounted]);
     on_handles.remove().wait().unwrap();
     volume.remove().wait().unwrap();
 

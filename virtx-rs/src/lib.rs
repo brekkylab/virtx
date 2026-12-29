@@ -71,6 +71,6 @@ pub use virtx_core::{
     PackagePutArgs, PackageSandboxCreateArgs, PortSide, PortSpec, Progress, Recipe, RegistryAuth,
     RemoteSource, Role, SandboxCreateArgs, SandboxExecArgs, SandboxExecItem, SandboxJobEnd,
     SandboxJobEndReason, SandboxJobEntry, SandboxJobKind, SandboxPort, SandboxResizeArgs,
-    SandboxState, Source, SourceType, Step, VolumeMount, VolumeSource,
+    SandboxState, SandboxVolume, Source, SourceType, Step, VolumeMount, VolumeSource,
 };
 pub use volume::Volume;

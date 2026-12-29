@@ -166,9 +166,10 @@ pub fn find_sandbox(&self, name: impl AsRef<str>) -> Call<Option<Sandbox>>
 
 ## `Sandbox`
 
-A sandbox as the server returned it, and the client that reaches it. It has its `id`, the `name` it was made with, the digest of its `image` and the `tag` it was made by, if it was made by one, its `state`, its size, when it was made, its `ports`, its `abins`, and an `error` for one its server kept across a restart but could not know again, such as one whose image is gone: that one is `exited` and takes nothing but `remove`.
+A sandbox as the server returned it, and the client that reaches it. It has its `id`, the `name` it was made with, the digest of its `image` and the `tag` it was made by, if it was made by one, its `state`, its size, when it was made, its `ports`, its `abins`, its `volumes`, and an `error` for one its server kept across a restart but could not know again, such as one whose image is gone: that one is `exited` and takes nothing but `remove`.
 `state` is where its VM is: `up`, it runs; `parked`, the server stopped it while nothing used the sandbox, and boots it again for the next command or request to its files; or `exited`, it ended on its own or with the sandbox, and nothing boots it again.
 `running` is whether it is not `exited`. `vcpus`, `memory_mib` and `disk_gib` are its size as it will be, what its VM boots with from its next boot on. `created_at` is when the server made it, in UTC. A server older than `state` answers none of `tag`, the size and `created_at`, and its `running` sandboxes as `up`.
+`volumes` are the named volumes mounted into it, each a `SandboxVolume`: its `volume`, by name, its `path` and whether it is `readonly`. Its anonymous volumes are not among them.
 Each is as the server returned it: `get_sandbox` asks again.
 In Rust, `Sandbox` has `id()`, `name()` and `info()`, which holds the rest.
 
@@ -189,6 +190,7 @@ class Sandbox(Files):
     created_at: datetime | None
     ports: list[SandboxPort]
     abins: list[str]
+    volumes: list[SandboxVolume]
     error: str | None
 ```
 
@@ -209,6 +211,7 @@ class Sandbox extends Files {
   createdAt?: string // RFC 3339, in UTC
   ports?: SandboxPort[]
   abins?: string[]
+  volumes?: SandboxVolume[]
   error?: string
 }
 ```

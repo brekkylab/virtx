@@ -525,10 +525,12 @@ mod tests {
         let store = Store::new(dir.path().join("images")).unwrap();
         let disk = dir.path().join("upper.ext4");
         let mut tree = FsTree::new();
-        let mut data = vec![0; (8 << 20) + 3];
+        // APFS can allocate smaller gaps in full even when the writer seeks over them.
+        const GAP: usize = 32 << 20;
+        let mut data = vec![0; GAP + 3];
         data[4096] = 1;
-        data[8 << 20] = 2;
-        for (name, data) in [("upper/a", data), ("upper/z", vec![0; 8 << 20])] {
+        data[GAP] = 2;
+        for (name, data) in [("upper/a", data), ("upper/z", vec![0; GAP])] {
             tree.insert(
                 name.as_bytes(),
                 Entry::File {
@@ -544,7 +546,7 @@ mod tests {
         let layer = written(&store, &disk).unwrap().unwrap();
         let path = store.layer_path(&layer);
         let metadata = fs::metadata(&path).unwrap();
-        assert!(metadata.len() >= 16 << 20);
+        assert!(metadata.len() >= 2 * GAP as u64);
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;

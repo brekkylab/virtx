@@ -486,7 +486,8 @@ fn old_pin(root: &Path, path: &str) -> anyhow::Result<bool> {
         || git(root, &["log", "-1", "--format=%H", &find, "--", path])?.is_empty()
     {
         eprintln!(
-            "xtask: leaving {path} at {head}, off its pin (local work or no earlier pin in this checkout)"
+            "xtask: leaving {path} at {head}, off its pin (local work or no earlier pin in this checkout).\n\
+             To move it to its pin, save any local work first, then run `git submodule update --checkout -- {path}`"
         );
         return Ok(false);
     }
@@ -2461,6 +2462,7 @@ mod tests {
             git(dir, &["config", "user.name", "Test"]).unwrap();
             git(dir, &["config", "user.email", "test@example.invalid"]).unwrap();
             git(dir, &["config", "commit.gpgSign", "false"]).unwrap();
+            git(dir, &["config", "core.hooksPath", "/dev/null"]).unwrap();
         }
         fs::write(
             root.join(".gitmodules"),

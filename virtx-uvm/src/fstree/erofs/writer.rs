@@ -54,6 +54,7 @@ const META_BLOCK: u64 = 1;
 pub(super) enum Contents<'a> {
     Bytes(&'a [u8]),
     Span(&'a Span),
+    Mapped(&'a crate::fstree::Mapped),
 }
 
 /// What a tree's files hold, said as [`Contents`].
@@ -73,11 +74,17 @@ impl FileData for Span {
     }
 }
 
-/// Write `tree` onto `out`, and answer with the images behind it.
+impl FileData for crate::fstree::Mapped {
+    fn contents(&self) -> Contents<'_> {
+        Contents::Mapped(self)
+    }
+}
+
+/// Write `tree` onto `out`, and answer with its byte length and the images behind it.
 pub(super) fn write<D: FileData>(
     tree: &FsTree<D>,
     out: impl Write + Seek,
-) -> Result<Vec<Arc<Path>>> {
+) -> Result<(u64, Vec<Arc<Path>>)> {
     let walked = tree.walk();
     let planner = Planner::plan(&walked)?;
 
@@ -95,7 +102,7 @@ pub(super) fn write<D: FileData>(
     buffered
         .into_inner()
         .map_err(|e| Error::io("writing an EROFS image", e.into_error()))?;
-    Ok(planner.behind)
+    Ok((u64::from(planner.blocks()) * BLOCK_SIZE, planner.behind))
 }
 
 /// Put a planned image down, `total` blocks being what its superblock says it spans.
@@ -129,6 +136,12 @@ fn emit(planner: &Planner, total: u32, out: &mut (impl Write + Seek)) -> std::io
         let body = match plan.body {
             Body::Empty | Body::Behind(_) => &[][..],
             Body::Bytes(bytes) => bytes,
+            Body::Mapped(file) => {
+                let at = u64::from(data_start + plan.first_block) * BLOCK_SIZE;
+                file.copy(out, at, 0, file.len)?;
+                out.seek(SeekFrom::Start(at + u64::from(plan.blocks) * BLOCK_SIZE))?;
+                continue;
+            }
             Body::Dir(index) => &planner.dirs[index].bytes,
         };
         out.write_all(body)?;
@@ -173,6 +186,7 @@ enum Body<'a> {
     Empty,
     /// A file's contents or a symlink's target, held by the tree.
     Bytes(&'a [u8]),
+    Mapped(&'a crate::fstree::Mapped),
     /// Directory entries, which are serialised once every nid is known.
     Dir(usize),
     /// A file's contents, already somewhere behind the image: the block it starts at,
@@ -276,6 +290,9 @@ impl<'a> Planner<'a> {
         // The root's parent is the root, which is plan 0 -- the first thing placed.
         planner.plan_entry(&walked, 0, 0)?;
         planner.pack();
+        if align_block(planner.meta) / BLOCK_SIZE + u64::from(planner.block) > u64::from(u32::MAX) {
+            return Err(Error::Unwritable("EROFS image: too many blocks".into()));
+        }
 
         Ok(planner)
     }
@@ -312,10 +329,16 @@ impl<'a> Planner<'a> {
         let meta_offset = self.meta;
         let blocks = match body {
             Body::Empty | Body::Behind(_) => 0,
-            Body::Bytes(_) | Body::Dir(_) => size.div_ceil(BLOCK_SIZE) as u32,
+            Body::Bytes(_) | Body::Mapped(_) | Body::Dir(_) => {
+                u32::try_from(size.div_ceil(BLOCK_SIZE))
+                    .map_err(|_| Error::Unwritable("EROFS image: file too large".into()))?
+            }
         };
         let first_block = self.block;
-        self.block += blocks;
+        self.block = self
+            .block
+            .checked_add(blocks)
+            .ok_or_else(|| Error::Unwritable("EROFS image: too many data blocks".into()))?;
         self.meta = (meta_offset + header).div_ceil(SLOT_SIZE) * SLOT_SIZE;
 
         let index = self.plans.len();
@@ -362,6 +385,7 @@ impl<'a> Planner<'a> {
                 let nlink = walked.links[inode];
                 let (size, body) = match data.contents() {
                     Contents::Bytes(bytes) => (bytes.len() as u64, Body::Bytes(bytes)),
+                    Contents::Mapped(file) => (file.len, Body::Mapped(file)),
                     Contents::Span(span) => {
                         let start = self.behind(&span.path)?;
                         (

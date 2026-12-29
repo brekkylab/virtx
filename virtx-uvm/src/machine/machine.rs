@@ -160,11 +160,10 @@ pub(crate) fn create_upper(path: &Path, gib: u32) -> Result<()> {
 
 /// Grow the upper disk at `path`, which no machine runs over, to `gib` GiB, with what is on it
 /// kept; one as large or larger is left. Its filesystem -- laid out by [`FsTree::to_ext4`] with
-/// no room to grow in place, which a kernel will not grow either -- is read whole and written
+/// no room to grow in place, which a kernel will not grow either -- is written
 /// again at the new size: at `part`, moved over it once whole and `before_move` has answered,
-/// so a failure, `before_move`'s too, leaves it as it was. Each file is read whole, its holes
-/// too, so a file larger than the disk could hold is refused, and the new disk takes on the host
-/// what its files are long, not `gib`.
+/// so a failure, `before_move`'s too, leaves it as it was. Only the mapped ranges of each
+/// regular file are copied, leaving holes in the new disk.
 pub(crate) fn grow_upper(
     path: &Path,
     part: &Path,
@@ -176,11 +175,11 @@ pub(crate) fn grow_upper(
     if std::fs::metadata(path).map_err(read)?.len() >= size {
         return Ok(());
     }
-    let tree = FsTree::from_ext4(io::BufReader::new(File::open(path).map_err(read)?))?;
+    let tree = FsTree::from_upper(File::open(path).map_err(read)?)?;
     let _ = std::fs::remove_file(part);
     let grown = File::create_new(part)
         .map_err(|e| Error::io(format!("creating {}", part.display()), e))
-        .and_then(|file| Ok(tree.to_ext4(sparse(file), size)?))
+        .and_then(move |file| Ok(tree.write_upper(sparse(file), size)?))
         .and_then(|()| {
             before_move().map_err(|e| Error::io(format!("growing {}", path.display()), e))
         })
@@ -202,6 +201,11 @@ pub(crate) fn grow_upper(
 /// disk -- whose last group's bitmaps are at its end -- writes it whole. A volume that cannot
 /// mark it (FAT) still takes the disk, at that cost.
 fn sparse(file: File) -> File {
+    mark_sparse(&file);
+    file
+}
+
+pub(crate) fn mark_sparse(file: &File) {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -221,7 +225,8 @@ fn sparse(file: File) -> File {
             );
         }
     }
-    file
+    #[cfg(not(windows))]
+    let _ = file;
 }
 
 /// How big a machine is and where it may connect to, whatever it boots and runs.
@@ -1022,7 +1027,9 @@ mod tests {
             mode: 0o700,
             ..Meta::default()
         };
-        let data = b"kept\n".to_vec();
+        let mut data = vec![0; (4 << 20) + 1];
+        data[4096] = 1;
+        data[4 << 20] = 2;
         tree.insert(b"kept", Entry::File { meta, data }).unwrap();
         tree.to_ext4(File::create_new(&path).unwrap(), 1 << 30)
             .unwrap();

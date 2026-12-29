@@ -82,7 +82,10 @@ pub(super) fn shape(
     // Whether it has a network device, which its ports on either side give it too.
     info.network.is_some().hash(&mut hash);
     // Its shares, each a device. An anonymous volume is none: a directory of its upper disk.
-    let shares = (info.mounts.iter()).filter(|mount| matches!(mount, wire::Mount::Share { .. }));
+    let shares = info.mounts.iter().filter_map(|mount| match mount {
+        wire::Mount::Share { tag, at, .. } => Some((tag, at)),
+        wire::Mount::Disk { .. } => None,
+    });
     shares.collect::<Vec<_>>().hash(&mut hash);
     machine.rootfs.hash(&mut hash);
     // The agent's, which every command inherits: an image's own though another has its layers.
@@ -443,10 +446,12 @@ mod tests {
             shape(&machine, &info, &[], Some("host")).unwrap()
         };
         let share = wire::Mount::Share {
+            volume: Some(0),
             tag: "mount0".into(),
             at: "/data".into(),
         };
         let disk = wire::Mount::Disk {
+            volume: 1,
             dir: "0".repeat(64),
             at: "/var/lib/docker".into(),
         };

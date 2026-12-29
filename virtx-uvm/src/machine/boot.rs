@@ -246,6 +246,7 @@ pub(super) fn boot(
     for (dir, at, tag) in [(&abin, ABIN_DIR, ABIN_TAG), (&alib, ALIB_DIR, ALIB_TAG)] {
         let Some(dir) = dir else { continue };
         info.mounts.push(wire::Mount::Share {
+            volume: None,
             tag: tag.to_owned(),
             at: at.to_owned(),
         });
@@ -284,6 +285,7 @@ pub(super) fn boot(
                 return refused("an anonymous volume is not read-only");
             }
             info.mounts.push(wire::Mount::Disk {
+                volume: i,
                 dir: format!("{:x}", Sha256::digest(&at)),
                 at,
             });
@@ -297,6 +299,7 @@ pub(super) fn boot(
         let files = volume.files();
         let shared = format!("volume {} at {at}", volume.name());
         info.mounts.push(wire::Mount::Share {
+            volume: Some(i),
             tag: tag.clone(),
             at: at.clone(),
         });
@@ -328,6 +331,7 @@ pub(super) fn boot(
                 })?;
             let tag = format!("{MOUNT_TAG}{}", shares.len());
             info.mounts.push(wire::Mount::Share {
+                volume: Some(i),
                 tag: tag.clone(),
                 at: format!("{at}/{}", mount.path),
             });

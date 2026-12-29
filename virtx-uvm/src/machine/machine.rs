@@ -400,8 +400,32 @@ impl Machine {
 
         let mut tail = VecDeque::with_capacity(TAIL);
         let mut told = None;
+        let mut refused = None;
         loop {
             match wire::recv(&mut ctrlout).ok().flatten() {
+                Some(CtrlResp::MountRefused {
+                    volume,
+                    at,
+                    symlink,
+                }) => {
+                    if let Some(volume) = args.config.volumes.get(volume) {
+                        let name = volume
+                            .path
+                            .as_deref()
+                            .and_then(Path::file_name)
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("(anonymous)");
+                        refused = Some(Error::MountPoint {
+                            volume: name.into(),
+                            at,
+                            why: if symlink {
+                                "the path crosses a symbolic link"
+                            } else {
+                                "already a mount point"
+                            },
+                        });
+                    }
+                }
                 Some(CtrlResp::Ready(published)) => {
                     return Ok(Machine {
                         process: Mutex::new(process),
@@ -440,7 +464,8 @@ impl Machine {
                         .map_err(|e| Error::io("waiting for the machine's process", e))?;
                     #[cfg(windows)]
                     let _ = std::fs::remove_file(super::net::link_path(process.id()));
-                    return Err(did_not_start(status, tail.make_contiguous(), told));
+                    return Err(refused
+                        .unwrap_or_else(|| did_not_start(status, tail.make_contiguous(), told)));
                 }
             }
         }

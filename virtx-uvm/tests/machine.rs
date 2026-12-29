@@ -3999,6 +3999,106 @@ async fn an_anonymous_volume_is_mounted_in_order_with_the_named_ones(home: Home)
     assert_eq!(read(inner.files().join("file")), "/outer/scratch/inner\n");
 }
 
+async fn a_skipped_anonymous_volume_does_not_hide_a_later_boot_failure(home: Home) {
+    let outer = home.volumes.create("outer").unwrap();
+    home.volumes.create("inner").unwrap();
+    std::fs::create_dir(outer.files().join("dir")).unwrap();
+    let args = small()
+        .volume("/a/b")
+        .volume(VolumeMount::new("/outer").volume("outer").readonly())
+        .volume(VolumeMount::new("/outer/dir").volume("inner"));
+    let sandbox = home.sandbox(&args, None).await;
+    let block = ["sh", "-c", "mv /a /moved && ln -s / /a"];
+    assert_eq!(run(&sandbox, &block, None).await.unwrap().1, 0);
+    sandbox.park().await.unwrap();
+    std::fs::remove_dir(outer.files().join("dir")).unwrap();
+    match sandbox.machine().await {
+        Err(SandboxError::Machine(MachineError::DidNotStart { told, .. })) => {
+            assert!(told.contains("/outer/dir"), "{told}");
+        }
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("mounted under a read-only volume"),
+    }
+    close(sandbox).await;
+}
+
+async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home) {
+    home.volumes.create("data").unwrap();
+    #[cfg(unix)]
+    {
+        let outer = home.volumes.create("outer").unwrap();
+        std::os::unix::fs::symlink("/", outer.files().join("link")).unwrap();
+
+        let mut sources = home.volumes.create("sources").unwrap();
+        let source = virtx_core::RemoteSource::Notion {
+            api_key: "unused".into(),
+        };
+        sources.add_source("notes".into(), source).unwrap();
+        let notes = sources.files().join("notes");
+        std::fs::remove_dir(&notes).unwrap();
+        std::os::unix::fs::symlink("/", notes).unwrap();
+    }
+    for (args, name, at, why) in [
+        // The source is mounted first, even where another volume names the same path.
+        #[cfg(unix)]
+        (
+            small()
+                .volume(VolumeMount::new("/sources").volume("sources"))
+                .volume(VolumeMount::new("/sources/notes").volume("data")),
+            "sources",
+            "/sources/notes",
+            "symbolic link",
+        ),
+        #[cfg(unix)]
+        (
+            small()
+                .volume(VolumeMount::new("/outer").volume("outer"))
+                .volume(VolumeMount::new("/outer/link").volume("data")),
+            "data",
+            "/outer/link",
+            "symbolic link",
+        ),
+        (
+            small()
+                .volume("/run")
+                .volume(VolumeMount::new("/var/run").volume("data")),
+            "data",
+            "/var/run",
+            "symbolic link",
+        ),
+        (
+            small().volume("/var/run/nested"),
+            "(anonymous)",
+            "/var/run/nested",
+            "symbolic link",
+        ),
+        (
+            small().volume(VolumeMount::new("/proc").volume("data")),
+            "data",
+            "/proc",
+            "mount point",
+        ),
+    ] {
+        match home.making(&args, None, false).await {
+            Err(SandboxError::Machine(MachineError::MountPoint {
+                at: refused,
+                why: reason,
+                volume,
+            })) => {
+                assert_eq!(volume, name);
+                assert_eq!(refused, at);
+                assert!(reason.contains(why), "{reason}");
+            }
+            Err(e) => panic!("{e}"),
+            Ok(sandbox) => {
+                close(sandbox).await;
+                panic!("mounted at {at}");
+            }
+        }
+        assert!(home.left().is_empty());
+    }
+}
+
 /// A sandbox is refused, and nothing left of it, whose anonymous volume cannot be mounted where
 /// it was asked as its machine first boots: over a file of its image's, and under a read-only
 /// volume with no directory for it.
@@ -4609,6 +4709,8 @@ fn main() -> ExitCode {
         an_anonymous_volume_takes_an_overlay_which_the_root_refuses,
         an_anonymous_volume_keeps_what_it_holds_as_the_rest_of_its_disk_does,
         an_anonymous_volume_is_mounted_in_order_with_the_named_ones,
+        a_skipped_anonymous_volume_does_not_hide_a_later_boot_failure,
+        a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount,
         a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,
         an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume,
         a_sandbox_boots_without_an_anonymous_volume_whose_way_a_job_blocked,

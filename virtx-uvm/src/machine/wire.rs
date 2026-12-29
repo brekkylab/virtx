@@ -67,12 +67,20 @@ pub struct MachineInfo {
 /// One mount over the overlay, at `at`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mount {
-    /// A virtio-fs share, by the tag it is attached under.
-    Share { tag: String, at: String },
+    /// A share and the index of the volume it belongs to, absent for the system shares.
+    Share {
+        tag: String,
+        at: String,
+        volume: Option<usize>,
+    },
     /// The directory `dir` among the upper disk's volumes, beside the overlay's own
     /// directories and outside them: an anonymous volume, on the disk's own filesystem. Made
     /// where the disk has none, with the mode and owner of what the root has at `at`.
-    Disk { dir: String, at: String },
+    Disk {
+        dir: String,
+        at: String,
+        volume: usize,
+    },
 }
 
 /// What the agent makes of the guest's virtio-net interface: its address on the link to this
@@ -147,6 +155,12 @@ pub enum CtrlResp {
     /// The agent is up and waits for its [`MachineInfo`]: everything before is the same for
     /// every machine of one shape, which is where a snapshot of it is taken. Not passed on.
     Waiting,
+    /// A volume would follow a link or cover another mount in the guest's tree.
+    MountRefused {
+        volume: usize,
+        at: String,
+        symlink: bool,
+    },
     /// The machine has booted and the guest takes commands, with where on this host's loopback
     /// each published guest port is reached. Once per machine.
     Ready(Vec<(u16, SocketAddr)>),

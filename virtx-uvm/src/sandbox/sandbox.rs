@@ -1419,6 +1419,7 @@ impl Sandbox {
                 | CtrlResp::Log { .. }
                 | CtrlResp::Pong
                 | CtrlResp::Memory { .. }
+                | CtrlResp::MountRefused { .. }
                 | CtrlResp::Waiting => {}
             }
         }

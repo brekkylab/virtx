@@ -574,7 +574,7 @@ fn renew(asked: &wire::MachineInfo) -> io::Result<()> {
 ///
 /// libkrun's init stays PID 1 on the boot root it started this from, which is where it tells
 /// the host how the machine ended.
-fn root(asked: &wire::MachineInfo) -> io::Result<()> {
+fn root(asked: &wire::MachineInfo, out: &Out) -> io::Result<()> {
     // The boot root is shared by the time this runs, and a mount under a shared one cannot be
     // moved.
     mount(None, "/", None, libc::MS_REC | libc::MS_PRIVATE, None)?;
@@ -660,22 +660,26 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
     let mut disks = disks.into_iter();
     for each in &asked.mounts {
         match each {
-            wire::Mount::Share { tag, at } => {
-                fs::create_dir_all(at)?;
-                mount(Some(tag), at, Some("virtiofs"), 0, None)?;
+            wire::Mount::Share { tag, at, volume } => {
+                let target = volume_dir(at, out, *volume)
+                    .map_err(|e| io::Error::new(e.kind(), format!("a share at {at}: {e}")))?;
+                let path = format!("/proc/self/fd/{}", target.as_raw_fd());
+                mount(Some(tag), &path, Some("virtiofs"), 0, None)
+                    .map_err(|e| io::Error::new(e.kind(), format!("a share at {at}: {e}")))?;
             }
-            wire::Mount::Disk { at, .. } => {
+            wire::Mount::Disk { at, volume, .. } => {
                 let (dir, made) = disks.next().expect("one opened for each");
-                let mounted = fs::create_dir_all(at).and_then(|()| {
+                let mounted = volume_dir(at, out, made.then_some(*volume)).and_then(|target| {
                     // A new one takes the mode and owner of what it is mounted over, so one
                     // over `/tmp` is as writable as `/tmp` was.
                     if made {
-                        let over = fs::metadata(at)?;
+                        let over = target.metadata()?;
                         std::os::unix::fs::fchown(&dir, Some(over.uid()), Some(over.gid()))?;
                         dir.set_permissions(fs::Permissions::from_mode(over.mode() & 0o7777))?;
                     }
                     let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
-                    mount(Some(&source), at, None, libc::MS_BIND, None)
+                    let path = format!("/proc/self/fd/{}", target.as_raw_fd());
+                    mount(Some(&source), &path, None, libc::MS_BIND, None)
                 });
                 let said = |e: io::Error| format!("an anonymous volume at {at}: {e}");
                 match mounted {
@@ -841,6 +845,89 @@ fn network_interface(network: &wire::GuestNetwork) -> io::Result<()> {
     ioctl(fd6, libc::SIOCADDRT, &mut route as *mut _ as _)
 }
 
+/// Open one component at a time, even when creating parents. Another sandbox can change a
+/// shared volume, so the mount uses the open directory too, without looking up its name again.
+fn volume_dir(at: &str, out: &Out, fatal: Option<usize>) -> io::Result<File> {
+    let mut dir = File::open("/")?;
+    let mut parts = Path::new(at).components().peekable();
+    if parts.next() != Some(std::path::Component::RootDir) {
+        return Err(io::Error::other("a volume path must be absolute"));
+    }
+    let refuse = |symlink| {
+        if let Some(volume) = fatal {
+            send(
+                out,
+                &CtrlResp::MountRefused {
+                    volume,
+                    at: at.into(),
+                    symlink,
+                },
+            );
+        }
+        io::Error::other(format!("cannot mount a volume at {at}"))
+    };
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(io::Error::other("invalid volume path"));
+        };
+        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+        let open = || {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+                .open(&path)
+        };
+        dir = match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(e) = fs::create_dir(&path)
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+                open()
+            }
+            opened => opened,
+        }
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                refuse(true)
+            } else {
+                e
+            }
+        })?;
+        let meta = dir.metadata()?;
+        if meta.is_symlink() {
+            return Err(refuse(true));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::from_raw_os_error(if parts.peek().is_some() {
+                libc::ENOTDIR
+            } else {
+                libc::EEXIST
+            }));
+        }
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: AT_EMPTY_PATH selects the open directory. statx fills stat on success.
+    if unsafe {
+        libc::statx(
+            dir.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_BASIC_STATS,
+            stat.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statx succeeded.
+    if unsafe { stat.assume_init() }.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0 {
+        return Err(refuse(false));
+    }
+    Ok(dir)
+}
+
 /// `mount(2)`, its failure naming what was being mounted where.
 fn mount(
     source: Option<&str>,
@@ -947,7 +1034,7 @@ fn serve() -> io::Result<()> {
     let asked = wire::recv(&mut input)?
         .ok_or_else(|| io::Error::other("the channel ended before it named a root"))?;
     renew(&asked)?;
-    root(&asked)?;
+    root(&asked, &out)?;
     // SAFETY: nothing else runs yet; the threads start below.
     unsafe { alib_env() };
     let io = File::options()

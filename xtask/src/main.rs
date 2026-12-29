@@ -25,9 +25,9 @@ usage: cargo xtask init     [--force]
        cargo xtask fixture  -- <command>...
        cargo xtask fixture  --serve
 
-  init      checks out the submodules that are not, from the URLs .gitmodules has, applies
-            3rdparty/_patches to libkrun's, rutabaga_gfx's and smoltcp's, and adds the guest's
-            musl target -- ready to build the servers
+  init      checks out missing submodules and moves clean detached trees from earlier pins,
+            applies 3rdparty/_patches to libkrun, rutabaga_gfx and smoltcp, and adds the
+            guest's musl target -- ready to build the servers
   build     builds the components from source
   install   installs what was built into <prefix>/bin
   check     what a change has to pass before it is pushed: the format, clippy and the tests,
@@ -451,24 +451,67 @@ fn has_guest_target() -> anyhow::Result<Option<bool>> {
     ))
 }
 
-fn init(force: bool) -> anyhow::Result<()> {
-    let root = root_path();
+/// A detached commit can be local work too. Look for it in this path's pin history,
+/// which also works when the new pin comes from a different fork.
+fn old_pin(root: &Path, path: &str) -> anyhow::Result<bool> {
+    let tree = root.join(path);
+    let head = git(&tree, &["rev-parse", "HEAD"])?;
+    if head == git(root, &["rev-parse", &format!(":{path}")])? {
+        return Ok(false);
+    }
+    let head = str::from_utf8(&head)?.trim();
+    let dir = git(&tree, &["rev-parse", "--absolute-git-dir"])?;
+    let dir = Path::new(str::from_utf8(&dir)?.trim());
+    let busy = [
+        "BISECT_START",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ];
+    // Even a checkout without --force can overwrite an ignored file.
+    let status = [
+        "status",
+        "--porcelain",
+        "-unormal",
+        "--ignored",
+        "--ignore-submodules=none",
+    ];
+    let find = format!("--find-object={head}");
+    if busy.iter().any(|name| dir.join(name).exists())
+        || !git(&tree, &["branch", "--show-current"])?.is_empty()
+        || !git(&tree, &status)?.is_empty()
+        || git(root, &["log", "-1", "--format=%H", &find, "--", path])?.is_empty()
+    {
+        eprintln!(
+            "xtask: leaving {path} at {head}, off its pin (local work or no earlier pin in this checkout)"
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
 
-    // Those not checked out yet; with --force, every one, reset to its pinned commit.
-    let submodules = submodules()?;
-    let update: Vec<&String> = submodules
-        .iter()
-        .filter(|path| force || !root.join(path).join(".git").exists())
-        .collect();
-    if !update.is_empty() {
+fn checkout_submodules(root: &Path, submodules: &[String], force: bool) -> anyhow::Result<()> {
+    let mut names = Vec::new();
+    for path in submodules {
+        // apply_patches owns the trees it patches in place.
+        if force
+            || !root.join(path).join(".git").exists()
+            || (!PATCHED.iter().any(|(tree, _)| *tree == path) && old_pin(root, path)?)
+        {
+            names.push(path.as_str());
+        }
+    }
+    if !names.is_empty() {
         let what = if force { "Resetting" } else { "Checking out" };
-        let names: Vec<&str> = update.iter().map(|p| p.as_str()).collect();
         eprintln!("{what} {}", names.join(", "));
         let mut git = Command::new("git");
         git.arg("-C")
-            .arg(&root)
-            .args(submodule_urls(&root, &names)?)
-            .args(["submodule", "update", "--init"]);
+            .arg(root)
+            .args(submodule_urls(root, &names)?)
+            .args(["submodule", "update", "--init", "--checkout"]);
         if force {
             git.arg("--force");
         }
@@ -487,6 +530,12 @@ fn init(force: bool) -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn init(force: bool) -> anyhow::Result<()> {
+    let root = root_path();
+    checkout_submodules(&root, &submodules()?, force)?;
     for (tree, patches) in PATCHED {
         apply_patches(tree, patches, force)?;
     }
@@ -2399,6 +2448,63 @@ mod tests {
             ]
         );
         assert_eq!(sign_in(&["-p", "virtx"]), None);
+    }
+
+    #[test]
+    fn init_moves_a_clean_detached_submodule_from_an_old_pin_and_leaves_local_work_alone() {
+        let root = env::temp_dir().join(format!("virtx-submodule-pin-{}", std::process::id()));
+        let tree = root.join("dep");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&tree).unwrap();
+        for dir in [&root, &tree] {
+            git(dir, &["init", "--quiet"]).unwrap();
+            git(dir, &["config", "user.name", "Test"]).unwrap();
+            git(dir, &["config", "user.email", "test@example.invalid"]).unwrap();
+            git(dir, &["config", "commit.gpgSign", "false"]).unwrap();
+        }
+        fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"dep\"]\npath = dep\nurl = ./dep\n",
+        )
+        .unwrap();
+        fs::write(tree.join(".gitignore"), "/generated\n").unwrap();
+        for version in ["one", "two"] {
+            if version == "two" {
+                fs::write(tree.join("generated"), "new").unwrap();
+                git(&tree, &["add", "-f", "generated"]).unwrap();
+            }
+            fs::write(tree.join("version"), version).unwrap();
+            git(&tree, &["add", ".gitignore", "version"]).unwrap();
+            git(&tree, &["commit", "-qm", version]).unwrap();
+            git(&root, &["add", ".gitmodules", "dep"]).unwrap();
+            git(&root, &["commit", "-qm", version]).unwrap();
+        }
+        let paths = ["dep".to_owned()];
+        let version = || fs::read_to_string(tree.join("version")).unwrap();
+        git(&tree, &["checkout", "-qb", "work", "HEAD^"]).unwrap();
+        checkout_submodules(&root, &paths, false).unwrap();
+        assert_eq!(version(), "one");
+
+        git(&tree, &["checkout", "--detach"]).unwrap();
+        fs::write(tree.join("version"), "edited").unwrap();
+        checkout_submodules(&root, &paths, false).unwrap();
+        assert_eq!(version(), "edited");
+
+        git(&tree, &["commit", "-qam", "local"]).unwrap();
+        checkout_submodules(&root, &paths, false).unwrap();
+        assert_eq!(version(), "edited");
+
+        git(&tree, &["checkout", "--detach", "work"]).unwrap();
+        let generated = tree.join("generated");
+        fs::write(&generated, "private").unwrap();
+        checkout_submodules(&root, &paths, false).unwrap();
+        assert_eq!(fs::read_to_string(&generated).unwrap(), "private");
+        assert_eq!(version(), "one");
+
+        fs::remove_file(generated).unwrap();
+        checkout_submodules(&root, &paths, false).unwrap();
+        assert_eq!(version(), "two");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

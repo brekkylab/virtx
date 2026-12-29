@@ -92,7 +92,7 @@ sandbox.exec(&SandboxExecArgs::new(["cat", "/data/config.json"])).complete(true)
 </Tabs>
 
 Set `readonly` to mount it read-only: `VolumeMount("/data", volume, readonly=True)` in Python, `{ path: '/data', volume, readonly: true }` in Node.js, or `VolumeMount::new("/data").volume(volume.name()).readonly()` in Rust.
-A sandbox can mount several volumes. They are mounted in the order you list them, so a later volume can be mounted inside an earlier one. Two volumes at the same path are rejected.
+A sandbox can mount several volumes. They are mounted in the order you list them, so a later volume can be mounted inside an earlier one. Two volumes at the same path are rejected, and so is a volume listed after one mounted below its path.
 
 If the image's working directory is under a volume's path and the volume doesn't have it, the sandbox makes that directory in the volume as its VM boots. The volume keeps it, empty, even though no command wrote it. On a read-only mount the directory can't be made, and commands run in `/` instead.
 
@@ -230,43 +230,49 @@ A sandbox can mount named and anonymous volumes together, in the order you list 
 
    **Fix:** Give each its own path.
 
-4. **`409`, `exists`, `a source is at … already`**
+4. **`400`, `invalid`, `… would hide an earlier volume: mount the parent first`**
+
+   **Cause:** A volume is listed after one mounted below its path, such as `/data` after `/data/x`.
+
+   **Fix:** List the parent first.
+
+5. **`409`, `exists`, `a source is at … already`**
 
    **Cause:** A source is already at that path.
 
    **Fix:** `remove_source` it first, or use another path.
 
-5. **`400`, `invalid`, `… would be inside or over the source at …`**
+6. **`400`, `invalid`, `… would be inside or over the source at …`**
 
    **Cause:** A source inside or over another one, or at the volume's root.
 
    **Fix:** Add each source in its own subdirectory.
 
-6. **`400`, `invalid`, `… is or holds the source at …; remove it first`**
+7. **`400`, `invalid`, `… is or holds the source at …; remove it first`**
 
    **Cause:** A remove or rename of a path that holds a source.
 
    **Fix:** `remove_source` it first.
 
-7. **`409`, `in_use`, `volume … is mounted by a machine or being removed`**
+8. **`409`, `in_use`, `volume … is mounted by a machine or being removed`**
 
    **Cause:** A sandbox still mounts the volume.
 
    **Fix:** Remove that sandbox first.
 
-8. **`400`, `invalid`, `making the source's store: …`**
+9. **`400`, `invalid`, `making the source's store: …`**
 
    **Cause:** The store refused the credentials, or they are malformed.
 
    **Fix:** Check the API key or refresh token, and for Google Drive the `drive.readonly` scope.
 
-9. **`400`, `invalid`, `… an anonymous volume at …`**
+10. **`400`, `invalid`, `… an anonymous volume at …`**
 
-   **Cause:** An anonymous volume that is `readonly`, or whose path is at or under `/proc`, `/sys` or `/dev`.
+    **Cause:** An anonymous volume that is `readonly`, or whose path is at or under `/proc`, `/sys` or `/dev`.
 
-   **Fix:** Leave `readonly` out, and give it a path on the sandbox's own filesystem.
+    **Fix:** Leave `readonly` out, and give it a path on the sandbox's own filesystem.
 
-10. **`boot_failed`, `… an anonymous volume at …`**
+11. **`boot_failed`, `… an anonymous volume at …`**
 
     **Cause:** The volume could not be mounted at its path as the sandbox was made: the image has a file there, or the path is inside a read-only volume that has no directory for it.
 

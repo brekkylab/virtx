@@ -4135,6 +4135,41 @@ async fn an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume(h
     );
 }
 
+async fn a_named_volume_blocked_on_the_first_boot_refuses_the_sandbox(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = small().volume(VolumeMount::new("/etc/hostname").volume("data"));
+    let (account, told) = match home.making(&args, None, false).await {
+        Err(SandboxError::Machine(MachineError::DidNotStart { account, told })) => (account, told),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("made with {:?}", args.volumes),
+    };
+    let why = "a named volume at /etc/hostname: File exists (os error 17)";
+    assert!(account.contains(why), "{account}");
+    assert!(told.contains(why), "{told}");
+    assert!(home.left().is_empty());
+}
+
+async fn a_named_volume_blocked_by_a_job_returns_after_the_path_is_cleared(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = small().volume(VolumeMount::new("/a/b").volume("data"));
+    let sandbox = home.sandbox(&args, None).await;
+    let said = async |cmd: &str| run(&sandbox, &["sh", "-c", cmd], None).await.unwrap();
+    let block = "echo kept > /a/b/kept && echo mine > /root/mine && mv /a /moved && touch /a";
+    assert_eq!(said(block).await, (vec![], 0));
+    sandbox.park().await.unwrap();
+
+    let why = "virtx-uvm-guest: a named volume at /a/b: Not a directory (os error 20); \
+        booting without it";
+    let read = "cat /root/mine && dmesg | grep -o 'virtx-uvm-guest: a named volume .*'";
+    assert_eq!(said(read).await, (vec!["mine".into(), why.into()], 0));
+    assert_ne!(said("touch /a/b/missing").await.1, 0);
+    assert_eq!(said("rm /a").await, (vec![], 0));
+    sandbox.park().await.unwrap();
+
+    assert_eq!(said("cat /a/b/kept").await, (vec!["kept".into()], 0));
+    close(sandbox).await;
+}
+
 /// A sandbox whose job left a file in the way of an anonymous volume's mount point boots again
 /// without the volume, its guest's kernel log saying why, and with what the volume held once a
 /// job has cleared the way.
@@ -4695,6 +4730,8 @@ fn main() -> ExitCode {
         an_anonymous_volume_is_mounted_in_order_with_the_named_ones,
         a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,
         an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume,
+        a_named_volume_blocked_on_the_first_boot_refuses_the_sandbox,
+        a_named_volume_blocked_by_a_job_returns_after_the_path_is_cleared,
         a_sandbox_boots_without_an_anonymous_volume_whose_way_a_job_blocked,
         a_put_to_a_sandbox_s_file_answers_the_etag_of_the_file_it_wrote,
         a_patch_of_a_sandbox_s_file_is_not_allowed_and_leaves_it,

@@ -146,7 +146,8 @@ impl<T: Send + Sync + 'static> Runtime<T> {
     }
 }
 
-/// Write `opened`, held once, to `out`, or its error, as a [`Failure`]'s JSON, to `error`.
+/// Write `opened`, held once, to `out`, or its error, as a [`Failure`](crate::Failure)'s JSON, to
+/// `error`.
 ///
 /// # Safety
 ///

@@ -294,6 +294,14 @@ mod tests {
                 ..
             })
         ));
+        let no_browser = Cli::try_parse_from(["virtx", "login", "--no-browser"]).unwrap();
+        assert!(matches!(
+            no_browser.command.into_image(),
+            Err(SignInCommand::Login {
+                no_browser: true,
+                ..
+            })
+        ));
     }
 
     #[test]

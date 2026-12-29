@@ -1,4 +1,4 @@
-//! Reading an ext4 image as an [`FsTree`](crate::FsTree).
+//! Reading an ext4 image as an [`FsTree`].
 //!
 //! What this reads is any ext4 a kernel or `mke2fs` makes with the features a Linux guest
 //! mounts by default, and not only what [`FsTree::to_ext4`](crate::FsTree::to_ext4)

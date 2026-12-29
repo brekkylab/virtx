@@ -18,6 +18,7 @@ These are the variables you set for the clients, the `virtx` CLI and the server.
 | `VIRTX_PROJECT` | CLI | The project requests go to, when `--project` isn't given. |
 | `VIRTX_OIDC_ISSUER`, `VIRTX_OIDC_CLIENT_ID` | CLI | The provider `virtx login` signs in to and the client it signs in as, when `--issuer` and `--client-id` are not given. See [Signing in](/docs/reference/cli/#signing-in). |
 | `VIRTX_OIDC_CLIENT_SECRET` | CLI | That client's secret, for a provider that gives its public clients one, when `--client-secret` is not given. |
+| `VIRTX_NO_BROWSER` | CLI | When set to anything but an empty string, `0`, `false`, `no`, `off`, `n` or `f`, `virtx login` shows the page to approve the code at without opening it in a browser, as with `--no-browser`. |
 | `NO_COLOR` | CLI | When set to anything but an empty string, `virtx` shows its help, its usage errors and the image `rmi` asks about without bold, underline or color. |
 | `VIRTX_PARK_AFTER_MS` | Server | How long a sandbox can be idle before the server stops its VM, in milliseconds. The VM boots again on the next command. `0` means never. Default: five minutes. |
 | `VIRTX_GUEST_SILENCE` | Server | How long a sandbox's guest can go without responding before the server ends its VM, treating it as powered off, in seconds (minimum 10). This catches a guest that halted, for example with `halt -f`, or hung. `0` means never. Default: one minute. |

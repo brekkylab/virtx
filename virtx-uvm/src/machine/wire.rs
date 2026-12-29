@@ -32,6 +32,10 @@ pub const PORT_NAME: &str = "virtx-ctrl";
 /// The name of the virtio-console port the I/O channel runs on inside the machine.
 pub const IO_PORT_NAME: &str = "virtx-io";
 
+/// Prefix of the share tags of named volumes and their sources. The agent also mounts
+/// system shares, which have tags of their own.
+pub const MOUNT_TAG: &str = "mnt";
+
 /// The most of a file one [`Read`](IoReq::Read) or [`Write`](IoReq::Write)
 /// moves.
 pub const MAX_DATA: usize = 1 << 20;
@@ -49,6 +53,9 @@ pub struct MachineInfo {
     pub upper_fstype: String,
     /// What is mounted over the overlay, in the order it is.
     pub mounts: Vec<Mount>,
+    /// This sandbox has booted successfully before, so a job can have blocked a mount point.
+    #[serde(default)]
+    pub reopening: bool,
     /// The guest's network interface, on a machine with one.
     pub network: Option<GuestNetwork>,
     /// Where the agent, and so every command, stands: made where the root has no such

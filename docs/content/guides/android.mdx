@@ -58,8 +58,10 @@ screen = await sandbox.read_file("root/screen.png")
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
+Save the program as `.mjs`, or set `"type": "module"` in its `package.json`: `import` and top-level `await` need an ES module.
+
 ```js
-const { PortForwarder, Recipe } = require('@brekkylab/virtx')
+import { PortForwarder, Recipe } from '@brekkylab/virtx'
 
 const recipe = new Recipe('alpine:latest').run('apk add -q android-tools')
 await client.buildImage(recipe, 'adb:latest').complete({ print: true })

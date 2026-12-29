@@ -96,11 +96,13 @@ async with await PortForwarder.open(sandbox, int(port), on="local"):
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
+Save the program as `.mjs`, or set `"type": "module"` in its `package.json`: `import` and top-level `await` need an ES module.
+
 ```js
-const { readFileSync } = require('node:fs')
-const { homedir } = require('node:os')
-const { join } = require('node:path')
-const { PortForwarder, Recipe } = require('@brekkylab/virtx')
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { PortForwarder, Recipe } from '@brekkylab/virtx'
 
 const AGENT = `
 import re, sys

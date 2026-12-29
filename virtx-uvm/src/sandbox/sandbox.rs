@@ -1166,6 +1166,7 @@ impl Sandbox {
         }
         // Room for it first, so a machine there is none for is never started.
         let config = self.config.lock().unwrap().clone();
+        let reopening = given.is_none();
         let mut room = match given {
             Some(room) => room,
             None => crate::admit(&config.spec)?,
@@ -1209,7 +1210,7 @@ impl Sandbox {
             config.spec.outward = crate::outward::given(&booting.root);
             config.samples = crate::usage::wanted()
                 .map(|window| u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
-            Ok::<_, Error>((Machine::start(config, &vm)?, held))
+            Ok::<_, Error>((Machine::boot(config, &vm, reopening)?, held))
         });
         let (machine, held) = machine.await??;
         let machine = Arc::new(machine.holding(held));

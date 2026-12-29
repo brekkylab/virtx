@@ -190,7 +190,7 @@ async fn wait(mut connection: TcpStream, key: String, shared: Arc<Shared>) {
 
 /// A taker of a client port: the connections made to it, one by one. Dropped, it takes no more;
 /// a connection that comes while the port has no taker waits for the next as one waiting does,
-/// and once the port has had none for [`HOLD`], one is refused at once.
+/// and once the port has had none for `HOLD`, one is refused at once.
 pub struct ClientPortTaker {
     port: u16,
     shared: Arc<Shared>,

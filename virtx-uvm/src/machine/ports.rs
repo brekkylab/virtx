@@ -1,11 +1,11 @@
 //! Where a sandbox's ports are reached, across the machines that come and go under it.
 //!
-//! A machine publishes each of its [`ports`](super::Machine::ports) on this host's loopback,
-//! at an address of its own choosing, for as long as it runs ([`Report::Published`]). A
+//! A machine publishes each of its [`ports`](super::MachineConfig::ports) on this host's loopback,
+//! at an address of its own choosing, for as long as it runs ([`Machine::published`]). A
 //! sandbox boots a machine for each command, so what stays is not that address but the port:
 //! [`Ports::connect`] reaches whichever machine publishes it now.
 //!
-//! [`Report::Published`]: super::Report::Published
+//! [`Machine::published`]: super::Machine::published
 
 use std::collections::BTreeMap;
 use std::io;
@@ -31,8 +31,8 @@ pub struct Publication<'a> {
 }
 
 impl Ports {
-    /// Publish `addresses`, as a machine's [`Report::Published`](super::Report::Published)
-    /// says them, until the publication drops.
+    /// Publish `addresses`, as [`Machine::published`](super::Machine::published) says them,
+    /// until the publication drops.
     pub fn publish(&self, addresses: Vec<(u16, SocketAddr)>) -> Publication<'_> {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         self.running.lock().unwrap().insert(number, addresses);

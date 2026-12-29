@@ -45,8 +45,10 @@ async def main(id_token: str) -> None:
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
+Save the program as `.mjs`, or set `"type": "module"` in its `package.json`: `import` and top-level `await` need an ES module.
+
 ```js
-const { AppClient } = require('@brekkylab/virtx')
+import { AppClient } from '@brekkylab/virtx'
 
 async function main(idToken) {
   const app = await AppClient.create('https://virtx.example', '<project id>', 'workspace', {
@@ -117,8 +119,10 @@ with await PortForwarder.open(app.sandbox, 8000) as forwarder:
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
+Save the program as `.mjs`, or set `"type": "module"` in its `package.json`: `import` and top-level `await` need an ES module.
+
 ```js
-const { PortForwarder } = require('@brekkylab/virtx')
+import { PortForwarder } from '@brekkylab/virtx'
 
 await app.sandbox.exec(['python', '-m', 'http.server', '8000']) // started, left running
 const forwarder = await PortForwarder.open(app.sandbox, 8000)
@@ -168,8 +172,10 @@ async with await AppClient.create(
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
+Save the program as `.mjs`, or set `"type": "module"` in its `package.json`: `import` and top-level `await` need an ES module.
+
 ```js
-const { AppClient, PortForwarder } = require('@brekkylab/virtx')
+import { AppClient, PortForwarder } from '@brekkylab/virtx'
 
 const auth = { type: 'bearer', token: idToken }
 const app = await AppClient.create('https://virtx.example', '<project id>', 'workspace', auth, {

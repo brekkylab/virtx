@@ -69,8 +69,10 @@ static JOB_MEMORY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 const JOB_PIDS_ROOM: u64 = 256;
 /// The most processes one command may have.
 static JOB_PIDS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-/// The next command's cgroup.
-static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GROUPS: JobGroups = JobGroups {
+    next: std::sync::atomic::AtomicU64::new(0),
+    pending: Mutex::new(Vec::new()),
+};
 /// Each running command's cgroup, where commands are held by their memory, and how its memory
 /// stood at [`watch_thrashing`]'s last look.
 static WATCHED: Watched = Watched::new();
@@ -331,33 +333,54 @@ fn memory_total() -> Option<u64> {
     Some(meminfo_kib(&meminfo, "MemTotal")? << 10)
 }
 
+#[derive(Default)]
+struct JobGroups {
+    next: std::sync::atomic::AtomicU64,
+    pending: Mutex<Vec<PathBuf>>,
+}
+
+impl JobGroups {
+    /// Only retry a removal the command itself attempted. An empty cgroup may still
+    /// have its `memory.events` to be read by the thread waiting for that command.
+    fn create(&self, jobs: &Path) -> Option<PathBuf> {
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|own| Self::removal_failed(own));
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let own = jobs.join(n.to_string());
+        std::fs::create_dir(&own).ok()?;
+        Some(own)
+    }
+
+    fn remove(&self, own: PathBuf) {
+        if Self::removal_failed(&own) {
+            self.pending.lock().unwrap().push(own);
+        }
+    }
+
+    fn removal_failed(own: &Path) -> bool {
+        fs::remove_dir(own).is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+    }
+}
+
 /// `command`'s process put in a cgroup of its own under [`JOBS`] before it starts, if there is
 /// one: what is answered is that cgroup's `cgroup.procs`, to be held open until the process has
 /// started, and the cgroup, to remove once it ends. Those of commands ended that something they
 /// left running held then, with nothing left in them now, are removed first.
 fn in_jobs(command: &mut Command) -> Option<(File, PathBuf)> {
     let jobs = JOBS.get()?.as_ref()?;
-    if let Ok(entries) = std::fs::read_dir(jobs) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                // Refused for one with a process in it still.
-                let _ = std::fs::remove_dir(entry.path());
-            }
-        }
-    }
-    let n = NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let own = jobs.join(n.to_string());
-    std::fs::create_dir(&own).ok()?;
+    let own = GROUPS.create(jobs)?;
     if let Some(most) = JOB_MEMORY.get() {
         let _ = std::fs::write(own.join("memory.max"), most.to_string());
     }
     if let Some(most) = JOB_PIDS.get() {
         let _ = std::fs::write(own.join("pids.max"), most.to_string());
     }
-    let procs = File::options()
-        .write(true)
-        .open(own.join("cgroup.procs"))
-        .ok()?;
+    let Ok(procs) = File::options().write(true).open(own.join("cgroup.procs")) else {
+        GROUPS.remove(own);
+        return None;
+    };
     let fd = procs.as_raw_fd();
     // SAFETY: `write` is async-signal-safe; `fd` is open until the process has started. One
     // that fails leaves the process where it is.
@@ -661,11 +684,7 @@ fn root(asked: &wire::MachineInfo, out: &Out) -> io::Result<()> {
     for each in &asked.mounts {
         match each {
             wire::Mount::Share { tag, at, volume } => {
-                let target = volume_dir(at, out, *volume)
-                    .map_err(|e| io::Error::new(e.kind(), format!("a share at {at}: {e}")))?;
-                let path = format!("/proc/self/fd/{}", target.as_raw_fd());
-                mount(Some(tag), &path, Some("virtiofs"), 0, None)
-                    .map_err(|e| io::Error::new(e.kind(), format!("a share at {at}: {e}")))?;
+                mount_share(tag, at, *volume, asked.reopening, out)?;
             }
             wire::Mount::Disk { at, volume, .. } => {
                 let (dir, made) = disks.next().expect("one opened for each");
@@ -709,6 +728,34 @@ fn root(asked: &wire::MachineInfo, out: &Out) -> io::Result<()> {
         warn(format!("standing in {}: {e}; in / instead", asked.workdir));
     }
     Ok(())
+}
+
+fn mount_share(
+    tag: &str,
+    at: &str,
+    volume: Option<usize>,
+    reopening: bool,
+    out: &Out,
+) -> io::Result<()> {
+    let fatal = if reopening { None } else { volume };
+    let target = match volume_dir(at, out, fatal) {
+        Ok(dir) => dir,
+        Err(e) if !tag.starts_with(wire::MOUNT_TAG) => return Err(e),
+        Err(e) if reopening => {
+            // Let a job repair the mount point before the next boot.
+            warn(format!("a named volume at {at}: {e}; booting without it"));
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("a named volume at {at}: {e}"),
+            ));
+        }
+    };
+    let path = format!("/proc/self/fd/{}", target.as_raw_fd());
+    mount(Some(tag), &path, Some("virtiofs"), 0, None)
+        .map_err(|e| io::Error::new(e.kind(), format!("a share at {at}: {e}")))
 }
 
 /// Say `said` of a boot that goes on without something it was asked for, in the kernel's log,
@@ -1185,8 +1232,8 @@ fn exec(
     let mut child = match started {
         Ok(child) => child,
         Err(e) => {
-            if let Some(own) = &cgroup {
-                let _ = fs::remove_dir(own);
+            if let Some(own) = cgroup {
+                GROUPS.remove(own);
             }
             send(out, &CtrlResp::Started(Err(format!("{}: {e}", cmd[0]))));
             return;
@@ -1232,8 +1279,8 @@ fn exec(
         let oom =
             code == 128 + libc::SIGKILL && (starved || cgroup.as_deref().is_some_and(oom_killed));
         // Its cgroup gone with it, unless a program it left running is in it still.
-        if let Some(own) = &cgroup {
-            let _ = fs::remove_dir(own);
+        if let Some(own) = cgroup {
+            GROUPS.remove(own);
         }
         // Its stdin, if still open, closed once what is queued is: no process reads it.
         drop(stdins.lock().unwrap().remove(&id));
@@ -1683,6 +1730,23 @@ mod tests {
     }
 
     #[test]
+    fn an_uncreatable_directory_only_skips_a_named_share_on_reopen() {
+        let dir = scratch("long-mount-point");
+        let path = dir.join("a".repeat(256));
+        let at = path.to_str().unwrap();
+        let named = format!("{}0", wire::MOUNT_TAG);
+
+        let out = Arc::new(Mutex::new(File::create(dir.join("control")).unwrap()));
+        let first = mount_share(&named, at, Some(0), false, &out).unwrap_err();
+        assert_eq!(first.kind(), io::ErrorKind::InvalidFilename);
+        assert!(first.to_string().contains(at));
+        let system = mount_share("system", at, None, true, &out).unwrap_err();
+        assert_eq!(system.raw_os_error(), Some(libc::ENAMETOOLONG));
+        mount_share(&named, at, Some(0), true, &out).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_port_named_after_the_first_look_is_found() {
         let dir = scratch("named-late");
         let (dev, ports) = (dir.join("dev"), dir.join("ports"));
@@ -1729,6 +1793,34 @@ mod tests {
         let said = found.unwrap_err().to_string();
         assert!(said.contains(&ports.display().to_string()), "{said}");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_command_leaves_an_empty_cgroup_until_its_oom_count_is_read() {
+        let jobs = scratch("oom");
+        let groups = JobGroups::default();
+        let own = groups.create(&jobs).unwrap();
+        // The process has exited. An empty cgroup can be removed even with memory.events in it.
+        groups.create(&jobs).unwrap();
+        assert!(own.is_dir());
+        groups.remove(own.clone());
+        assert!(!own.exists());
+        fs::remove_dir_all(jobs).unwrap();
+    }
+
+    #[test]
+    fn a_cgroup_held_at_exit_is_removed_by_a_later_command_once_empty() {
+        let jobs = scratch("held");
+        let groups = JobGroups::default();
+        let own = groups.create(&jobs).unwrap();
+        let held = own.join("held");
+        File::create(&held).unwrap();
+        groups.remove(own.clone());
+        groups.create(&jobs).unwrap();
+        fs::remove_file(held).unwrap();
+        groups.create(&jobs).unwrap();
+        assert!(!own.exists());
+        fs::remove_dir_all(jobs).unwrap();
     }
 
     #[test]

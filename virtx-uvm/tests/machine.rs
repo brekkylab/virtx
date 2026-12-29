@@ -3999,26 +3999,25 @@ async fn an_anonymous_volume_is_mounted_in_order_with_the_named_ones(home: Home)
     assert_eq!(read(inner.files().join("file")), "/outer/scratch/inner\n");
 }
 
-async fn a_skipped_anonymous_volume_does_not_hide_a_later_boot_failure(home: Home) {
-    let outer = home.volumes.create("outer").unwrap();
-    home.volumes.create("inner").unwrap();
-    std::fs::create_dir(outer.files().join("dir")).unwrap();
+async fn a_reopened_sandbox_skips_volumes_behind_a_new_symlink(home: Home) {
+    home.volumes.create("data").unwrap();
     let args = small()
-        .volume("/a/b")
-        .volume(VolumeMount::new("/outer").volume("outer").readonly())
-        .volume(VolumeMount::new("/outer/dir").volume("inner"));
+        .volume("/a/scratch")
+        .volume(VolumeMount::new("/a/named").volume("data"));
     let sandbox = home.sandbox(&args, None).await;
-    let block = ["sh", "-c", "mv /a /moved && ln -s / /a"];
-    assert_eq!(run(&sandbox, &block, None).await.unwrap().1, 0);
+    let said = async |cmd: &str| run(&sandbox, &["sh", "-c", cmd], None).await.unwrap();
+    let block = "echo one > /a/scratch/file && echo two > /a/named/file && \
+                 mkdir /elsewhere && mv /a /moved && ln -s /elsewhere /a";
+    assert_eq!(said(block).await, (vec![], 0));
     sandbox.park().await.unwrap();
-    std::fs::remove_dir(outer.files().join("dir")).unwrap();
-    match sandbox.machine().await {
-        Err(SandboxError::Machine(MachineError::DidNotStart { told, .. })) => {
-            assert!(told.contains("/outer/dir"), "{told}");
-        }
-        Err(e) => panic!("{e}"),
-        Ok(_) => panic!("mounted under a read-only volume"),
-    }
+
+    // Neither mount creates a directory through the link, and a job can clear it.
+    let clear = "test ! -e /elsewhere/scratch && test ! -e /elsewhere/named && rm /a";
+    assert_eq!(said(clear).await, (vec![], 0));
+    sandbox.park().await.unwrap();
+
+    let read = said("cat /a/scratch/file /a/named/file").await;
+    assert_eq!(read, (vec!["one".into(), "two".into()], 0));
     close(sandbox).await;
 }
 
@@ -4150,6 +4149,41 @@ async fn an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume(h
             .count(),
         0
     );
+}
+
+async fn a_named_volume_blocked_on_the_first_boot_refuses_the_sandbox(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = small().volume(VolumeMount::new("/etc/hostname").volume("data"));
+    let (account, told) = match home.making(&args, None, false).await {
+        Err(SandboxError::Machine(MachineError::DidNotStart { account, told })) => (account, told),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("made with {:?}", args.volumes),
+    };
+    let why = "a named volume at /etc/hostname: File exists (os error 17)";
+    assert!(account.contains(why), "{account}");
+    assert!(told.contains(why), "{told}");
+    assert!(home.left().is_empty());
+}
+
+async fn a_named_volume_blocked_by_a_job_returns_after_the_path_is_cleared(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = small().volume(VolumeMount::new("/a/b").volume("data"));
+    let sandbox = home.sandbox(&args, None).await;
+    let said = async |cmd: &str| run(&sandbox, &["sh", "-c", cmd], None).await.unwrap();
+    let block = "echo kept > /a/b/kept && echo mine > /root/mine && mv /a /moved && touch /a";
+    assert_eq!(said(block).await, (vec![], 0));
+    sandbox.park().await.unwrap();
+
+    let why = "virtx-uvm-guest: a named volume at /a/b: Not a directory (os error 20); \
+        booting without it";
+    let read = "cat /root/mine && dmesg | grep -o 'virtx-uvm-guest: a named volume .*'";
+    assert_eq!(said(read).await, (vec!["mine".into(), why.into()], 0));
+    assert_ne!(said("touch /a/b/missing").await.1, 0);
+    assert_eq!(said("rm /a").await, (vec![], 0));
+    sandbox.park().await.unwrap();
+
+    assert_eq!(said("cat /a/b/kept").await, (vec!["kept".into()], 0));
+    close(sandbox).await;
 }
 
 /// A sandbox whose job left a file in the way of an anonymous volume's mount point boots again
@@ -4709,10 +4743,12 @@ fn main() -> ExitCode {
         an_anonymous_volume_takes_an_overlay_which_the_root_refuses,
         an_anonymous_volume_keeps_what_it_holds_as_the_rest_of_its_disk_does,
         an_anonymous_volume_is_mounted_in_order_with_the_named_ones,
-        a_skipped_anonymous_volume_does_not_hide_a_later_boot_failure,
+        a_reopened_sandbox_skips_volumes_behind_a_new_symlink,
         a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount,
         a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,
         an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume,
+        a_named_volume_blocked_on_the_first_boot_refuses_the_sandbox,
+        a_named_volume_blocked_by_a_job_returns_after_the_path_is_cleared,
         a_sandbox_boots_without_an_anonymous_volume_whose_way_a_job_blocked,
         a_put_to_a_sandbox_s_file_answers_the_etag_of_the_file_it_wrote,
         a_patch_of_a_sandbox_s_file_is_not_allowed_and_leaves_it,

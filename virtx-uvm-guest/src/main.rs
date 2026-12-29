@@ -1619,34 +1619,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_command_leaves_an_empty_cgroup_until_its_oom_count_is_read() {
-        let jobs = scratch("oom");
-        let groups = JobGroups::default();
-        let own = groups.create(&jobs).unwrap();
-        // The process has exited. An empty cgroup can be removed even with memory.events in it.
-        groups.create(&jobs).unwrap();
-        assert!(own.is_dir());
-        groups.remove(own.clone());
-        assert!(!own.exists());
-        fs::remove_dir_all(jobs).unwrap();
-    }
-
-    #[test]
-    fn a_cgroup_held_at_exit_is_removed_by_a_later_command_once_empty() {
-        let jobs = scratch("held");
-        let groups = JobGroups::default();
-        let own = groups.create(&jobs).unwrap();
-        let held = own.join("held");
-        File::create(&held).unwrap();
-        groups.remove(own.clone());
-        groups.create(&jobs).unwrap();
-        fs::remove_file(held).unwrap();
-        groups.create(&jobs).unwrap();
-        assert!(!own.exists());
-        fs::remove_dir_all(jobs).unwrap();
-    }
-
-    #[test]
     fn a_port_named_after_the_first_look_is_found() {
         let dir = scratch("named-late");
         let (dev, ports) = (dir.join("dev"), dir.join("ports"));
@@ -1693,6 +1665,34 @@ mod tests {
         let said = found.unwrap_err().to_string();
         assert!(said.contains(&ports.display().to_string()), "{said}");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_command_leaves_an_empty_cgroup_until_its_oom_count_is_read() {
+        let jobs = scratch("oom");
+        let groups = JobGroups::default();
+        let own = groups.create(&jobs).unwrap();
+        // The process has exited. An empty cgroup can be removed even with memory.events in it.
+        groups.create(&jobs).unwrap();
+        assert!(own.is_dir());
+        groups.remove(own.clone());
+        assert!(!own.exists());
+        fs::remove_dir_all(jobs).unwrap();
+    }
+
+    #[test]
+    fn a_cgroup_held_at_exit_is_removed_by_a_later_command_once_empty() {
+        let jobs = scratch("held");
+        let groups = JobGroups::default();
+        let own = groups.create(&jobs).unwrap();
+        let held = own.join("held");
+        File::create(&held).unwrap();
+        groups.remove(own.clone());
+        groups.create(&jobs).unwrap();
+        fs::remove_file(held).unwrap();
+        groups.create(&jobs).unwrap();
+        assert!(!own.exists());
+        fs::remove_dir_all(jobs).unwrap();
     }
 
     #[test]

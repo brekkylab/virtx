@@ -239,15 +239,15 @@ impl Backing {
             (self.clone(), store.clone(), tag.clone(), image.clone());
         let tagging = tokio::spawn(async move {
             let _locked = backing.lock_tags([tag.clone()]).await;
+            let backend = backing.get();
+            let backed = backend.is_some();
             let written = (store.clone(), tag.clone(), image.clone());
-            let before = blocking(move || {
+            let (before, _pending) = blocking(move || {
                 let (store, tag, image) = written;
-                let before = store.get_tag(&tag)?;
-                store.insert_tag(&tag, &image)?;
-                Ok::<_, ImageStoreError>(before)
+                store.change_tag(&tag, &image, backed)
             })
             .await?;
-            let Some(backend) = backing.get() else {
+            let Some(backend) = backend else {
                 return Ok(());
             };
             let Err(e) = backend.tagged(&tag, &image).await else {

@@ -326,7 +326,8 @@ impl Client {
     }
 
     /// Point the tag `target` (`name:tag`) at the image `source` names (`name:tag` or
-    /// `name@algorithm:hex`), moving it if it is in use.
+    /// `name@algorithm:hex`). Moving the last tag of an image a sandbox or a build uses
+    /// is refused with `409`.
     pub fn tag_image(&self, source: impl Into<String>, target: impl Into<String>) -> Call<()> {
         let args = ImageTagArgs {
             source: source.into(),

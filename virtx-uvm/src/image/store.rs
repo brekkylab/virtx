@@ -12,6 +12,7 @@
 //!                              manifest's digest
 //!                <hex>.lock    ... and what holds it for a machine, shared, or takes it away
 //!   tag/<hex>.json             one per reference: which image it names
+//!       <hex>.lock             ... held while a backend may still refuse it
 //!   origin/sha256/<hex>.json   one per registry blob or manifest, named by its digest: which layer
 //!                              or image it became
 //!   lock                       what a change holds while it checks and writes
@@ -585,8 +586,8 @@ impl Store {
             .filter(|(_, named)| named == image)
             .map(|(tag, _)| tag)
             .partition(|tag| picked(tag));
-        if kept.is_empty() && !picked.is_empty() && self.image_held(image)? {
-            return Err(Error::InUse(image.clone(), "a machine".into()));
+        if !picked.is_empty() && self.image_held(image)? {
+            self.check_names(image, kept.iter())?;
         }
         for tag in &picked {
             self.remove_tag_file(tag)?;
@@ -627,7 +628,10 @@ impl Store {
     /// Whether something holds `image` now ([`Store::hold_image`]), so that removing it would be
     /// refused.
     fn image_held(&self, image: &Digest) -> Result<bool> {
-        let lock = self.shelf("image", image, "lock");
+        Self::held(self.shelf("image", image, "lock"))
+    }
+
+    fn held(lock: PathBuf) -> Result<bool> {
         let held = match File::open(&lock) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -643,15 +647,19 @@ impl Store {
         if !path.is_file() {
             return Err(Error::Missing(image.clone()));
         }
-        let lock = self.shelf("image", image, "lock");
+        let held = Self::hold(self.shelf("image", image, "lock"))?;
+        if !path.is_file() {
+            return Err(Error::Missing(image.clone()));
+        }
+        Ok(ImageHold(held))
+    }
+
+    fn hold(lock: PathBuf) -> Result<Locked> {
         let held =
             File::create(&lock).map_err(|e| Error::io(format!("opening {}", lock.display()), e))?;
         held.lock_shared()
             .map_err(|e| Error::io(format!("locking {}", lock.display()), e))?;
-        if !path.is_file() {
-            return Err(Error::Missing(image.clone()));
-        }
-        Ok(ImageHold(Locked::new(held)))
+        Ok(Locked::new(held))
     }
 
     /// Delete what nothing here needs and is older than `grace`: each image no tag names and
@@ -717,8 +725,8 @@ impl Store {
                     "rootfs" => {
                         (extension == "erofs" || extension == "vmdk") && rootfs.contains(stem)
                     }
-                    // A lock is needed while its image is there.
-                    "image" => extension == "json" || path.with_extension("json").is_file(),
+                    // A lock is needed while its image or tag is there.
+                    "image" | "tag" => extension == "json" || path.with_extension("json").is_file(),
                     "origin" => extension == "json" && self.origin_is_whole(&path),
                     _ => extension == "json",
                 };
@@ -762,12 +770,39 @@ impl Store {
         Ok(images)
     }
 
-    /// Have `reference` name `image`, which must be here, in place of whatever it named.
+    /// Have `reference` name `image`, unless that would take the last tag off a held image.
     pub fn insert_tag(&self, reference: &Reference, image: &Digest) -> Result<()> {
+        self.change_tag(reference, image, false).map(drop)
+    }
+
+    /// Keep the previous value for rollback. Until the backend accepts a new name,
+    /// another change cannot rely on it to keep a held image named.
+    pub(crate) fn change_tag(
+        &self,
+        reference: &Reference,
+        image: &Digest,
+        backed: bool,
+    ) -> Result<(Option<Digest>, Option<Locked>)> {
         let _change = self.change()?;
         if !self.shelf("image", image, "json").is_file() {
             return Err(Error::Missing(image.clone()));
         }
+        let previous = self.get_tag(reference)?;
+        if previous.as_ref() == Some(image) {
+            return Ok((previous, None));
+        }
+        if let Some(old) = &previous {
+            self.check_untag(reference, old)?;
+        }
+        let pending = backed
+            .then(|| Self::hold(self.tag_path(reference).with_extension("lock")))
+            .transpose()?;
+        self.write_tag(reference, image)?;
+        Ok((previous, pending))
+    }
+
+    /// Write a tag under the store's change lock, including when undoing a failed change.
+    fn write_tag(&self, reference: &Reference, image: &Digest) -> Result<()> {
         let path = self.tag_path(reference);
         let bytes = serde_json::to_vec(&TagFile {
             reference: reference.to_string(),
@@ -791,14 +826,34 @@ impl Store {
         let Some(image) = self.get_tag(reference)? else {
             return Ok(None);
         };
-        let named_otherwise = self
-            .tags()?
-            .iter()
-            .any(|(other, named)| *named == image && other != reference);
-        if !named_otherwise && self.image_held(&image)? {
-            return Err(Error::InUse(image, "a machine".into()));
-        }
+        self.check_untag(reference, &image)?;
         Ok(self.remove_tag_file(reference)?.then_some(image))
+    }
+
+    fn check_untag(&self, reference: &Reference, image: &Digest) -> Result<()> {
+        if !self.image_held(image)? {
+            return Ok(());
+        }
+        let tags = self.tags()?;
+        let kept = tags
+            .iter()
+            .filter_map(|(other, named)| (named == image && other != reference).then_some(other));
+        self.check_names(image, kept)
+    }
+
+    /// A digest reference is not listed as a tag, and a tag awaiting its backend
+    /// can disappear on rollback.
+    fn check_names<'a>(
+        &self,
+        image: &Digest,
+        kept: impl Iterator<Item = &'a Reference>,
+    ) -> Result<()> {
+        for tag in kept {
+            if tag.digest().is_none() && !Self::held(self.tag_path(tag).with_extension("lock"))? {
+                return Ok(());
+            }
+        }
+        Err(Error::InUse(image.clone(), "a machine".into()))
     }
 
     /// Put `reference` back as it was before a change being undone: naming `image`, or no image
@@ -806,13 +861,12 @@ impl Store {
     /// it takes away the last tag of an image something holds: what it puts back is a state the
     /// store was in, the hold taken since on an image no tag named.
     pub fn restore_tag(&self, reference: &Reference, image: Option<&Digest>) -> Result<()> {
-        if let Some(image) = image {
-            match self.insert_tag(reference, image) {
-                Err(Error::Missing(_)) => {}
-                done => return done,
-            }
-        }
         let _change = self.change()?;
+        if let Some(image) = image
+            && self.shelf("image", image, "json").is_file()
+        {
+            return self.write_tag(reference, image);
+        }
         self.remove_tag_file(reference).map(drop)
     }
 
@@ -821,7 +875,10 @@ impl Store {
     fn remove_tag_file(&self, reference: &Reference) -> Result<bool> {
         let path = self.tag_path(reference);
         match fs::remove_file(&path) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                let _ = fs::remove_file(path.with_extension("lock"));
+                Ok(true)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::io(format!("removing {}", path.display()), e)),
         }
@@ -1536,6 +1593,45 @@ mod tests {
             "the image stays"
         );
         assert!(store.remove_image(&image).unwrap());
+    }
+
+    #[test]
+    fn moving_a_tag_keeps_a_held_images_last_name() {
+        let scratch = Scratch::new("move-held");
+        let store = &scratch.0;
+        let old = store.insert_image(&config("old"), &[]).unwrap();
+        let new = store.insert_image(&config("new"), &[]).unwrap();
+        let latest = reference("app:latest");
+        let pinned = reference("other:v1");
+        store.insert_tag(&latest, &old).unwrap();
+        let hold = store.hold_image(&old).unwrap();
+
+        store.insert_tag(&latest, &old).unwrap();
+        assert!(matches!(
+            store.insert_tag(&reference("docker.io/library/app:latest"), &new),
+            Err(Error::InUse(image, _)) if image == old
+        ));
+        assert_eq!(store.get_tag(&latest).unwrap().as_ref(), Some(&old));
+
+        let by_digest = reference(&format!("other@{old}"));
+        store.insert_tag(&by_digest, &old).unwrap();
+        assert!(matches!(
+            store.insert_tag(&latest, &new),
+            Err(Error::InUse(..))
+        ));
+
+        assert!(matches!(
+            store.remove_tags_of(&old, |tag| tag == &latest),
+            Err(Error::InUse(..))
+        ));
+
+        store.insert_tag(&pinned, &old).unwrap();
+        store.insert_tag(&latest, &new).unwrap();
+        assert_eq!(store.get_tag(&latest).unwrap().as_ref(), Some(&new));
+        assert_eq!(store.get_tag(&pinned).unwrap().as_ref(), Some(&old));
+        drop(hold);
+        store.insert_tag(&pinned, &new).unwrap();
+        assert_eq!(store.get_tag(&pinned).unwrap(), Some(new));
     }
 
     #[cfg(unix)]

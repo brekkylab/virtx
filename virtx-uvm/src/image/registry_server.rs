@@ -570,6 +570,7 @@ impl RegistryServer {
         if let Some(tag) = tag {
             match self.backing.tag(&self.store, &tag, &digest).await {
                 Ok(()) => {}
+                Err(TagError::Store(store::Error::InUse(image, _))) => return Err(in_use(&image)),
                 Err(TagError::Store(e)) => return Err(e.into()),
                 Err(TagError::Kept(e)) => {
                     eprintln!("keeping {tag} beyond this machine: {e:#}");
@@ -1098,6 +1099,14 @@ fn tagged(name: &str, tag: &str) -> Result<Reference> {
         .map_err(|e| refusal(StatusCode::BAD_REQUEST, "NAME_INVALID", e.to_string()))
 }
 
+fn in_use(image: &Digest) -> Refusal {
+    refusal(
+        StatusCode::CONFLICT,
+        "DENIED",
+        format!("in use: a sandbox or a build stands on {image}, and no other tag names it"),
+    )
+}
+
 /// What a manifest's `DELETE` took away here.
 struct Taken {
     /// Whether it named something here.
@@ -1146,13 +1155,6 @@ fn delete_here(
         })
     };
     let unknown = || refusal(StatusCode::NOT_FOUND, "MANIFEST_UNKNOWN", reference);
-    let in_use = |image: &Digest| {
-        refusal(
-            StatusCode::CONFLICT,
-            "DENIED",
-            format!("in use: a sandbox or a build stands on {image}, and no other tag names it"),
-        )
-    };
     if !reference.contains(':') {
         let tag = tagged(name, reference)?;
         if let Some(refused) = keeps(&tag) {
@@ -1656,6 +1658,11 @@ mod tests {
         assert_eq!(body["errors"][0]["code"], "DENIED", "{body}");
         assert_eq!(store.tags().unwrap().len(), 1, "its last tag kept");
 
+        let (status, _) = push(server, "alpine", Some("3.21"), &erofs(b"replacement")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let tag = "alpine:3.21".parse().unwrap();
+        assert_eq!(store.get_tag(&tag).unwrap().as_ref(), Some(&image));
+
         drop(hold);
         let (status, _, _) = send(server, Method::DELETE, &by_digest, b"").await;
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -1818,6 +1825,7 @@ mod tests {
         kept: std::sync::Mutex<HashMap<String, Digest>>,
         failing: bool,
         taking: bool,
+        moving: Option<Reference>,
         taken: std::sync::Mutex<Vec<store::ImageHold>>,
         paused: Option<tokio::sync::Semaphore>,
         untagging: std::sync::atomic::AtomicBool,
@@ -1891,6 +1899,14 @@ mod tests {
                 if self.failing && self.taking {
                     let held = self.here.as_ref().unwrap().hold_image(image)?;
                     self.taken.lock().unwrap().push(held);
+                }
+                if let Some(other) = &self.moving {
+                    let here = Store::open(self.here.as_ref().unwrap().root()).unwrap();
+                    here.prune(Duration::ZERO).unwrap();
+                    assert!(matches!(
+                        here.insert_tag(other, &kept_image(&here)),
+                        Err(store::Error::InUse(..))
+                    ));
                 }
                 anyhow::ensure!(!self.failing, "the backend is down");
                 let told = (tag.to_string(), image.clone());
@@ -2063,14 +2079,42 @@ mod tests {
             ..Elsewhere::failing(store)
         });
         assert!(server.backing().set(elsewhere.clone()));
+        let before = kept_image(store);
+        store.insert_tag(&v1, &before).unwrap();
+        let (status, _) = push(server, "app", Some("v1"), &erofs(b"replaced")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(store.get_tag(&v1).unwrap(), Some(before));
+
         let (status, image) = push(server, "app", Some("v3"), &erofs(b"three")).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(elsewhere.taken.lock().unwrap().len(), 1, "taken");
+        assert_eq!(elsewhere.taken.lock().unwrap().len(), 2, "taken");
         assert_eq!(store.get_tag(&"app:v3".parse().unwrap()).unwrap(), None);
         assert!(
             store.get_image(&image).unwrap().is_some(),
             "the image stays"
         );
+    }
+
+    /// An alias the backend is about to refuse cannot stand in for the last tag.
+    #[tokio::test]
+    async fn a_tag_awaiting_its_backend_cannot_replace_a_held_images_last_name() {
+        let scratch = Scratch::new("backed-push-alias");
+        let (store, server) = (&scratch.0, &scratch.1);
+        let layer = erofs(b"one");
+        let (status, image) = push(server, "app", Some("v1"), &layer).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let _hold = store.hold_image(&image).unwrap();
+        let original: Reference = "app:v1".parse().unwrap();
+        let elsewhere = Elsewhere {
+            moving: Some(original.clone()),
+            ..Elsewhere::failing(store)
+        };
+        assert!(server.backing().set(std::sync::Arc::new(elsewhere)));
+
+        let (status, alias) = push(server, "app", Some("alias"), &layer).await;
+        assert_eq!(alias, image);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(store.tags().unwrap(), [(original, image)]);
     }
 
     /// A push of a tag whose `DELETE` is under way where the tag is kept waits for it, so that

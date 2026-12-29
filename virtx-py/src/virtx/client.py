@@ -344,7 +344,8 @@ class Client:
 
     async def tag_image(self, source: str, target: str) -> None:
         """Point the tag ``target`` (``name:tag``) at the image ``source`` names (``name:tag`` or
-        ``name@algorithm:hex``), moving it if it is in use."""
+        ``name@algorithm:hex``). Moving the last tag of an image a sandbox or a build uses
+        is refused with ``409``."""
         await self._call("virtx_client_tag_image", _args(source=source, target=target))
 
     async def untag_image(self, reference: str) -> None:

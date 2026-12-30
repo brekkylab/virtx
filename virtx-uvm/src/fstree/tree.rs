@@ -310,6 +310,11 @@ impl<D> FsTree<D> {
         Ok(())
     }
 
+    /// Includes implied directories and entries replaced later in the archive.
+    pub(super) fn inode_count(&self) -> usize {
+        self.inodes.len()
+    }
+
     /// Every path with the inode it names and that inode's entry, the root first and each
     /// directory before what is in it, siblings by name.
     pub fn walk(&self) -> Vec<(Vec<u8>, Inode, &Entry<D>)> {

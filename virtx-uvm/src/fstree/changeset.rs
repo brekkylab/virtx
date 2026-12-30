@@ -1,5 +1,6 @@
 //! A changeset's archive: the tar one layer of an image travels to and from a registry in.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
@@ -71,25 +72,88 @@ impl FsTree {
     }
 }
 
+const MAX_DATA: u64 = 2 << 30;
+const MAX_ENTRIES: usize = 100_000;
+const MAX_METADATA: u64 = 16 << 20;
+
+/// tar reads GNU long names and pax records into memory before yielding an entry.
+/// Give it one header at a time and credit the padded payload only after checking it.
+struct ArchiveReader<'a, R> {
+    inner: R,
+    left: &'a Cell<u64>,
+}
+
+impl<R: Read> Read for ArchiveReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.left.get();
+        if left == 0 && !buf.is_empty() {
+            return Err(io::Error::other(format!(
+                "metadata exceeds the limit of {MAX_METADATA} bytes"
+            )));
+        }
+        let n = self.inner.by_ref().take(left).read(buf)?;
+        self.left.set(left - n as u64);
+        Ok(n)
+    }
+}
+
 /// Read an uncompressed archive into a tree.
 fn read(tar: impl Read) -> Result<FsTree> {
+    read_entries(tar, MAX_ENTRIES)
+}
+
+fn read_entries(tar: impl Read, limit: usize) -> Result<FsTree> {
     // A path the tree would not take is the archive's fault, since the archive named it.
     let in_archive = |e: Error| e.reading(|what| Error::Malformed(format!("archive: {what}")));
 
     let mut tree = FsTree::new();
-    let mut archive = tar::Archive::new(tar);
+    let mut data = MAX_DATA;
+    let left = Cell::new(MAX_METADATA + 512);
+    let mut archive = tar::Archive::new(ArchiveReader {
+        inner: tar,
+        left: &left,
+    });
     let entries = archive
         .entries()
         .map_err(|e| Error::Malformed(format!("archive: not a tar archive: {e}")))?;
 
-    for entry in entries {
+    // Implied directories have inodes but no header. Hard links have a header
+    // but share an inode. Bound both the archive and the tree, excluding its root.
+    let mut links = 0;
+    let mut entries = entries.enumerate();
+    loop {
+        let too_many = || Error::Malformed(format!("archive: more than {limit} entries"));
+        if tree.inode_count() - 1 + links > limit {
+            return Err(too_many());
+        }
+        let Some((index, entry)) = entries.next() else {
+            return Ok(tree);
+        };
+        if index >= limit {
+            return Err(too_many());
+        }
         let mut entry =
             entry.map_err(|e| Error::Malformed(format!("archive: reading an entry: {e}")))?;
 
+        let kind = entry.header().entry_type();
+        let size = entry.size();
+        data = data.checked_sub(size).ok_or_else(|| {
+            Error::Malformed(format!(
+                "archive: expanded data exceeds the limit of {MAX_DATA} bytes"
+            ))
+        })?;
+        left.set(left.get() + 512);
+        if matches!(kind, EntryType::Regular | EntryType::Continuous) {
+            left.set(left.get() + size.next_multiple_of(512));
+        } else if kind.is_pax_global_extensions() {
+            continue;
+        }
         let path = entry.path_bytes().into_owned();
+        if path.len() > 4096 {
+            return Err(Error::Malformed("archive: path exceeds 4096 bytes".into()));
+        }
         let link = entry.link_name_bytes().map(|link| link.into_owned());
         let header = entry.header();
-        let kind = header.entry_type();
         let major = header.device_major().ok().flatten().unwrap_or(0);
         let minor = header.device_minor().ok().flatten().unwrap_or(0);
         let mut meta = Meta {
@@ -172,6 +236,7 @@ fn read(tar: impl Read) -> Result<FsTree> {
                     ))
                 })?;
                 tree.link(&path, &target).map_err(in_archive)?;
+                links += 1;
                 continue;
             }
             EntryType::Char => Entry::Device {
@@ -193,8 +258,6 @@ fn read(tar: impl Read) -> Result<FsTree> {
         };
         tree.insert(&path, node).map_err(in_archive)?;
     }
-
-    Ok(tree)
 }
 
 /// Write `tree` onto `tar` as an uncompressed archive.
@@ -426,4 +489,74 @@ fn utf8(path: &[u8]) -> Result<&str> {
             String::from_utf8_lossy(path)
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_expanded_limit_counts_files_together_before_reading_their_data() {
+        let mut archive = tar::Builder::new(Vec::new());
+        archive
+            .append_data(
+                &mut header(EntryType::Regular, &Meta::default(), 1),
+                "one",
+                &b"x"[..],
+            )
+            .unwrap();
+        let mut second = header(EntryType::Regular, &Meta::default(), MAX_DATA);
+        second.set_path("two").unwrap();
+        second.set_cksum();
+        archive.get_mut().extend_from_slice(second.as_bytes());
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&archive.into_inner().unwrap()).unwrap();
+        let blob = gzip.finish().unwrap();
+        let error = FsTree::from_changeset(&MediaType::ImageLayerGzip, &blob[..]).unwrap_err();
+        assert!(
+            matches!(error, Error::Malformed(_)) && error.to_string().contains("2147483648"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_hard_link_and_its_implied_parent_each_take_an_entry() {
+        let mut archive = tar::Builder::new(Vec::new());
+        archive
+            .append_data(
+                &mut header(EntryType::Regular, &Meta::default(), 0),
+                "file",
+                io::empty(),
+            )
+            .unwrap();
+        archive
+            .append_link(
+                &mut header(EntryType::Link, &Meta::default(), 0),
+                "dir/link",
+                "file",
+            )
+            .unwrap();
+        let archive = archive.into_inner().unwrap();
+        read_entries(&archive[..], 3).unwrap();
+        let error = read_entries(&archive[..], 2).unwrap_err();
+        assert!(
+            matches!(error, Error::Malformed(_)) && error.to_string().contains("2 entries"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pax_record_is_limited_before_tar_hands_over_the_entry() {
+        let mut pax = header(EntryType::XHeader, &Meta::default(), MAX_METADATA + 1);
+        pax.set_cksum();
+        let archive = pax
+            .as_bytes()
+            .as_slice()
+            .chain(io::repeat(0).take(MAX_METADATA + 1));
+        let error = read(archive).unwrap_err();
+        assert!(
+            matches!(error, Error::Malformed(_)) && error.to_string().contains("16777216"),
+            "{error}"
+        );
+    }
 }

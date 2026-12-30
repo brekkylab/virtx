@@ -1101,6 +1101,10 @@ impl Sandbox {
         }
         let to = to.to_owned();
         tokio::task::spawn_blocking(move || {
+            let _idle = machine
+                .is_none()
+                .then(|| super::upper::idle(&from))
+                .transpose()?;
             let _paused = machine.as_deref().map(Machine::pause).transpose()?;
             super::upper::copy(&from, &to).map_err(|source| Error::Io {
                 context: format!("copying {} to {}", from.display(), to.display()),
@@ -1183,6 +1187,12 @@ impl Sandbox {
             Some(room) => room,
             None => crate::admit(&config.spec)?,
         };
+        let idle = if reopening {
+            let path = config.upper.clone();
+            Some(tokio::task::spawn_blocking(move || super::upper::idle(&path)).await??)
+        } else {
+            None
+        };
         // Its disk and each volume it writes held here, brought up to what is kept, and each
         // volume it only reads brought up, where they are kept beyond this machine: what is
         // held, held until its machine is down.
@@ -1222,6 +1232,8 @@ impl Sandbox {
             config.spec.outward = crate::outward::given(&booting.root);
             config.samples = crate::usage::wanted()
                 .map(|window| u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
+            // The machine takes this lock itself before opening the disk.
+            drop(idle);
             Ok::<_, Error>((Machine::boot(config, &vm, reopening)?, held))
         });
         let (machine, held) = machine.await??;

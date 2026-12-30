@@ -4,6 +4,7 @@
 //! ```text
 //! <dir>/<id>.ext4        the disk
 //! <dir>/<id>.ext4.lock   what the sandbox holds for as long as it is in a process
+//! <dir>/<id>.ext4.vm     what the machine holds until it ends
 //! <dir>/<id>.ext4.part   the disk being grown, renamed over the disk once whole
 //! <dir>/<id>.json        its record, for one kept past its process (see `record`)
 //! ```
@@ -153,7 +154,7 @@ impl Upper {
             if name.ends_with(".json") {
                 return true;
             }
-            if !name.ends_with(".ext4.lock") {
+            if !name.ends_with(".ext4.lock") && !name.ends_with(".ext4.vm") {
                 return false;
             }
             File::open(&path).is_ok_and(|file| crate::lock::held(file).unwrap_or(false))
@@ -178,12 +179,25 @@ fn ids(dir: &Path) -> BTreeSet<String> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            [".ext4", ".ext4.lock", ".ext4.part", ".json", ".json.part"]
-                .iter()
-                .find_map(|suffix| name.strip_suffix(suffix))
-                .map(str::to_owned)
+            [
+                ".ext4",
+                ".ext4.lock",
+                ".ext4.vm",
+                ".ext4.part",
+                ".json",
+                ".json.part",
+            ]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .map(str::to_owned)
         })
         .collect()
+}
+
+/// The previous server may have died while its machine was still writing.
+/// Wait on a blocking thread before copying, growing or serving the disk.
+pub(super) fn idle(path: &Path) -> Result<Locked, Error> {
+    crate::lock::machine(path).map_err(|e| io(format!("waiting for {}", path.display()), e))
 }
 
 /// Hold the lock of the disk at `path`, or `None` while anything else does.
@@ -216,6 +230,18 @@ fn delete(path: &Path) -> io::Result<()> {
         let _ = fs::remove_file(Record::part(dir, &id));
     }
     let _ = fs::remove_file(part(path));
+    // Leave a disk still in use by a machine shutting down for a later sweep.
+    let vm = crate::lock::machine_path(path);
+    match File::open(&vm) {
+        Ok(file) => {
+            if crate::lock::held(file)? {
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let _ = fs::remove_file(vm);
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -447,6 +473,21 @@ mod tests {
         Upper::sweep(dir.path());
         assert!(!path.exists());
         assert!(!lock_path(&path).exists());
+    }
+
+    #[test]
+    fn a_sweep_leaves_a_disk_until_its_machine_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.ext4");
+        fs::write(&path, b"busy").unwrap();
+        let machine = crate::lock::machine(&path).unwrap();
+        Upper::sweep(dir.path());
+        assert!(Upper::lives(dir.path()));
+        assert!(path.is_file());
+
+        drop(machine);
+        Upper::sweep(dir.path());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

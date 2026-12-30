@@ -35,6 +35,10 @@ pub(super) const RESTORING_TARGET: &str = "virtx_uvm::restoring";
 pub(super) const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the machine has to exit once the guest has synced.
 pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole time allowed for a machine to flush its disk and stop.
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = SYNC_TIMEOUT
+    .saturating_add(STOP_TIMEOUT)
+    .saturating_add(boot::CHECK_EVERY);
 
 /// How long [`Machine::io`] waits for the guest's answer, from when it is asked, before it
 /// gives up on it.
@@ -594,7 +598,7 @@ impl Machine {
         let _ = wire::send(&mut *self.ctrlin.lock().unwrap(), &CtrlReq::Shutdown);
         let mut process = self.process.lock().unwrap();
         // Allow the machine one last check of its own deadlines before killing a stuck process.
-        let until = Instant::now() + SYNC_TIMEOUT + STOP_TIMEOUT + boot::CHECK_EVERY;
+        let until = Instant::now() + SHUTDOWN_TIMEOUT;
         let pid = process.id();
         let status = loop {
             match process.try_wait() {

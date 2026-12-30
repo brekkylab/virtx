@@ -3295,6 +3295,35 @@ async fn a_sandbox_s_sync_flushes_its_disk(home: Home) {
     close(sandbox).await;
 }
 
+/// A machine has its own lock. On a restart even a parked disk can have a machine
+/// still shutting down over it, and waits for that machine before it boots.
+async fn a_machine_holds_its_own_lock_on_the_sandbox_disk(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let path = home
+        .root
+        .join("sandbox")
+        .join(format!("{}.ext4.vm", sandbox.id()));
+    let file = std::fs::File::open(&path).unwrap();
+    assert!(matches!(
+        file.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    sandbox.park().await.unwrap();
+    file.try_lock().unwrap();
+    let waking = sandbox.machine();
+    tokio::pin!(waking);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut waking)
+            .await
+            .is_err()
+    );
+    file.unlock().unwrap();
+    drop(file);
+    drop(waking.await.unwrap());
+    close(Arc::clone(&sandbox)).await;
+    assert!(!path.exists());
+}
+
 /// A sandbox's disk is mounted once as its guest starts, never remounted.
 async fn a_sandbox_s_disk_is_mounted_once(home: Home) {
     let sandbox = home.sandbox(&small(), None).await;
@@ -4996,6 +5025,7 @@ fn main() -> ExitCode {
         a_sandbox_s_machine_has_the_cpus_and_memory_asked_for,
         a_guest_whose_memory_reaches_past_4_gib_sets_aside_no_bounce_buffer,
         a_sandbox_s_sync_flushes_its_disk,
+        a_machine_holds_its_own_lock_on_the_sandbox_disk,
         a_sandbox_s_disk_is_mounted_once,
         a_signal_ends_a_job_with_every_process_it_started,
         a_job_given_no_input_reads_its_end,

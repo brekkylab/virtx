@@ -50,7 +50,7 @@ pub struct MachineConfig {
     /// command it runs, is given. Its entrypoint and command are not run.
     pub config: Config,
 
-    /// The disk its writes go to, the overlay's upper layer: one [`create_upper`] made, which no
+    /// The disk its writes go to, the overlay's upper layer: one `create_upper` made, which no
     /// other machine runs over while this one does.
     pub upper: PathBuf,
 
@@ -325,15 +325,27 @@ impl Machine {
     /// A machine restored from its shape's snapshot that does not come up is started once more
     /// without it: the snapshot's failure is its own, not the machine's.
     pub fn start(config: MachineConfig, cmd: &[OsString]) -> Result<Machine> {
+        Self::boot(config, cmd, false)
+    }
+
+    /// A retry without a snapshot is still the same boot of the sandbox.
+    pub(crate) fn boot(
+        config: MachineConfig,
+        cmd: &[OsString],
+        reopening: bool,
+    ) -> Result<Machine> {
         let booted = config.snapshots.is_some().then(|| MachineConfig {
             snapshots: None,
             ..config.clone()
         });
         let mut restoring = false;
-        match (Machine::start_once(config, cmd, &mut restoring), booted) {
+        match (
+            Machine::start_once(config, cmd, reopening, &mut restoring),
+            booted,
+        ) {
             (Err(e), Some(booted)) if restoring => {
                 log::warn!("a machine restored from its shape's snapshot did not come up: {e}");
-                Machine::start_once(booted, cmd, &mut restoring)
+                Machine::start_once(booted, cmd, reopening, &mut restoring)
             }
             (started, _) => started,
         }
@@ -344,6 +356,7 @@ impl Machine {
     fn start_once(
         config: MachineConfig,
         cmd: &[OsString],
+        reopening: bool,
         restoring: &mut bool,
     ) -> Result<Machine> {
         let Some((program, cmd)) = cmd.split_first() else {
@@ -361,6 +374,7 @@ impl Machine {
             .and_then(|_| super::snapshot::host(Path::new(program)));
         let args = BootArgs {
             config,
+            reopening,
             snapshot_host,
             ctrlin: raw(&their_ctrlin),
             ctrlout: raw(&their_ctrlout),
@@ -538,7 +552,7 @@ impl Machine {
     }
 
     /// Have the guest put what it has written on its disks and end, killing it if it has not
-    /// by [`STOP_TIMEOUT`], and answer once its process has ended and let go of what it held,
+    /// by `STOP_TIMEOUT`, and answer once its process has ended and let go of what it held,
     /// so [`recv`](Machine::recv) ends.
     pub fn stop(&self) {
         let _ = wire::send(&mut *self.ctrlin.lock().unwrap(), &CtrlReq::Shutdown);
@@ -562,7 +576,7 @@ impl Machine {
     /// Ask `request` of the guest's files, with `data` for a [`Write`](IoReq::Write),
     /// and wait for the answer, with what it read for a [`Read`](IoReq::Read). One
     /// request at a time: another waits until this one is answered, and neither waits past
-    /// [`IO_TIMEOUT`]. One given up on is not asked, unless it already was.
+    /// `IO_TIMEOUT`. One given up on is not asked, unless it already was.
     pub fn io(&self, request: &IoReq, data: &[u8]) -> Result<(IoResp, Vec<u8>)> {
         let deadline = Instant::now() + IO_TIMEOUT;
         let (answer, answered) = mpsc::sync_channel(1);
@@ -894,7 +908,7 @@ pub fn enter() -> Result<Infallible> {
     let ctrlin = unsafe { boot::hold(args.ctrlin, args.ctrlout) };
     // SAFETY: as above.
     let io = unsafe { (boot::from_raw(args.ioin), boot::from_raw(args.ioout)) };
-    let entered = boot::boot(args.config, args.snapshot_host, ctrlin, io);
+    let entered = boot::boot(args.config, args.snapshot_host, args.reopening, ctrlin, io);
     if let Err(e) = &entered {
         log::error!("{e}");
         log::error!(target: TOLD_TARGET, "{}", e.told());

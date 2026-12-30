@@ -41,8 +41,10 @@ sandbox = await client.create_sandbox(
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
+Save the program as `.mjs`, or set `"type": "module"` in its `package.json`: `import` and top-level `await` need an ES module.
+
 ```js
-const fs = require('node:fs')
+import fs from 'node:fs'
 
 const volume = await client.createVolume('manuals')
 await volume.createDirAll('raw')
@@ -150,8 +152,12 @@ async for output in agent.run("What does the warranty cover?"):
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
+Save the program as `.mjs`, or set `"type": "module"` in its `package.json`: `import` and top-level `await` need an ES module.
+
 ```js
-const { AgentBuilder } = require('@brekkylab/ailoy')
+import ailoy from '@brekkylab/ailoy'
+
+const { AgentBuilder } = ailoy
 
 const agent = await new AgentBuilder('anthropic/claude-sonnet-5-5')
   .instruction(

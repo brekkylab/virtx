@@ -258,7 +258,7 @@ Guests are always Linux.
 
 #### (Optional) GPU
 
-Only for sandboxes that use the GPU: a Vulkan loader on the host. The guest's half of Vulkan comes with every sandbox, so the image needs none. See [Using GPUs](https://virtx.sh/docs/tutorials/using-gpus/).
+Only for sandboxes that use the GPU: a Vulkan loader on the host. The guest's half of Vulkan comes with the server, so the image needs none. See [Using GPUs](https://virtx.sh/docs/tutorials/using-gpus/).
 
 ## How it works
 

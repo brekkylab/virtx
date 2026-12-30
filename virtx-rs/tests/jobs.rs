@@ -744,3 +744,27 @@ fn an_exec_that_accepts_an_event_stream_is_answered_with_its_job_then_its_log() 
     assert_eq!(job.cmd, ["echo", "hi"]);
     sandbox.remove().wait().unwrap();
 }
+
+#[test]
+fn a_copy_builds_the_same_image_from_two_client_directories_over_either_transport() {
+    let dir = env::temp_dir().join(common::unique("context"));
+    let mut first = None;
+    for (client, subdir) in [(common::client(), "one"), (common::tcp_client(), "two")] {
+        let source = dir.join(subdir);
+        std::fs::create_dir_all(source.join("empty")).unwrap();
+        std::fs::write(source.join("file"), b"contents").unwrap();
+        let reference = format!("{}:latest", common::unique("context"));
+        let recipe = Recipe::new("scratch").step(Step::copy(source.to_str().unwrap(), "/app"));
+        let job = client.build_image(recipe, &reference).wait().unwrap();
+        std::fs::remove_dir_all(&source).unwrap();
+        let digest = job.complete(false).wait().unwrap();
+        assert_eq!(first.get_or_insert(digest.clone()), &digest);
+        let log = format!("{:?}", common::entries(job.log(None)));
+        assert!(
+            log.contains("COPY sha256:") && !log.contains(dir.to_str().unwrap()),
+            "{log}"
+        );
+        client.remove_image(&reference).wait().unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}

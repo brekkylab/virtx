@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Client, Recipe, Step};
+use crate::{Client, Recipe};
 use anyhow::Context as _;
 use clap::Args;
 
@@ -33,7 +33,8 @@ pub(crate) struct BuildArgs {
 
 /// Build a Dockerfile, read from a file or stdin, and print the ref and the digest it built.
 pub(crate) async fn build(client: &Client, args: BuildArgs) -> anyhow::Result<()> {
-    let (content, source) = match dockerfile(args.file.as_deref(), &args.path) {
+    let file = dockerfile(args.file.as_deref(), &args.path);
+    let (content, source) = match file.as_ref() {
         None => {
             let mut text = String::new();
             std::io::stdin()
@@ -42,8 +43,7 @@ pub(crate) async fn build(client: &Client, args: BuildArgs) -> anyhow::Result<()
             (text, "stdin".to_string())
         }
         Some(file) => (
-            std::fs::read_to_string(&file)
-                .with_context(|| format!("reading {}", file.display()))?,
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?,
             file.display().to_string(),
         ),
     };
@@ -52,35 +52,18 @@ pub(crate) async fn build(client: &Client, args: BuildArgs) -> anyhow::Result<()
         .then(|| std::path::absolute(&args.path))
         .transpose()
         .context("finding the build context")?;
-    let recipe = in_context(recipe, context.as_deref())?;
+    let recipe = recipe.in_context(context.as_deref())?;
     let reference = with_tag(&args.tag);
-    let job = client.build_image(recipe, &reference).await?;
+    let job = crate::image::client::build(
+        client,
+        recipe,
+        reference.clone(),
+        context.as_deref().map(|root| (root, file.as_deref())),
+    )
+    .await?;
     let digest = job::follow(client, &job, args.quiet).await?;
     println!("{reference} {digest}");
     Ok(())
-}
-
-/// `recipe` with each COPY's relative source under `context`, as the server reads a source on
-/// its own machine, this one, by its absolute path. With no context, as for a Dockerfile on
-/// stdin, a relative source is refused.
-fn in_context(mut recipe: Recipe, context: Option<&Path>) -> anyhow::Result<Recipe> {
-    for step in &mut recipe.steps {
-        let Step::Copy { from, .. } = step else {
-            continue;
-        };
-        if Path::new(from.as_str()).is_absolute() {
-            continue;
-        }
-        let context = context.with_context(|| {
-            format!("COPY {from}: a relative source needs a build context, not `-`")
-        })?;
-        let joined = context.join(from.as_str());
-        *from = joined
-            .to_str()
-            .with_context(|| format!("COPY {}: not UTF-8", joined.display()))?
-            .to_owned();
-    }
-    Ok(recipe)
 }
 
 /// Where the Dockerfile is: `file` if given, else `Dockerfile` under `path`; `None` is stdin,
@@ -98,6 +81,7 @@ fn dockerfile(file: Option<&Path>, path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Step;
 
     #[test]
     fn a_dash_reads_the_dockerfile_from_stdin() {
@@ -125,7 +109,7 @@ mod tests {
         let recipe = Recipe::new("alpine")
             .step(Step::copy("bin/tool", "/usr/bin/"))
             .step(Step::copy(absolute.clone(), "/opt/"));
-        let resolved = in_context(recipe.clone(), Some(&context)).unwrap();
+        let resolved = recipe.clone().in_context(Some(&context)).unwrap();
         assert_eq!(
             resolved.steps,
             [
@@ -133,7 +117,7 @@ mod tests {
                 Step::copy(absolute, "/opt/"),
             ]
         );
-        let refused = in_context(recipe, None).unwrap_err().to_string();
+        let refused = recipe.in_context(None).unwrap_err().to_string();
         assert!(refused.starts_with("COPY bin/tool"), "{refused}");
     }
 }

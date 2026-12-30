@@ -834,6 +834,10 @@ pub fn router() -> Router {
         .route("/images/jobs/", get(image_job_list))
         .route("/images/jobs/pull/", post(image_pull))
         .route("/images/jobs/push/", post(image_push))
+        .route(
+            "/images/contexts/{digest}",
+            axum::routing::head(copy_context).put(copy_context),
+        )
         .route("/images/jobs/build/", post(image_build))
         .route(
             "/images/jobs/{id}",
@@ -1295,6 +1299,15 @@ const BUILD_MACHINE: MachineSpec = MachineSpec {
     egress_policy: None,
 };
 
+async fn copy_context(
+    Extension(home): Extension<Arc<Home>>,
+    axum::extract::Path(digest): axum::extract::Path<String>,
+    request: Request,
+) -> StatusCode {
+    let (parts, body) = request.into_parts();
+    home.images.copy_context(parts.method, digest, body).await
+}
+
 async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whole) -> Answer {
     let args: ImageBuildArgs = body(&request)?;
     let reference = reference(&args.reference)?;
@@ -1309,14 +1322,14 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
         .find(|step| matches!(step, Step::Copy { .. }))
     {
         return Err(invalid(format!(
-            "COPY {from}: a COPY reads the files of the machine its server runs on, which only \
-             virtx-stdio, the server a client starts on its own machine, builds"
+            "COPY {from}: only virtx-stdio accepts a local path. Upload the source and name its digest instead."
         )));
     }
     let (images, vm) = (home.images.clone(), home.vm.clone());
     let (registries, mirror) = (Arc::clone(&home.registries), home.mirror.clone());
     let public = home.public.clone();
     let recipe = args.recipe;
+    let contexts = images.hold_contexts(&recipe.steps).await.map_err(invalid)?;
     // Room for one machine as the build is asked for, if a step of it boots one -- its steps
     // boot one at a time -- so a build there is none for is refused `503` as a sandbox is,
     // rather than failing as a job. It is held from then on, its base's pull and the steps
@@ -1332,6 +1345,7 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
         args.reference,
         Some(reference),
         move |mut report| async move {
+            let _contexts = contexts;
             // Held until the build ends, or is cancelled: its future dropped.
             let _room = room;
             let (mut image, mut layers, _base) = base(

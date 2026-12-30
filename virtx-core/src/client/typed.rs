@@ -17,8 +17,8 @@ use crate::{
     Auth, Error, LogEntry, PROJECT_HEADER,
     files::{DirEntry, FileRoot, Metadata},
     image::{
-        self, ImageBuildArgs, ImageJob, ImageJobEntry, ImageListOutputItem, ImagePruneOutput,
-        ImagePullArgs, ImagePushArgs, Recipe, RegistryAuth, oci,
+        self, ImageJob, ImageJobEntry, ImageListOutputItem, ImagePruneOutput, ImagePullArgs,
+        ImagePushArgs, Recipe, RegistryAuth, oci,
     },
     package::{self, Package, PackagePutArgs, PackageSandboxCreateArgs},
     project::{
@@ -193,11 +193,7 @@ impl Client {
         recipe: Recipe,
         reference: impl Into<String>,
     ) -> Result<ImageJob, Error> {
-        let args = ImageBuildArgs {
-            recipe,
-            reference: reference.into(),
-        };
-        image::client::build(self, &args).await
+        image::client::build(self, recipe, reference.into(), None).await
     }
 
     /// Start pulling `reference` from its registry, to point it at what it pulls; without

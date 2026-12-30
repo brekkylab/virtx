@@ -1378,10 +1378,9 @@ mod tests {
         keys.abort();
     }
 
-    /// A COPY reads the files of its server's machine, which is not its client's here: a build
-    /// with one is refused before it starts.
+    /// A legacy COPY naming a host path is refused before the build starts.
     #[tokio::test]
-    async fn a_build_with_a_copy_is_refused() {
+    async fn a_build_with_a_server_path_is_refused() {
         let served = Served::spawn("build-copy").await;
         let build = r#"{"reference": "copied:1", "recipe": {"v": 1, "base": "scratch",
             "steps": [{"copy": {"from": "/etc/hosts", "to": "/etc/"}}]}}"#;
@@ -1390,6 +1389,13 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("only virtx-stdio"), "{body}");
+        let missing = r#"{"reference": "copied:1", "recipe": {"v": 1, "base": "scratch",
+            "steps": [{"copy": {"digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "to": "/etc/"}}]}}"#;
+        let (status, body) = served
+            .send("POST", "images/jobs/build/", Some("demo"), missing)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("missing COPY context"), "{body}");
     }
 
     /// What `job` failed with, once it has ended.

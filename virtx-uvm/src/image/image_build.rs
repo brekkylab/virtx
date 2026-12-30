@@ -3,8 +3,8 @@
 //! A `RUN` is a machine booted over the image so far and an upper disk made empty for it,
 //! running the command. What the command wrote is the overlay's upper directory on the
 //! upper disk, which is a changeset already -- whiteouts and opaque directories included --
-//! and becomes a layer as it is. A `COPY` is a layer made with no machine, of files read on
-//! this one. `ENV` and `WORKDIR` change only the config, which every later `RUN` runs under
+//! and becomes a layer as it is. A `COPY` is a layer made with no machine, of files uploaded
+//! by the client. `ENV` and `WORKDIR` change only the config, which every later `RUN` runs under
 //! and the image keeps.
 
 use std::collections::VecDeque;
@@ -136,6 +136,14 @@ async fn step_further(
         Step::Workdir(dir) => {
             config.set_working_dir(Some(under_workdir(&config, dir)));
             image.set_config(Some(config));
+            return Ok(());
+        }
+        Step::Uploaded { copy } => {
+            let to = under_workdir(&config, &copy.to);
+            let (store, below, digest) = (store.clone(), layers.clone(), copy.digest.clone());
+            let layer = tokio::task::spawn_blocking(move || uploaded(&store, &below, &digest, &to))
+                .await??;
+            layers.push(layer);
             return Ok(());
         }
         Step::Copy { from, to } => {
@@ -283,19 +291,57 @@ fn copied(store: &Store, layers: &[Digest], from: &str, to: &str) -> Result<Dige
     }
     let found = fs::metadata(source).map_err(|e| refused(e.to_string()))?;
 
+    let name = name_bytes(source.file_name().unwrap_or_default()).map_err(refused)?;
+    let (below, mut tree, path) = destination(store, layers, from, to, name, found.is_file())?;
+    if found.is_dir() {
+        let meta = match below.entry(&path)? {
+            Some(Entry::Directory { meta, .. }) => meta.clone(),
+            _ => meta_of(&found),
+        };
+        tree.insert(
+            &path,
+            Entry::Directory {
+                meta,
+                opaque: false,
+            },
+        )?;
+        copy_dir(&mut tree, source, &path).map_err(|e| refused(e.to_string()))?;
+    } else if found.is_file() {
+        let data = fs::read(source).map_err(|e| refused(e.to_string()))?;
+        let meta = meta_of(&found);
+        tree.insert(&path, Entry::File { meta, data })?;
+    } else {
+        return Err(refused("neither a file nor a directory".into()));
+    }
+    Ok(store.insert_layer(&tree)?)
+}
+
+/// Resolve the destination against the image, sharing the same rules with
+/// clients that still send a local path over stdio.
+fn destination(
+    store: &Store,
+    layers: &[Digest],
+    from: &str,
+    to: &str,
+    name: Vec<u8>,
+    file: bool,
+) -> Result<(FsTree<Span>, FsTree, Vec<u8>)> {
+    let refused = |why| Error::Copy {
+        from: from.to_owned(),
+        why,
+    };
     let mut below = FsTree::<Span>::new();
     for layer in layers {
         below.stack(FsTree::from_erofs_meta(&store.layer_path(layer))?);
     }
-    let name = name_bytes(source.file_name().unwrap_or_default()).map_err(refused)?;
     let resolved = followed(&below, to.as_bytes(), true).map_err(refused)?;
     let into_dir = matches!(
         below.entry(&resolved.join(&b'/'))?,
         Some(Entry::Directory { .. })
     );
-    let dest = if into_dir || (found.is_file() && to.ends_with('/')) {
+    let dest = if into_dir || (file && to.ends_with('/')) {
         let mut dest = resolved;
-        if found.is_file() {
+        if file {
             dest.push(name);
         }
         dest
@@ -318,25 +364,92 @@ fn copied(store: &Store, layers: &[Digest], from: &str, to: &str) -> Result<Dige
         }
     }
     let path = dest.join(&b'/');
-    if found.is_dir() {
-        let meta = match below.entry(&path)? {
-            Some(Entry::Directory { meta, .. }) => meta.clone(),
-            _ => meta_of(&found),
+    Ok((below, tree, path))
+}
+
+/// Read entries straight into the layer. No archive path is opened on the host.
+fn uploaded(store: &Store, layers: &[Digest], digest: &str, to: &str) -> Result<Digest> {
+    use std::io::Read as _;
+    let refused = |why: &str| Error::Copy {
+        from: digest.to_owned(),
+        why: why.into(),
+    };
+    let invalid = |e: std::io::Error| refused(&e.to_string());
+    let file = File::open(
+        store
+            .context_path(digest)
+            .ok_or_else(|| refused("invalid digest"))?,
+    )
+    .map_err(invalid)?;
+    let mut archive = tar::Archive::new(file);
+    let mut entries = archive.entries().map_err(invalid)?.peekable();
+    let first = entries
+        .peek()
+        .ok_or_else(|| refused("empty tar"))?
+        .as_ref()
+        .map_err(|e| refused(&e.to_string()))?;
+    let directory = first.header().entry_type().is_dir();
+    let name = first.path_bytes().into_owned();
+    if directory && name != b"." || !directory && name.contains(&b'/') {
+        return Err(refused("expected a file name or the root directory"));
+    }
+    let (below, mut tree, root) = destination(store, layers, digest, to, name, !directory)?;
+    let mut remaining = virtx_core::MAX_COPY_BYTES as u64;
+    for (index, entry) in entries.enumerate() {
+        let mut entry = entry.map_err(invalid)?;
+        let name = entry.path_bytes();
+        let relative = name.strip_prefix(b"./").unwrap_or(&name);
+        if index >= 100_000
+            || index > 0 && !directory
+            || name.len() > 4096
+            || !(index == 0 && directory)
+                && (relative.split(|b| *b == b'/').count() > 256
+                    || relative
+                        .split(|b| *b == b'/')
+                        .any(|part| matches!(part, b"" | b"." | b"..")))
+        {
+            return Err(refused("invalid COPY entry path or too many entries"));
+        }
+        let mut at = root.clone();
+        if index != 0 {
+            if !at.is_empty() {
+                at.push(b'/');
+            }
+            at.extend_from_slice(relative);
+        }
+        let mut meta = Meta {
+            mode: (entry.header().mode().map_err(invalid)? & 0o7777) as u16,
+            ..Meta::default()
         };
-        tree.insert(
-            &path,
+        let kind = entry.header().entry_type();
+        let item = if kind.is_dir() {
+            if let Some(Entry::Directory { meta: kept, .. }) = below.entry(&at)? {
+                meta = kept.clone();
+            }
             Entry::Directory {
                 meta,
                 opaque: false,
-            },
-        )?;
-        copy_dir(&mut tree, source, &path).map_err(|e| refused(e.to_string()))?;
-    } else if found.is_file() {
-        let data = fs::read(source).map_err(|e| refused(e.to_string()))?;
-        let meta = meta_of(&found);
-        tree.insert(&path, Entry::File { meta, data })?;
-    } else {
-        return Err(refused("neither a file nor a directory".into()));
+            }
+        } else if kind.is_file() {
+            remaining = remaining
+                .checked_sub(entry.size())
+                .ok_or_else(|| refused("COPY too large"))?;
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).map_err(invalid)?;
+            if data.len() as u64 != entry.size() {
+                return Err(refused("truncated file"));
+            }
+            Entry::File { meta, data }
+        } else if kind.is_symlink() {
+            let target = entry
+                .link_name_bytes()
+                .ok_or_else(|| refused("missing link target"))?
+                .into_owned();
+            Entry::Symlink { meta, target }
+        } else {
+            return Err(refused("unsupported COPY entry"));
+        };
+        tree.insert(&at, item)?;
     }
     Ok(store.insert_layer(&tree)?)
 }
@@ -714,6 +827,44 @@ mod tests {
             ]
         );
         assert_eq!(built(serde_json::json!([])).await, []);
+    }
+
+    #[test]
+    fn an_uploaded_copy_rejects_bad_paths_and_non_file_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path()).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let path = store.context_path(&digest).unwrap();
+        for (name, kind) in [
+            ("../outside", tar::EntryType::Regular),
+            ("/absolute", tar::EntryType::Regular),
+            ("device", tar::EntryType::Char),
+            ("hardlink", tar::EntryType::Link),
+        ] {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o755);
+            header.set_size(0);
+            header.set_entry_type(tar::EntryType::Directory);
+            tar.append_data(&mut header, ".", std::io::empty()).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(0);
+            header.set_entry_type(kind);
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            header.set_cksum();
+            tar.append(&header, std::io::empty()).unwrap();
+            fs::write(&path, tar.into_inner().unwrap()).unwrap();
+            assert!(
+                matches!(
+                    uploaded(&store, &[], &digest, "/app"),
+                    Err(Error::Copy { .. })
+                ),
+                "{name}"
+            );
+        }
+        fs::write(&path, b"truncated").unwrap();
+        assert!(uploaded(&store, &[], &digest, "/app").is_err());
     }
 
     /// A `COPY` makes a layer of the files at its source and boots nothing: a file into the

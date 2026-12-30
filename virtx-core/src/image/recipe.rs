@@ -54,6 +54,38 @@ impl Recipe {
         }
     }
 
+    /// Resolve relative COPY sources on the client, rejecting them without a context.
+    pub fn in_context(mut self, context: Option<&std::path::Path>) -> anyhow::Result<Recipe> {
+        use std::path::Path;
+        for step in &mut self.steps {
+            let Step::Copy { from, .. } = step else {
+                continue;
+            };
+            if context.is_none() && Path::new(from.as_str()).is_absolute() {
+                continue;
+            }
+            let context = context.with_context(|| {
+                format!("COPY {from}: a relative source needs a build context, not `-`")
+            })?;
+            anyhow::ensure!(
+                !Path::new(from.as_str())
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir),
+                "COPY {from}: outside the build context"
+            );
+            let joined = context.join(from.as_str());
+            anyhow::ensure!(
+                joined.starts_with(context),
+                "COPY {from}: outside the build context"
+            );
+            *from = joined
+                .to_str()
+                .with_context(|| format!("COPY {}: not UTF-8", joined.display()))?
+                .to_owned();
+        }
+        Ok(self)
+    }
+
     /// A declaration read from what a Dockerfile says.
     ///
     /// Takes text rather than a path, since its origin (a file, a request, a rendered template)
@@ -279,7 +311,7 @@ fn some_base<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 /// Serialized by name (`{"run": …}`, `{"env": {…}}`), not position, so a new variant cannot
 /// change what a stored [`Recipe`] means.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
     /// A command, run through `sh -c` with the environment accumulated so far.
     Run(String),
@@ -290,13 +322,25 @@ pub enum Step {
     /// Where later steps run, and the built image's working directory.
     Workdir(String),
 
-    /// The file or directory at `from` on the machine the server runs on, an absolute path,
+    /// The file or directory at `from` on the client,
     /// put at `to` in the image, owned by root and with each file's mode: a file at `to`, or
     /// in it where `to` ends with `/` or is a directory; a directory's contents under `to`.
     /// A relative `to` is under the working directory.
     ///
-    /// Only a server on the client's own machine builds one, as it reads that machine's files.
+    /// The client uploads its contents before sending the recipe.
     Copy { from: String, to: String },
+
+    /// The wire form of a COPY after the client has uploaded its source.
+    #[serde(untagged)]
+    Uploaded { copy: CopyContent },
+}
+
+/// A tar in this project's build context store and its destination in the image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyContent {
+    pub digest: String,
+    pub to: String,
 }
 
 impl Step {
@@ -318,7 +362,7 @@ impl Step {
         Step::Workdir(dir.into())
     }
 
-    /// The file or directory at `from` on the server's machine, put at `to` in the image.
+    /// The file or directory at `from` on the client, put at `to` in the image.
     pub fn copy(from: impl Into<String>, to: impl Into<String>) -> Self {
         Step::Copy {
             from: from.into(),
@@ -350,6 +394,7 @@ impl fmt::Display for Step {
             Step::Run(command) => write!(f, "RUN {command}"),
             Step::Env { key, value } => write!(f, "ENV {key}={value}"),
             Step::Workdir(dir) => write!(f, "WORKDIR {dir}"),
+            Step::Uploaded { copy } => write!(f, "COPY {} {}", copy.digest, copy.to),
             Step::Copy { from, to } => write!(f, "COPY {from} {to}"),
         }
     }
@@ -364,6 +409,35 @@ mod tests {
     /// Why `content` is refused.
     fn refused(content: &str) -> String {
         Recipe::from_dockerfile(content).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_copy_can_name_the_context_itself_but_not_its_parent() {
+        let context = std::env::current_dir().unwrap();
+        let outside = context.parent().unwrap().join("outside");
+        for (source, allowed) in [
+            (".", true),
+            ("../outside", false),
+            (outside.to_str().unwrap(), false),
+        ] {
+            let recipe = Recipe::new("scratch").step(Step::copy(source, "/"));
+            assert_eq!(recipe.in_context(Some(&context)).is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn an_uploaded_copy_names_only_content_and_destination() {
+        let step = Step::Uploaded {
+            copy: CopyContent {
+                digest: "sha256:abc".into(),
+                to: "/bin/".into(),
+            },
+        };
+        let json = serde_json::json!({"copy":{"digest":"sha256:abc","to":"/bin/"}});
+        assert_eq!(serde_json::to_value(&step).unwrap(), json);
+        assert_eq!(serde_json::from_value::<Step>(json).unwrap(), step);
+        let ambiguous = serde_json::json!({"copy":{"from":"/a", "digest":"sha256:abc","to":"/b"}});
+        assert!(serde_json::from_value::<Step>(ambiguous).is_err());
     }
 
     #[test]

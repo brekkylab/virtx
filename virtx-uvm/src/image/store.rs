@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! <root>/
+//!   context/sha256/<hex>.tar   one COPY upload, held for the duration of each build using it
 //!   layer/sha256/<hex>.erofs   one per layer, named by this file's digest
 //!   rootfs/sha256/<hex>.erofs  one per list of layers, named by the list's digest: them merged
 //!                 <hex>.vmdk   ... and the disk of that image and the layers it points into
@@ -57,6 +58,8 @@ use oci_spec::image::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+
+mod context;
 
 use super::vmdk;
 use crate::fstree::{self, FsTree};
@@ -158,6 +161,7 @@ impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Result<Store> {
         let root = root.into();
         for dir in [
+            root.join("context").join("sha256"),
             root.join("layer").join("sha256"),
             root.join("rootfs").join("sha256"),
             root.join("image").join("sha256"),
@@ -706,11 +710,15 @@ impl Store {
 
         // Each shelf's files that are not needed go once they are old -- but an origin
         // whose layer or image is gone is dead whatever its age.
-        for shelf in ["layer", "rootfs", "image", "origin", "tag"] {
+        for shelf in ["context", "layer", "rootfs", "image", "origin", "tag"] {
             let dir = match shelf {
                 "tag" => self.root.join(shelf),
                 _ => self.root.join(shelf).join("sha256"),
             };
+            // Store::open can also see a project created before its first context upload.
+            if shelf == "context" && !dir.exists() {
+                continue;
+            }
             for entry in fs::read_dir(&dir)
                 .map_err(|e| Error::io(format!("reading {}", dir.display()), e))?
             {
@@ -720,6 +728,12 @@ impl Store {
                 let stem = path.file_stem().unwrap_or_default();
                 let extension = path.extension().unwrap_or_default();
                 let needed = match shelf {
+                    "context" if extension == "tar" => {
+                        let file = File::open(&path)
+                            .map_err(|e| Error::io("opening a COPY context", e))?;
+                        crate::lock::held(file)
+                            .map_err(|e| Error::io("checking a COPY context", e))?
+                    }
                     "layer" => extension == "erofs" && layers.contains(&*stem.to_string_lossy()),
                     "rootfs" => {
                         (extension == "erofs" || extension == "vmdk") && rootfs.contains(stem)
@@ -1179,6 +1193,62 @@ mod tests {
     }
 
     /// Two configs alike but for the order their labels' maps hold them in are one image.
+    #[tokio::test]
+    async fn copy_contexts_are_checked_per_project_and_held_until_the_build_ends() {
+        use axum::{
+            body::Body,
+            http::{Method, StatusCode},
+        };
+        use virtx_core::{CopyContent, Step};
+        let here = Scratch::new("copy-here");
+        let other = Scratch::new("copy-other");
+        let store = &here.0;
+        let digest = format!("sha256:{:x}", Sha256::digest(b"content"));
+        let step = Step::Uploaded {
+            copy: CopyContent {
+                digest: digest.clone(),
+                to: "/app".into(),
+            },
+        };
+        let steps = [step];
+        assert!(store.hold_contexts(&steps).await.is_err());
+        assert_eq!(
+            store
+                .copy_context(Method::PUT, digest.clone(), Body::from("wrong"))
+                .await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            store
+                .copy_context(Method::HEAD, digest.clone(), Body::empty())
+                .await,
+            StatusCode::NOT_FOUND
+        );
+        for expected in [StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            assert_eq!(
+                store
+                    .copy_context(Method::PUT, digest.clone(), Body::from("content"))
+                    .await,
+                expected
+            );
+        }
+        assert!(other.0.hold_contexts(&steps).await.is_err());
+        let held = store.hold_contexts(&steps).await.unwrap();
+        let concurrent = store.hold_contexts(&steps).await.unwrap();
+        drop(held);
+        store.prune(Duration::ZERO).unwrap();
+        assert_eq!(
+            store
+                .copy_context(Method::HEAD, digest.clone(), Body::empty())
+                .await,
+            StatusCode::NO_CONTENT
+        );
+        drop(concurrent);
+        store.prune(Duration::ZERO).unwrap();
+        assert!(store.hold_contexts(&steps).await.is_err());
+        assert!(store.context_path("sha256:../image").is_none());
+    }
+
     #[test]
     fn a_config_s_labels_are_written_in_one_order() {
         let scratch = Scratch::new("labels");

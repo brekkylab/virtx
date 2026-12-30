@@ -14,7 +14,7 @@ An image can be built from a recipe in code, or from a Dockerfile.
 
 ### From a recipe
 
-A recipe is a base image plus the steps to run on it: `.run(command)`, `.env(key, value)`, `.workdir(directory)` and `.copy(source, destination)`, chained in the order they run. In Rust, each is a `.step(...)`: `Step::run`, `Step::env`, `Step::workdir` and `Step::copy`. A `copy` puts a file or directory of your machine, named by its absolute path, into the image; only a server spawned on your machine builds it.
+A recipe is a base image plus the steps to run on it: `.run(command)`, `.env(key, value)`, `.workdir(directory)` and `.copy(source, destination)`, chained in the order they run. In Rust, each is a `.step(...)`: `Step::run`, `Step::env`, `Step::workdir` and `Step::copy`. A `copy` uploads a file or directory from your machine to the build server. The image history records its digest and destination.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -56,7 +56,17 @@ let digest = client.build_image(recipe, "jq:latest").complete(true).await?;
 
 ### From a Dockerfile
 
-VirtX reads a Dockerfile as a recipe, so it supports a subset of Dockerfile syntax: a single stage with only `FROM`, `RUN`, `ENV` (in the `ENV key=value` form), `WORKDIR` and `COPY` (one source and one destination, no flags), and no `AS` stage name. A `COPY`'s relative source is under the directory `virtx build` is given, and is read from your machine, so a Dockerfile with one is built by a spawned server, not one over `--host`. Any other instruction fails with an error that names its line.
+VirtX reads a Dockerfile as a recipe, so it supports a subset of Dockerfile syntax: a single stage with only `FROM`, `RUN`, `ENV` (in the `ENV key=value` form), `WORKDIR` and `COPY` (one source and one destination, no flags), and no `AS` stage name. A `COPY`'s relative source is under the directory `virtx build` is given, and is uploaded from your machine even with `--host`. Any other instruction fails with an error that names its line.
+
+To leave files out of the upload, put a `.dockerignore` in the directory you pass to `virtx build`. For example, these rules leave out dependency directories and local environment files at any depth, but keep the example configuration.
+
+```text
+**/node_modules
+**/.env*
+!**/.env.example
+```
+
+With a build directory, every source must stay under that directory. A source path cannot pass through a directory symlink. Rules are relative to the build context even for `COPY src /app`. The last matching rule wins. A file next to the Dockerfile named after it, such as `test.Dockerfile.dockerignore`, takes precedence over the context's `.dockerignore`. A COPY whose source is excluded fails before uploading that source.
 
 ```dockerfile
 FROM alpine:latest

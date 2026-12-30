@@ -45,7 +45,8 @@ use virtx_uvm::{
     ImageConfiguration, ImageHold, ImageStore, ImageStoreError, LOG_LIMIT, MachineError,
     MachineSpec, NoRoom, Os, PublicImages, PublicRegistries, Reference, RegistryClient,
     RegistryError, RegistryProxy, RegistryServer, Sandbox, SandboxError, StorageBackend,
-    UnknownSandbox, VolumeError, VolumeStore, based_on, build_step, park_after, signal_number,
+    UnknownSandbox, Volume, VolumeError, VolumeStore, based_on, build_step, park_after,
+    signal_number,
 };
 
 use virtx_uvm::{PackageStore, ProjectError, ProjectId};
@@ -1512,11 +1513,11 @@ async fn image_prune(Extension(home): Extension<Arc<Home>>) -> Answer {
     }))
 }
 
-fn volume(home: &Home, name: String) -> Result<VolumeListOutputItem, Refused> {
-    Ok(VolumeListOutputItem {
-        size: home.volumes.open(&name)?.size(),
-        name,
-    })
+fn volume(volume: &Volume) -> VolumeListOutputItem {
+    VolumeListOutputItem {
+        name: volume.name().to_owned(),
+        size: volume.size(),
+    }
 }
 
 /// The volumes kept beyond this machine, where the home's backend lists them.
@@ -1532,8 +1533,8 @@ async fn volume_list(Extension(home): Extension<Arc<Home>>) -> Answer {
         return Ok(json(&kept));
     }
     let mut listed = Vec::new();
-    for name in home.volumes.list()? {
-        listed.push(volume(&home, name)?);
+    for opened in home.volumes.volumes()? {
+        listed.push(volume(&opened?));
     }
     Ok(json(&listed))
 }
@@ -1552,7 +1553,10 @@ async fn volume_create(Extension(home): Extension<Arc<Home>>, Whole(request): Wh
         let _ = home.volumes.remove(&name);
         return Err(e.into());
     }
-    Ok(created(format!("/volumes/{name}"), &volume(&home, name)?))
+    Ok(created(
+        format!("/volumes/{name}"),
+        &volume(&home.volumes.open(&name)?),
+    ))
 }
 
 async fn volume_get(
@@ -1563,7 +1567,7 @@ async fn volume_get(
         let found = kept.into_iter().find(|volume| volume.name == name);
         return Ok(json(&found.ok_or(VolumeError::Unknown(name))?));
     }
-    Ok(json(&volume(&home, name)?))
+    Ok(json(&volume(&home.volumes.open(&name)?)))
 }
 
 /// Remove it, and what is kept of it beyond this machine first: refused before anything is

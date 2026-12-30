@@ -1,6 +1,6 @@
 //! The client where no request is sent, and over HTTP to the fixture's server.
 
-use virtx::{Auth, Client, Error};
+use virtx::{Auth, Client, Error, Source};
 
 mod common;
 
@@ -38,4 +38,31 @@ fn a_client_over_http_sends_its_token_and_project() {
     let anonymous = Client::connect(url, Auth::None, Some(project)).unwrap();
     let refused = anonymous.list_volume().wait().unwrap_err();
     assert_eq!(refused.status(), Some(401), "{refused}");
+    assert!(matches!(refused, Error::Status { .. }));
+    assert_eq!(refused.body(), None);
+}
+
+/// The registry answers with OCI's `errors` instead of the protocol's `error`.
+/// A client pointed at it keeps that response separately from its message.
+#[test]
+fn a_refusal_outside_the_protocol_keeps_its_body() {
+    common::open();
+    let fixture = common::fixture();
+    let registry = format!("{}images/oci/v2/", fixture.url);
+    let auth = Auth::Bearer {
+        token: fixture.token.clone(),
+    };
+    let client = Client::connect(registry, auth, Some(&fixture.project)).unwrap();
+    let error = client.list_volume().wait().unwrap_err();
+    assert_eq!(error.status(), Some(404), "{error}");
+    assert_eq!(error.source_kind(), Source::Server);
+    assert_eq!(error.written(), None);
+    assert_eq!(error.code(), None);
+    let body: serde_json::Value = serde_json::from_str(error.body().unwrap()).unwrap();
+    assert_eq!(body["errors"][0]["code"], "NAME_UNKNOWN");
+    assert!(!error.to_string().contains("NAME_UNKNOWN"));
+    assert!(!format!("{error:?}").contains("NAME_UNKNOWN"));
+    assert!(matches!(&error, Error::Status {
+        status: 404, code: None, message, written: None
+    } if message.as_str() == error.to_string()));
 }

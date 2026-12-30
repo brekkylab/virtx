@@ -11,7 +11,8 @@ Tell errors apart by `source`, `status` and `code`, not by the message.
 ## `VirtxError`
 
 `source` says where it failed, and `status` the HTTP status when the server refused the request. When the server returns its error in the protocol's format, `code` is the protocol's error code, such as `not_found` or `in_use`.
-In Python and Node.js, `body` holds the server's response when it was not a JSON error. A write to a job's stdin that its process closed part-way also has `written`.
+When the library keeps a response body separately from the message, such as a proxy's HTML error page, read it with `body` in Python and Node.js or `body()` in Rust.
+A write to a job's stdin that its process closed part-way also has `written`.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -46,9 +47,12 @@ impl Error {
     pub fn source_kind(&self) -> Source
     pub fn status(&self) -> Option<u16>
     pub fn code(&self) -> Option<&str>
+    pub fn body(&self) -> Option<&str>
     pub fn written(&self) -> Option<u64>
 }
 ```
+
+A response with a separate body still matches `Error::Status { status, .. }`. Its `message` is now a `StatusMessage` that displays the same text. Use `.into()` when passing an owned `String` into that field or taking one out.
 
 </TabItem>
 </Tabs>

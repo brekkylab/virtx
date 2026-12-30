@@ -993,6 +993,58 @@ mod tests {
         assert_eq!(forward.last_error(), None, "the port was reached");
     }
 
+    #[tokio::test]
+    async fn a_silent_half_close_clears_the_last_error() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/sandboxes/{sandbox}/ports/{port}",
+            axum::routing::any(move |upgrade: WebSocketUpgrade| {
+                let first = calls.fetch_add(1, SeqCst) == 0;
+                async move {
+                    upgrade
+                        .protocols([HALF_CLOSE])
+                        .on_upgrade(move |mut socket| async move {
+                            if !first {
+                                // A reached port ends its writing with no data.
+                                socket
+                                    .send(ws::Message::Binary(Bytes::new()))
+                                    .await
+                                    .unwrap();
+                                while let Some(Ok(ws::Message::Binary(bytes))) = socket.recv().await
+                                {
+                                    if bytes.is_empty() {
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = socket.send(ws::Message::Close(None)).await;
+                        })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = Arc::new(Client::connect(&base, Auth::None).unwrap());
+        let (forward, forwarding) =
+            PortForwarder::open(client, PortForwarderArgs::new("quiet", 7000));
+        let _forwarding = tokio::spawn(forwarding);
+        let address = forward.opened().await.unwrap();
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        assert_eq!(stream.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+        failed(&forward).await;
+
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        let read =
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(read, 0);
+        assert_eq!(forward.last_error(), None, "even a silent port was reached");
+        stream.shutdown().await.unwrap();
+    }
+
     /// Over stdio, a port without the address a server may answer for it is carried in a
     /// WebSocket, as over HTTP.
     #[tokio::test]

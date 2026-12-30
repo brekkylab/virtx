@@ -103,7 +103,7 @@ fn a_port_reaches_what_listens_on_it_until_the_sandbox_goes() {
 }
 
 /// The guest writes more than fits in the connection before it reads the upload.
-/// The client drains that answer while it is still sending.
+/// The client drains that answer while it is still sending, then gets its answer to EOF.
 #[test]
 fn a_forwarded_port_carries_both_directions_when_a_write_blocks() {
     let client = common::tcp_client();
@@ -116,7 +116,7 @@ fn a_forwarded_port_carries_both_directions_when_a_write_blocks() {
         "sh",
         "-c",
         "nc -l -p 8000 -e sh -c 'printf +; dd bs=1 count=1 >/dev/null 2>/dev/null; \
-         head -c 16777216 /dev/zero; head -c 16777216'",
+         head -c 16777216 /dev/zero; head -c 16777216; wc -c'",
     ]);
     sandbox.exec(&serve).wait().unwrap();
     let forward = PortForwarder::open(&sandbox, 8000, PortSide::Sandbox, None)
@@ -140,12 +140,18 @@ fn a_forwarded_port_carries_both_directions_when_a_write_blocks() {
         .unwrap();
     let mut writer = stream.try_clone().unwrap();
     thread::scope(|scope| {
-        scope.spawn(move || writer.write_all(&vec![1; (16 << 20) + 1]).unwrap());
+        scope.spawn(move || {
+            writer.write_all(&vec![1; (16 << 20) + 1]).unwrap();
+            writer.shutdown(std::net::Shutdown::Write).unwrap();
+        });
         let mut bytes = vec![0; 16 << 20];
         for expected in [0, 1] {
             stream.read_exact(&mut bytes).unwrap();
             assert!(bytes.iter().all(|&byte| byte == expected));
         }
+        let mut end = String::new();
+        stream.read_to_string(&mut end).unwrap();
+        assert_eq!(end.trim(), "0");
     });
     sandbox.remove().wait().unwrap();
 }

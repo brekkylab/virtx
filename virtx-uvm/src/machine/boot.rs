@@ -114,7 +114,6 @@ const ROOT_DIRS: [&str; 6] = ["dev", "proc", "sys", "newroot", "lower", "upper"]
 const ANONYMOUS: &str = "(anonymous)";
 
 /// How long the guest may cache a volume's file's attributes: libkrun's default.
-#[cfg(target_os = "linux")]
 const VOLUME_ATTR_TIMEOUT_MS: u32 = 5000;
 
 /// `S_IFDIR | 0755`, as [`FsOverlay::add_dir`] wants a mode.
@@ -343,24 +342,17 @@ pub(super) fn boot(
             at: at.clone(),
         });
         // Read-only at the device, which is the whole of what `read_only` promises.
-        let share = match asked.read_only {
+        let mut share = match asked.read_only {
             true => FsDevice::new_read_only(&tag, &files),
             false => FsDevice::new(&tag, &files),
         }
         .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
-        // No lookup kept past its use: with an entry timeout of 0, and no other, virtio-fs has
-        // the guest let go of a file it is done with at once, not when its memory runs short.
-        // Linux's server holds a descriptor for each file the guest holds, so a guest holding
-        // every file it touched runs this process out of them; the other hosts' hold none, and
-        // keep libkrun's default.
-        #[cfg(target_os = "linux")]
-        let share = {
-            let mut share = share;
-            share
-                .set_cache_timeouts(0, VOLUME_ATTR_TIMEOUT_MS)
-                .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
-            share
-        };
+        // A PUT through the volume replaces the file by rename outside the guest.
+        // Look the name up on every open. On Linux this also lets the host drop
+        // the descriptor as soon as the guest is done with the file.
+        share
+            .set_cache_timeouts(0, VOLUME_ATTR_TIMEOUT_MS)
+            .map_err(|e| Error::vmm(format!("sharing {shared}"), e))?;
         shares.push(share);
         for mount in volume.sources() {
             let served =

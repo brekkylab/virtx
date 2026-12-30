@@ -145,8 +145,8 @@ impl Filesystem for Files {
     }
 
     /// In a volume kept on this host that the sandbox mounts writable, the volume's own files
-    /// are asked, not the guest: the guest may still hold what it saw at the path a moment ago,
-    /// before a write through the volume's files or another sandbox's moved another file there.
+    /// are asked, not the guest: the guest may still cache the attributes of a file
+    /// changed in place outside it.
     /// A path those files do not [answer for](crate::Volume::answers), through a link in the
     /// volume, by a name they refuse or in a source of the volume's own, is asked of the guest,
     /// which sees it.

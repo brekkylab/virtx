@@ -2,6 +2,8 @@
 
 use std::fs::{File, TryLockError};
 use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// A file locked with [`File::lock`] or one of its kin, let go of as this drops, not only closed.
 ///
@@ -21,6 +23,38 @@ impl Locked {
 impl Drop for Locked {
     fn drop(&mut self) {
         let _ = self.0.unlock();
+    }
+}
+
+/// Separate from the server's lock: a machine may still be flushing its disk
+/// after the server dies. Windows locks would prevent I/O on the disk itself.
+pub(crate) fn machine_path(disk: &Path) -> PathBuf {
+    disk.with_extension("ext4.vm")
+}
+
+/// Wait for the last machine to finish writing, then hold off the next one.
+pub(crate) fn machine(disk: &Path) -> io::Result<Locked> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(machine_path(disk))?;
+    let began = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Locked(file)),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock)
+                if began.elapsed() >= crate::machine::SHUTDOWN_TIMEOUT =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "machine still holds the disk",
+                ));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
     }
 }
 

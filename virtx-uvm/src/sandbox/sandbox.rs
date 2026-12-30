@@ -5,7 +5,7 @@ use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
@@ -256,6 +256,9 @@ pub struct Sandbox {
     state: Mutex<State>,
     /// Why a job that runs as it ends is ended, once it is closed or let go of.
     ended_for: Mutex<Option<SandboxJobEndReason>>,
+    /// The first close or leave decides whether to keep the disk. Other callers
+    /// wait for the same shutdown, including the release of the disk.
+    ending: Once,
     /// Held while its machine boots or stops, so one does at a time.
     turn: tokio::sync::Mutex<()>,
     /// Its jobs, by id, until each is removed.
@@ -704,6 +707,7 @@ impl Sandbox {
                 false => State::Parked,
             }),
             ended_for: Mutex::new(None),
+            ending: Once::new(),
             turn: tokio::sync::Mutex::new(()),
             jobs: Mutex::new(jobs),
             served: Mutex::default(),
@@ -1101,6 +1105,10 @@ impl Sandbox {
         }
         let to = to.to_owned();
         tokio::task::spawn_blocking(move || {
+            let _idle = machine
+                .is_none()
+                .then(|| super::upper::idle(&from))
+                .transpose()?;
             let _paused = machine.as_deref().map(Machine::pause).transpose()?;
             super::upper::copy(&from, &to).map_err(|source| Error::Io {
                 context: format!("copying {} to {}", from.display(), to.display()),
@@ -1114,7 +1122,7 @@ impl Sandbox {
     /// delete its upper disk, with its record if it is kept. Blocks while the guest shuts down,
     /// and so must not be called on an async runtime's thread.
     pub fn close(&self) {
-        self.end(false);
+        self.ending.call_once(|| self.end(false));
     }
 
     /// Let go of it as its server ends: its machine stopped as parking stops it, every job in
@@ -1123,7 +1131,7 @@ impl Sandbox {
     /// that ran ended `restarted`; one not kept is deleted, as [`close`](Sandbox::close)
     /// deletes it. Blocks as `close` does.
     pub fn leave(&self) {
-        self.end(true);
+        self.ending.call_once(|| self.end(true));
     }
 
     /// Stop its machine for good, and end and remove every job in it; its upper disk deleted,
@@ -1183,6 +1191,12 @@ impl Sandbox {
             Some(room) => room,
             None => crate::admit(&config.spec)?,
         };
+        let idle = if reopening {
+            let path = config.upper.clone();
+            Some(tokio::task::spawn_blocking(move || super::upper::idle(&path)).await??)
+        } else {
+            None
+        };
         // Its disk and each volume it writes held here, brought up to what is kept, and each
         // volume it only reads brought up, where they are kept beyond this machine: what is
         // held, held until its machine is down.
@@ -1222,6 +1236,8 @@ impl Sandbox {
             config.spec.outward = crate::outward::given(&booting.root);
             config.samples = crate::usage::wanted()
                 .map(|window| u64::try_from(window.as_millis()).unwrap_or(u64::MAX));
+            // The machine takes this lock itself before opening the disk.
+            drop(idle);
             Ok::<_, Error>((Machine::boot(config, &vm, reopening)?, held))
         });
         let (machine, held) = machine.await??;

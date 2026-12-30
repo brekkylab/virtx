@@ -251,6 +251,16 @@ pub(super) fn boot(
     ctrlin: File,
     io: (File, File),
 ) -> Result<Infallible> {
+    // Hold this in the child through shutdown, even if the server is gone.
+    let _disk = if machine.sandbox_disk.is_some() {
+        let disk = crate::lock::machine(&machine.upper)
+            .map_err(|e| Error::io("locking the upper disk", e))?;
+        // A child scheduled after its server died must not start using the disk.
+        send(&CtrlResp::Pong).map_err(|e| Error::io("contacting the server", e))?;
+        Some(disk)
+    } else {
+        None
+    };
     let abin = machine.abin.clone();
     #[cfg(windows)]
     if let Some(dir) = &abin {

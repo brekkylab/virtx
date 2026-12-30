@@ -61,6 +61,11 @@ pub struct MachineConfig {
     #[serde(default)]
     pub volumes: Vec<MachineVolume>,
 
+    /// A kept sandbox made before mount paths were checked. Only verified image aliases
+    /// may be followed by its volume mounts.
+    #[serde(default)]
+    pub legacy_mount_paths: bool,
+
     /// The directory the guest sees at `/abin`, read-only: programs, and their `SKILL.md` under
     /// `skills/`. `None` is no `/abin`.
     #[serde(default)]
@@ -1117,6 +1122,7 @@ mod tests {
                     read_only: false,
                 },
             ],
+            legacy_mount_paths: true,
             abin: Some(PathBuf::from("/sandbox/abin/work")),
             ports: vec![3000],
             client_ports: Some(ClientRelay {
@@ -1136,6 +1142,7 @@ mod tests {
         assert_eq!(read.config, sent.config);
         assert_eq!(read.upper, sent.upper);
         assert_eq!(read.volumes, sent.volumes);
+        assert_eq!(read.legacy_mount_paths, sent.legacy_mount_paths);
         assert_eq!(read.abin, sent.abin);
         assert_eq!(read.spec.network, sent.spec.network);
         assert_eq!(read.ports, sent.ports);

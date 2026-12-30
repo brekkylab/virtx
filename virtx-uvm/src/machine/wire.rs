@@ -56,6 +56,10 @@ pub struct MachineInfo {
     /// This sandbox has booted successfully before, so a job can have blocked a mount point.
     #[serde(default)]
     pub reopening: bool,
+    /// For a kept sandbox made before mount paths were checked, accept unchanged image
+    /// aliases as its volume paths.
+    #[serde(default)]
+    pub legacy_mount_paths: bool,
     /// The guest's network interface, on a machine with one.
     pub network: Option<GuestNetwork>,
     /// Where the agent, and so every command, stands: made where the root has no such

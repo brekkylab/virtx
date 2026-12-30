@@ -21,6 +21,10 @@ pub(super) struct Record {
     /// What it was made with, its `image` the digest it booted, which it boots every time, and
     /// its size as it was last [resized](super::Sandbox::resize) to.
     pub(super) args: SandboxCreateArgs,
+    /// New sandboxes never mount through a link. An older record lacks this field and
+    /// may mount through unchanged links of its image.
+    #[serde(default)]
+    pub(super) strict_mount_paths: bool,
     /// The `name:tag` it was made by, where it was made by one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tag: Option<String>,
@@ -109,6 +113,7 @@ mod tests {
             args: SandboxCreateArgs::new(
                 "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             ),
+            strict_mount_paths: true,
             tag: Some("alpine:3.20".into()),
             created_at: Some("2026-12-11T00:00:00.000Z".into()),
             exited: false,
@@ -133,6 +138,13 @@ mod tests {
         });
         std::fs::write(Record::path(dir.path(), "older"), older.to_string()).unwrap();
         let read = Record::read(dir.path(), "older").unwrap();
+        assert!(!read.strict_mount_paths);
+        read.write(dir.path(), "older").unwrap();
+        assert!(
+            !Record::read(dir.path(), "older")
+                .unwrap()
+                .strict_mount_paths
+        );
         assert_eq!((read.tag, read.created_at, read.exited), (None, None, true));
     }
 

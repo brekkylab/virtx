@@ -228,6 +228,7 @@ pub(super) fn boot(
         upper_fstype: UPPER_FSTYPE.to_owned(),
         mounts: Vec::new(),
         reopening,
+        legacy_mount_paths: machine.legacy_mount_paths && reopening,
         network: (machine.spec.network
             || !machine.ports.is_empty()
             || machine.client_ports.is_some())

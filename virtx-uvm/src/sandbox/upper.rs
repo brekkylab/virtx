@@ -487,6 +487,7 @@ mod tests {
         let args = virtx_core::SandboxCreateArgs::new("alpine:3.20");
         let record = Record {
             args,
+            strict_mount_paths: true,
             tag: None,
             created_at: Some("2026-12-11T00:00:00.000Z".into()),
             exited: false,

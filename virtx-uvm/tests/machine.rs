@@ -3385,6 +3385,7 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
             at: "/data".into(),
             read_only: false,
         }],
+        legacy_mount_paths: false,
         abin: None,
         ports: Vec::new(),
         client_ports: None,
@@ -3997,6 +3998,85 @@ async fn an_anonymous_volume_is_mounted_in_order_with_the_named_ones(home: Home)
     let scratch = outer.files().join("scratch");
     assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0);
     assert_eq!(read(inner.files().join("file")), "/outer/scratch/inner\n");
+}
+
+/// An old-format record names the image alias, not its resolved path. Reopening it
+/// keeps both kinds of volume at the same directory, and refuses a changed alias.
+async fn an_old_record_keeps_volumes_at_unchanged_image_aliases(home: Home) {
+    let data = home.volumes.create("legacy-data").unwrap();
+    let sandbox = home.making(&small(), None, true).await.unwrap();
+    assert_eq!(
+        run(&sandbox, &["mkdir", "-p", "/run/app", "/run/cache"], None)
+            .await
+            .unwrap()
+            .1,
+        0
+    );
+    let id = sandbox.id().to_owned();
+    leave(sandbox).await;
+
+    // Stand in for a record written before the mount-path field was added.
+    let path = home.root.join("sandbox").join(format!("{id}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let object = record.as_object_mut().unwrap();
+    assert_eq!(object.remove("strict_mount_paths"), Some(true.into()));
+    record["args"]["volumes"] = serde_json::to_value(
+        small()
+            .volume(VolumeMount::new("/var/run/app").volume("legacy-data"))
+            .volume("/var/run/cache")
+            .volumes,
+    )
+    .unwrap();
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let sandbox = home.kept().pop().unwrap();
+    let write = "echo named > /var/run/app/file; echo anonymous > /var/run/cache/file";
+    assert_eq!(
+        run(&sandbox, &["sh", "-ec", write], None).await.unwrap().1,
+        0
+    );
+    leave(sandbox).await;
+    let sandbox = home.kept().pop().unwrap();
+    assert_eq!(
+        run(
+            &sandbox,
+            &["cat", "/var/run/app/file", "/var/run/cache/file"],
+            None
+        )
+        .await
+        .unwrap(),
+        (vec!["named".into(), "anonymous".into()], 0),
+    );
+    assert_eq!(
+        std::fs::read_to_string(data.files().join("file")).unwrap(),
+        "named\n"
+    );
+
+    // A mutable replacement must not cause a job to write to a disk in place of its volume.
+    let replace = "mkdir /other; rm /var/run; ln -s /other /var/run";
+    assert_eq!(
+        run(&sandbox, &["sh", "-ec", replace], None)
+            .await
+            .unwrap()
+            .1,
+        0
+    );
+    sandbox.park().await.unwrap();
+    assert!(matches!(
+        run(
+            &sandbox,
+            &["sh", "-c", "echo wrong > /var/run/app/file"],
+            None
+        )
+        .await,
+        Err(SandboxError::Machine(MachineError::MountPoint { .. }))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(data.files().join("file")).unwrap(),
+        "named\n"
+    );
+    close(sandbox).await;
 }
 
 async fn a_reopened_sandbox_skips_volumes_behind_a_new_symlink(home: Home) {
@@ -4753,6 +4833,7 @@ fn main() -> ExitCode {
         an_anonymous_volume_takes_an_overlay_which_the_root_refuses,
         an_anonymous_volume_keeps_what_it_holds_as_the_rest_of_its_disk_does,
         an_anonymous_volume_is_mounted_in_order_with_the_named_ones,
+        an_old_record_keeps_volumes_at_unchanged_image_aliases,
         a_reopened_sandbox_skips_volumes_behind_a_new_symlink,
         a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount,
         a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,

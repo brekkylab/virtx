@@ -456,6 +456,7 @@ impl Sandbox {
             }
         }
         Sandbox::check(args, &vm)?;
+        check_host_size(args.vcpus, args.memory_mib, host_size())?;
 
         // Room for its machine before anything of it is made, held for its first boot.
         let room = crate::admit(&machine_spec(args))?;
@@ -995,6 +996,7 @@ impl Sandbox {
         args: &SandboxResizeArgs,
     ) -> Result<virtx_core::Sandbox, Error> {
         check_size(args.vcpus, args.memory_mib, args.disk_gib)?;
+        check_host_size(args.vcpus, args.memory_mib, host_size())?;
         // Not booted meanwhile, nor parked.
         let _turn = self.turn.lock().await;
         if matches!(*self.state.lock().unwrap(), State::Exited) {
@@ -1937,8 +1939,45 @@ fn made_at(path: &Path) -> String {
     chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// Refuse a size no machine is given: `0` of anything, memory under what a machine boots in,
-/// and a disk over what a sandbox may have.
+/// The host's logical CPUs and total physical memory, in MiB. Temporary
+/// shortages are for Admission, which can ask the client to retry.
+#[cfg(unix)]
+fn host_size() -> (Option<u64>, Option<u64>) {
+    let read = |key| {
+        // SAFETY: sysconf takes only a configuration key.
+        let value = unsafe { libc::sysconf(key) };
+        u64::try_from(value).ok().filter(|n| *n != 0)
+    };
+    let memory =
+        read(libc::_SC_PHYS_PAGES).and_then(|pages| pages.checked_mul(read(libc::_SC_PAGESIZE)?));
+    (
+        read(libc::_SC_NPROCESSORS_ONLN),
+        memory.map(|bytes| bytes >> 20),
+    )
+}
+
+#[cfg(windows)]
+fn host_size() -> (Option<u64>, Option<u64>) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the group selector covers all processors and the output has its size set.
+    let (cpus, ok) = unsafe {
+        (
+            GetActiveProcessorCount(ALL_PROCESSOR_GROUPS),
+            GlobalMemoryStatusEx(&mut status),
+        )
+    };
+    (
+        (cpus != 0).then_some(u64::from(cpus)),
+        (ok != 0).then_some(status.ullTotalPhys >> 20),
+    )
+}
+
 fn check_size(
     vcpus: Option<u8>,
     memory_mib: Option<u32>,
@@ -1966,6 +2005,28 @@ fn check_size(
         return Err(Error::Invalid(format!(
             "memory_mib: {mib} is under the {MIN_MEMORY_MIB} a machine boots in"
         )));
+    }
+    Ok(())
+}
+
+/// A package can be defined on a different host from the one that runs it.
+/// Only check requests to make or resize a sandbox, and only limits the OS reports.
+fn check_host_size(
+    vcpus: Option<u8>,
+    memory_mib: Option<u32>,
+    (cpus, memory): (Option<u64>, Option<u64>),
+) -> Result<(), Error> {
+    for (field, asked, limit) in [
+        ("vcpus", vcpus.map(u64::from), cpus),
+        ("memory_mib", memory_mib.map(u64::from), memory),
+    ] {
+        if let (Some(n), Some(max)) = (asked, limit)
+            && n > max
+        {
+            return Err(Error::Invalid(format!(
+                "{field}: {n} is over this host's limit of {max}"
+            )));
+        }
     }
     Ok(())
 }
@@ -2020,6 +2081,25 @@ mod tests {
     use virtx_core::{EgressPolicy, EgressTarget};
 
     use super::*;
+
+    #[test]
+    fn a_sandbox_can_ask_for_the_whole_host_but_no_more() {
+        let host = (Some(8), Some(8192));
+        check_host_size(Some(8), Some(8192), host).unwrap();
+        check_host_size(None, None, host).unwrap();
+        check_host_size(Some(9), None, (None, Some(8192))).unwrap();
+        for (cpus, memory, field, limit) in [
+            (Some(9), None, "vcpus", 8),
+            (None, Some(8193), "memory_mib", 8192),
+        ] {
+            let err = check_host_size(cpus, memory, host).unwrap_err();
+            let Error::Invalid(message) = err else {
+                panic!("{err}")
+            };
+            assert!(message.starts_with(field), "{message}");
+            assert!(message.ends_with(&format!("limit of {limit}")), "{message}");
+        }
+    }
 
     #[test]
     fn an_egress_policy_is_refused_without_a_network_or_with_a_rule_that_does_not_read() {

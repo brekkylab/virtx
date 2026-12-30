@@ -746,7 +746,7 @@ mod tests {
         let mut args = here();
         args.vcpus = Some(0);
         assert_eq!(refused(args).await, 400);
-        for mib in [0, 16, 32] {
+        for mib in [0, 16, 32, u32::MAX] {
             let mut args = here();
             args.memory_mib = Some(mib);
             assert_eq!(refused(args).await, 400, "memory_mib {mib}");

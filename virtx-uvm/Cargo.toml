@@ -104,7 +104,9 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Ioctl",
     # A volume's root opened sharing deletion.
     "Win32_Storage_FileSystem",
-    # A machine's process started in a process group of its own.
+    # Total physical memory from GlobalMemoryStatusEx.
+    "Win32_System_SystemInformation",
+    # A machine's process group and the host's active processor count.
     "Win32_System_Threading",
 ] }
 

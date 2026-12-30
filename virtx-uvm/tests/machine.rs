@@ -2088,6 +2088,15 @@ async fn a_resized_sandbox_boots_so_with_its_disk_grown_and_is_kept_so(home: Hom
     };
     assert_eq!(said(&sandbox, "nproc").await, "2");
     assert_eq!(disk(&sandbox).await, 1);
+    let before = sandbox.answer();
+    let huge = resize(None, Some(u32::MAX), Some(2));
+    let refused = sandbox.resize(&huge).await;
+    assert!(
+        matches!(refused, Err(SandboxError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert_eq!(sandbox.answer(), before);
+    assert!(sandbox.is_up());
     // Written over its image, and taken from it: both as they were once it is grown.
     let write = "echo kept > /root/kept && chmod 700 /root/kept && rm /etc/alpine-release";
     said(&sandbox, write).await;

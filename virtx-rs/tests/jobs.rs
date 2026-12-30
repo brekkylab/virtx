@@ -125,6 +125,12 @@ fn a_resized_sandbox_boots_so_and_its_disk_only_grows() {
         let sandbox = client.create_sandbox(&args).wait().unwrap();
         assert_eq!(common::run(&sandbox, &["nproc"]).0, ["1"]);
 
+        let huge = SandboxResizeArgs::default().memory_mib(u32::MAX);
+        let refused = sandbox.resize(&huge).wait().unwrap_err();
+        assert_eq!(refused.status(), Some(400), "{refused}");
+        assert!(refused.to_string().contains("memory_mib"), "{refused}");
+        assert!(refused.to_string().contains("limit of"), "{refused}");
+
         let grown = SandboxResizeArgs::default().vcpus(2).disk_gib(2);
         let resized = sandbox.resize(&grown).wait().unwrap();
         let info = resized.info();

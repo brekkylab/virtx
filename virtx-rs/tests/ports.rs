@@ -103,7 +103,7 @@ fn a_port_reaches_what_listens_on_it_until_the_sandbox_goes() {
 }
 
 /// The guest writes more than fits in the connection before it reads the upload.
-/// The client drains that answer while it is still sending.
+/// The client drains that answer while it is still sending, then gets its answer to EOF.
 #[test]
 fn a_forwarded_port_carries_both_directions_when_a_write_blocks() {
     let client = common::tcp_client();
@@ -116,7 +116,7 @@ fn a_forwarded_port_carries_both_directions_when_a_write_blocks() {
         "sh",
         "-c",
         "nc -l -p 8000 -e sh -c 'printf +; dd bs=1 count=1 >/dev/null 2>/dev/null; \
-         head -c 16777216 /dev/zero; head -c 16777216'",
+         head -c 16777216 /dev/zero; head -c 16777216; wc -c'",
     ]);
     sandbox.exec(&serve).wait().unwrap();
     let forward = PortForwarder::open(&sandbox, 8000, PortSide::Sandbox, None)
@@ -140,12 +140,18 @@ fn a_forwarded_port_carries_both_directions_when_a_write_blocks() {
         .unwrap();
     let mut writer = stream.try_clone().unwrap();
     thread::scope(|scope| {
-        scope.spawn(move || writer.write_all(&vec![1; (16 << 20) + 1]).unwrap());
+        scope.spawn(move || {
+            writer.write_all(&vec![1; (16 << 20) + 1]).unwrap();
+            writer.shutdown(std::net::Shutdown::Write).unwrap();
+        });
         let mut bytes = vec![0; 16 << 20];
         for expected in [0, 1] {
             stream.read_exact(&mut bytes).unwrap();
             assert!(bytes.iter().all(|&byte| byte == expected));
         }
+        let mut end = String::new();
+        stream.read_to_string(&mut end).unwrap();
+        assert_eq!(end.trim(), "0");
     });
     sandbox.remove().wait().unwrap();
 }
@@ -205,38 +211,83 @@ fn a_port_carries_a_large_answer_to_a_reader_that_falls_behind() {
 /// A client that says it is done sending still hears the answer to what it sent.
 #[test]
 fn a_port_carries_a_half_close_through() {
-    let client = common::client();
+    for client in [common::client(), common::tcp_client()] {
+        common::alpine(&client);
+        let args = SandboxCreateArgs::new(ALPINE).memory_mib(256).port(8002);
+        let sandbox = client.create_sandbox(&args).wait().unwrap();
+        // Counts what it is sent until the client half-closes, then says how much.
+        let serve = SandboxExecArgs {
+            timeout_ms: Some(60_000),
+            ..SandboxExecArgs::new(["sh", "-c", "while true; do nc -l -p 8002 -e wc -c; done"])
+        };
+        sandbox.exec(&serve).wait().unwrap();
+        let forwarder = PortForwarder::open(&sandbox, 8002, PortSide::Sandbox, None)
+            .wait()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let answered = loop {
+            assert!(Instant::now() < deadline, "no answer after a half-close");
+            if let Ok(mut stream) = TcpStream::connect(forwarder.local()) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut answered = String::new();
+                if stream.write_all(b"ping\n").is_ok()
+                    && stream.shutdown(std::net::Shutdown::Write).is_ok()
+                    && stream.read_to_string(&mut answered).is_ok()
+                    && !answered.is_empty()
+                {
+                    break answered;
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        };
+        assert_eq!(answered.trim(), "5");
+        sandbox.remove().wait().unwrap();
+    }
+}
+
+/// The guest finishes its greeting before the client writes anything.
+#[test]
+fn a_forwarded_port_can_still_read_after_it_stops_writing() {
+    let client = common::tcp_client();
     common::alpine(&client);
-    let args = SandboxCreateArgs::new(ALPINE).port(8002);
+    let args = SandboxCreateArgs::new(ALPINE).memory_mib(256).port(8003);
     let sandbox = client.create_sandbox(&args).wait().unwrap();
-    // Counts what it is sent until the client half-closes, then says how much.
     let serve = SandboxExecArgs {
         timeout_ms: Some(60_000),
-        ..SandboxExecArgs::new(["sh", "-c", "while true; do nc -l -p 8002 -e wc -c; done"])
+        ..SandboxExecArgs::new(["sh", "-c", "echo ready | nc -l -p 8003 | wc -c"])
     };
-    sandbox.exec(&serve).wait().unwrap();
-    let url = sandbox.info().ports[0].url.clone().unwrap();
-    let at = url.strip_prefix("http://").unwrap_or(&url).to_owned();
-
+    let job = sandbox.exec(&serve).wait().unwrap();
+    let forwarder = PortForwarder::open(&sandbox, 8003, PortSide::Sandbox, None)
+        .wait()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let answered = loop {
-        assert!(Instant::now() < deadline, "no answer after a half-close");
-        if let Ok(mut stream) = TcpStream::connect(at.as_str()) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut answered = String::new();
-            if stream.write_all(b"ping\n").is_ok()
-                && stream.shutdown(std::net::Shutdown::Write).is_ok()
-                && stream.read_to_string(&mut answered).is_ok()
-                && !answered.is_empty()
-            {
-                break answered;
-            }
+    let mut stream = loop {
+        assert!(Instant::now() < deadline, "no greeting on 8003");
+        let mut stream = TcpStream::connect(forwarder.local()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut greeting = Vec::new();
+        if stream.read_to_end(&mut greeting).is_ok() && !greeting.is_empty() {
+            assert_eq!(greeting, b"ready\n");
+            break stream;
         }
         thread::sleep(Duration::from_millis(200));
     };
-    assert_eq!(answered.trim(), "5");
+    stream.write_all(&vec![7; 65537]).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let lines: Vec<_> = common::entries(job.log(None))
+        .into_iter()
+        .filter_map(|entry| match entry.entry {
+            virtx::SandboxJobEntry::Stdout(line) => Some(line),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines, ["65537"]);
+    assert_eq!(forwarder.last_error(), None);
     sandbox.remove().wait().unwrap();
 }
 

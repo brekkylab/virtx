@@ -808,6 +808,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_published_port_the_guest_refuses_resets_the_host_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut guest = Guest::new(resolved_at(DNS), vec![(8080, listener)]);
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_nonblocking(true).unwrap();
+        guest.until("the guest refuses the connection", |_| {
+            match client.read(&mut [0]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => true,
+                other => panic!("expected a reset, got {other:?}"),
+            }
+        });
+    }
+
     /// A connection to a published port reaches the guest's listener on that port at its
     /// loopback, from the gateway, without a network.
     #[test]

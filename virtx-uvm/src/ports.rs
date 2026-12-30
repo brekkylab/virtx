@@ -1,4 +1,4 @@
-//! The ports endpoints of the protocol, each a WebSocket of the subprotocol `virtx.tcp`: a
+//! The ports endpoints, each carrying one TCP connection over a WebSocket: a
 //! connection to a sandbox's port in its machine at `/sandboxes/{id}/ports/{port}` ([`port`]),
 //! and its port on local taken at `/sandboxes/{id}/client-ports/{port}` ([`client_port`]). A
 //! server routes each to its sandbox with any method: over HTTP/2 a WebSocket opens with an
@@ -13,7 +13,7 @@ use axum::{
         CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code,
         rejection::WebSocketUpgradeRejection,
     },
-    http::{HeaderMap, StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -36,6 +36,7 @@ const CLIENT_PORT_ANSWER: Duration = Duration::from_secs(20);
 
 /// The WebSocket subprotocol a port's TCP, and a port on local's, is carried in.
 const TCP_SUBPROTOCOL: &str = "virtx.tcp";
+const HALF_CLOSE: &str = "virtx.tcp.half-close";
 
 /// How much of a port's TCP one message carries at most.
 const CHUNK: usize = 64 << 10;
@@ -43,40 +44,33 @@ const CHUNK: usize = 64 << 10;
 /// How long to wait for a stalled peer when closing a port.
 const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
-/// The WebSocket of `virtx.tcp` a request to a port, in the sandbox or on local, opens; or what it
+/// The WebSocket a request to a port, in the sandbox or on local, opens; or what it
 /// is answered otherwise: `426` unless it opens a WebSocket, and refused
 /// [`Invalid`](SandboxError::Invalid) unless of the subprotocol.
 fn tcp_websocket(
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-    headers: &HeaderMap,
+    protocols: &[&'static str],
 ) -> Result<Result<WebSocketUpgrade, Response>, SandboxError> {
     let Ok(upgrade) = upgrade else {
         return Ok(Err(StatusCode::UPGRADE_REQUIRED.into_response()));
     };
-    let offered = headers
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|offered| offered.trim() == TCP_SUBPROTOCOL)
-        });
-    if !offered {
+    let upgrade = upgrade.protocols(protocols.iter().copied());
+    if upgrade.selected_protocol().is_none() {
         return Err(SandboxError::Invalid(format!(
-            "a port is reached over the WebSocket subprotocol {TCP_SUBPROTOCOL}"
+            "a port is reached over the WebSocket subprotocol {}",
+            protocols.join(" or ")
         )));
     }
-    Ok(Ok(upgrade.protocols([TCP_SUBPROTOCOL])))
+    Ok(Ok(upgrade))
 }
 
-/// `/sandboxes/{id}/ports/{port}` of `sandbox`, a WebSocket of `virtx.tcp` carrying a TCP
+/// `/sandboxes/{id}/ports/{port}` of `sandbox`, a WebSocket carrying a TCP
 /// connection to the port in its machine: closed at once, saying why, when the port is not
 /// reached, such as while no machine runs. Refused as `tcp_websocket` says, and
 /// [`NotFound`](SandboxError::NotFound) for a port the sandbox was not made with.
 pub fn port(
     sandbox: &Arc<Sandbox>,
     port: u16,
-    headers: &HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, SandboxError> {
     let opened =
@@ -87,14 +81,17 @@ pub fn port(
             sandbox.id()
         )));
     }
-    let upgrade = match tcp_websocket(upgrade, headers)? {
+    let upgrade = match tcp_websocket(upgrade, &[HALF_CLOSE, TCP_SUBPROTOCOL])? {
         Ok(upgrade) => upgrade,
         Err(refused) => return Ok(refused),
     };
+    let halves = upgrade
+        .selected_protocol()
+        .is_some_and(|name| name == HALF_CLOSE);
     let activity = sandbox.activity();
     Ok(upgrade.on_upgrade(move |mut socket| async move {
         match activity.sandbox().connect(port).await {
-            Ok(reached) => carry(socket, reached, false).await,
+            Ok(reached) => carry(socket, reached, halves).await,
             Err(e) => {
                 let frame = CloseFrame {
                     code: close_code::ERROR,
@@ -125,10 +122,9 @@ fn close_reason(said: &str) -> String {
 pub fn client_port(
     sandbox: Arc<Sandbox>,
     port: u16,
-    headers: &HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, SandboxError> {
-    let upgrade = match tcp_websocket(upgrade, headers)? {
+    let upgrade = match tcp_websocket(upgrade, &[TCP_SUBPROTOCOL])? {
         Ok(upgrade) => upgrade,
         Err(refused) => return Ok(refused),
     };

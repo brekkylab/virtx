@@ -52,8 +52,6 @@ impl Error {
 }
 ```
 
-A response with a separate body still matches `Error::Status { status, .. }`. Its `message` is now a `StatusMessage` that displays the same text. Use `.into()` when passing an owned `String` into that field or taking one out.
-
 </TabItem>
 </Tabs>
 

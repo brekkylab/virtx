@@ -240,11 +240,9 @@ unsafe fn take_with<T>(
                 }) => Error::Status {
                     status,
                     code,
-                    message: crate::StatusMessage {
-                        text: message,
-                        body,
-                    },
+                    message,
                     written,
+                    body,
                 },
                 Ok(Failure {
                     message, source, ..

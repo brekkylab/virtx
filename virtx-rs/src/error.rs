@@ -2,51 +2,6 @@ use std::fmt;
 
 use virtx_core::Source;
 
-/// The text of a server refusal. Read its separate response body with [`Error::body`].
-#[derive(Clone, PartialEq, Eq)]
-pub struct StatusMessage {
-    pub(crate) text: String,
-    pub(crate) body: Option<String>,
-}
-
-impl From<String> for StatusMessage {
-    fn from(text: String) -> Self {
-        Self { text, body: None }
-    }
-}
-
-impl From<&str> for StatusMessage {
-    fn from(text: &str) -> Self {
-        text.to_owned().into()
-    }
-}
-
-impl From<StatusMessage> for String {
-    fn from(message: StatusMessage) -> Self {
-        message.text
-    }
-}
-
-impl std::ops::Deref for StatusMessage {
-    type Target = String;
-
-    fn deref(&self) -> &String {
-        &self.text
-    }
-}
-
-impl fmt::Display for StatusMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.text, f)
-    }
-}
-
-impl fmt::Debug for StatusMessage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.text, f)
-    }
-}
-
 /// Why a call, or opening a client, failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -55,13 +10,14 @@ pub enum Error {
     /// The server refused the request with this HTTP status, as the protocol lists them: `404` for
     /// what does not exist, `409` for what is in use or has ended, and the like; with the
     /// protocol's code where the server answered one (`not_found`, `in_use`), the message,
-    /// and `written`, how many bytes of a write to a job's stdin went in, where its process
-    /// closed the stdin under it part-way.
+    /// an optional response body, and `written`, how many bytes of a write to a job's stdin went
+    /// in where its process closed the stdin under it part-way.
     Status {
         status: u16,
         code: Option<String>,
-        message: StatusMessage,
+        message: String,
         written: Option<u64>,
+        body: Option<String>,
     },
     /// The library answered with an error that is not the server refusing the request: where
     /// it failed, and why.
@@ -104,7 +60,7 @@ impl Error {
     /// a proxy's HTML error page. A protocol error has no separate body.
     pub fn body(&self) -> Option<&str> {
         match self {
-            Error::Status { message, .. } => message.body.as_deref(),
+            Error::Status { body, .. } => body.as_deref(),
             _ => None,
         }
     }
@@ -122,8 +78,8 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Status { message, .. } => f.write_str(message),
             Error::Library(message)
+            | Error::Status { message, .. }
             | Error::Call(_, message)
             | Error::Json(message)
             | Error::Argument(message) => f.write_str(message),
@@ -143,6 +99,7 @@ mod tests {
             code: code.map(String::from),
             message: "the job has ended".into(),
             written,
+            body: None,
         }
     }
 

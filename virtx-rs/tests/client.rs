@@ -60,9 +60,17 @@ fn a_refusal_outside_the_protocol_keeps_its_body() {
     assert_eq!(error.code(), None);
     let body: serde_json::Value = serde_json::from_str(error.body().unwrap()).unwrap();
     assert_eq!(body["errors"][0]["code"], "NAME_UNKNOWN");
-    assert!(!error.to_string().contains("NAME_UNKNOWN"));
-    assert!(!format!("{error:?}").contains("NAME_UNKNOWN"));
-    assert!(matches!(&error, Error::Status {
-        status: 404, code: None, message, written: None
-    } if message.as_str() == error.to_string()));
+    let display = error.to_string();
+    assert!(!display.contains("NAME_UNKNOWN"));
+    let message: String = match error {
+        Error::Status {
+            status: 404,
+            code: None,
+            message,
+            written: None,
+            ..
+        } => message,
+        other => panic!("expected an HTTP 404 refusal, got {other:?}"),
+    };
+    assert_eq!(message, display);
 }

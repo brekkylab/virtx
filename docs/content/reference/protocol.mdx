@@ -287,7 +287,7 @@ Its files are reached at [`/volumes/{name}/files/`](#files). After a `PUT` there
 | `DELETE /volumes/{name}` | | `204` |
 
 Without `name` the server picks one, and a name in use is refused with `409`, `exists`.
-`size` is the bytes the volume's files take on the server.
+`size` is the bytes the volume's files take on the server. With a storage backend, both the list and the individual volume report the local size while the server holds the volume for writing and the backend's size otherwise.
 `DELETE` deletes everything in it, and refuses a volume a sandbox mounts with `409`, `in_use`, from the sandbox's `POST` until its `DELETE`.
 
 #### Sources

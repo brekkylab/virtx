@@ -271,7 +271,14 @@ impl Volume {
 
     /// The bytes its files take, links not followed.
     pub fn size(&self) -> u64 {
-        size_of(&self.files())
+        size_of(&self.root, None).unwrap_or_default()
+    }
+
+    /// Refuse an incomplete measurement rather than replacing a backend's
+    /// size with it. Each level holds a directory open during the walk.
+    pub fn measured_size(&self) -> Result<u64> {
+        const MAX_DEPTH: usize = 128;
+        size_of(&self.root, Some(MAX_DEPTH)).map_err(|e| self.failed(e, ""))
     }
 
     pub fn sources(&self) -> &[Source] {
@@ -886,18 +893,43 @@ fn described(meta: &cap_std::fs::Metadata) -> io::Result<Stat> {
 }
 
 /// The bytes the files under `dir` take, links not followed.
-fn size_of(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => size_of(&entry.path()),
-            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.len()),
-            _ => 0,
-        })
-        .sum()
+fn size_of(dir: &Dir, max_depth: Option<usize>) -> io::Result<u64> {
+    use cap_fs_ext::DirExt as _;
+
+    // A guest can nest directories deeper than the server's call stack.
+    let mut stack = vec![(dir.try_clone()?, dir.entries()?)];
+    let mut bytes = 0u64;
+    while let Some((parent, entries)) = stack.last_mut() {
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            continue;
+        };
+        let child = entry.and_then(|entry| {
+            let meta = entry.metadata()?;
+            if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                let child = parent.open_dir_nofollow(entry.file_name())?;
+                let entries = child.entries()?;
+                return Ok(Some((child, entries)));
+            }
+            Ok(None)
+        });
+        match child {
+            Ok(Some(child)) => {
+                if max_depth == Some(stack.len()) {
+                    return Err(io::Error::other("volume directory tree too deep"));
+                }
+                stack.push(child);
+            }
+            Ok(None) => {}
+            // An entry can disappear during a walk. A best-effort count also
+            // skips unreadable entries and continues with their siblings.
+            Err(e) if max_depth.is_none() || e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -998,6 +1030,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_measurement_does_not_report_a_partial_tree() {
+        let scratch = Scratch::new("measure");
+        let volume = scratch.0.create("v").unwrap();
+        let mut path = volume.files();
+        for _ in 0..128 {
+            path.push("a");
+            fs::create_dir(&path).unwrap();
+        }
+        fs::write(path.join("deep"), b"abc").unwrap();
+        fs::write(volume.files().join("sibling"), b"de").unwrap();
+        assert!(volume.measured_size().is_err());
+        assert_eq!(volume.size(), 5);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_link_is_not_followed() {
@@ -1006,6 +1053,7 @@ mod tests {
         std::os::unix::fs::symlink("/", volume.files().join("out")).unwrap();
 
         assert!(volume.read_dir("").await.unwrap().is_empty());
+        assert_eq!(volume.measured_size().unwrap(), 0);
         let refused = volume.read("out/etc/hosts", 0, None).await;
         assert!(
             matches!(&refused, Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound),

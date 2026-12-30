@@ -47,6 +47,7 @@ http-over-x = { workspace = true, features = ["server", "webdav"] }
 # Notion's page ids.
 uuid = { version = "1", features = ["v4", "serde"] }
 # A volume's files, resolved under its root however a guest rearranges the tree under them.
+cap-fs-ext = "3"
 cap-std = "3"
 # The remote stores a volume mounts: HTTP for their APIs, `chrono` for their RFC 3339
 # timestamps (and a job's own), and `unicode-normalization` because macOS looks a name up

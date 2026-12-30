@@ -87,7 +87,7 @@ impl Files {
                 );
                 let taken = match reads {
                     true => backend.bring_up(Stored::Volume(name)).await.map(|()| None),
-                    false => backend.take(Stored::Volume(name)).await.map(Some),
+                    false => self.backing.take_volume(name).await,
                 };
                 match taken {
                     Ok(taken) => taken,

@@ -699,6 +699,7 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
         &backing,
     );
     let sandbox = sandbox.await.unwrap();
+    assert_eq!(backing.writing_volumes(), ["rw"]);
     let disk = format!("{:?}", Stored::Disk(sandbox.id()));
     let tag: Reference = ALPINE.parse().unwrap();
     assert_eq!(
@@ -725,6 +726,7 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
         said.len() >= let_go.len()
     })
     .await;
+    until("volume released", || backing.writing_volumes().is_empty()).await;
     assert_eq!(said, let_go);
 
     // Refused its disk, it does not boot; let, it does.

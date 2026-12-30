@@ -122,7 +122,8 @@ pub trait StorageBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// Every volume kept, in order by name: what `GET /volumes/` answers in place of the
+    /// Every volume kept, in order by name. While held for writing here, its size comes
+    /// from the local files. This is what `GET /volumes/` answers in place of the
     /// volumes here, and `GET /volumes/{name}` finds its volume among. `None`, where the volumes
     /// here are all there are.
     fn volumes(&self) -> BoxFuture<'_, anyhow::Result<Option<Vec<VolumeListOutputItem>>>> {
@@ -183,6 +184,24 @@ pub trait StorageBackend: Send + Sync {
 pub struct Backing {
     backend: Arc<OnceLock<Arc<dyn StorageBackend>>>,
     tags: Arc<TagLocks>,
+    writers: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// A machine and a file request can hold the same volume at once.
+struct Writing {
+    writers: Arc<Mutex<HashMap<String, usize>>>,
+    name: String,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut writers = self.writers.lock().unwrap();
+        let count = writers.get_mut(&self.name).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            writers.remove(&self.name);
+        }
+    }
 }
 
 impl std::fmt::Debug for Backing {
@@ -201,6 +220,33 @@ impl Backing {
     /// The backend, if it has one.
     pub fn get(&self) -> Option<&Arc<dyn StorageBackend>> {
         self.backend.get()
+    }
+
+    /// Take a volume for writing here. Its local files give its size until
+    /// the last writer lets go, when the backend keeps it again.
+    pub async fn take_volume(&self, name: &str) -> Result<Option<Held>, Refusal> {
+        let Some(backend) = self.get() else {
+            return Ok(None);
+        };
+        let held = backend.take(Stored::Volume(name)).await?;
+        let writing = Writing {
+            writers: Arc::clone(&self.writers),
+            name: name.to_owned(),
+        };
+        *self
+            .writers
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_default() += 1;
+        // Fields drop in order. Keep counting the writer while the backend
+        // puts its changes back on release.
+        Ok(Some(Box::new((held, writing))))
+    }
+
+    /// Volumes held for writing here, without idle copies in the cache.
+    pub fn writing_volumes(&self) -> Vec<String> {
+        self.writers.lock().unwrap().keys().cloned().collect()
     }
 
     /// Each of `tags` to change alone, here and where it is kept, until the answer drops:

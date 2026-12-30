@@ -1206,7 +1206,7 @@ impl Sandbox {
             for (volume, readonly) in &self.mounted {
                 match readonly {
                     true => backend.bring_up(Stored::Volume(volume)).await?,
-                    false => holding.push(backend.take(Stored::Volume(volume)).await?),
+                    false => holding.extend(self.backing.take_volume(volume).await?),
                 }
             }
         }

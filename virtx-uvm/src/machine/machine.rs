@@ -31,7 +31,9 @@ const TOLD_TARGET: &str = "virtx_uvm::told";
 /// before it is built.
 pub(super) const RESTORING_TARGET: &str = "virtx_uvm::restoring";
 
-/// How long a machine told to shut down has to, before it is killed.
+/// How long the guest has to write back its dirty pages at shutdown.
+pub(super) const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the machine has to exit once the guest has synced.
 pub(super) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long [`Machine::io`] waits for the guest's answer, from when it is asked, before it
@@ -556,18 +558,37 @@ impl Machine {
         Ok(Paused(process))
     }
 
-    /// Have the guest put what it has written on its disks and end, killing it if it has not
-    /// by `STOP_TIMEOUT`, and answer once its process has ended and let go of what it held,
-    /// so [`recv`](Machine::recv) ends.
+    /// Have the guest sync its disks and end. Wait until the machine has released its
+    /// resources and [`recv`](Machine::recv) ends.
     pub fn stop(&self) {
         let _ = wire::send(&mut *self.ctrlin.lock().unwrap(), &CtrlReq::Shutdown);
         let mut process = self.process.lock().unwrap();
-        let until = Instant::now() + STOP_TIMEOUT;
-        while matches!(process.try_wait(), Ok(None)) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
+        // Allow the machine one last check of its own deadlines before killing a stuck process.
+        let until = Instant::now() + SYNC_TIMEOUT + STOP_TIMEOUT + boot::CHECK_EVERY;
+        let pid = process.id();
+        let status = loop {
+            match process.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    eprintln!(
+                        "killing machine {pid} without a confirmed shutdown, writes may be lost"
+                    );
+                    let _ = process.kill();
+                    let _ = process.wait();
+                    return;
+                }
+            }
+        };
+        match status.code() {
+            Some(boot::SYNC_FAILED) => eprintln!(
+                "machine {pid}: no shutdown sync confirmed within {SYNC_TIMEOUT:?}, writes may be lost"
+            ),
+            Some(boot::REBOOT_FAILED) => eprintln!(
+                "machine {pid}: guest synced but the machine did not exit within {STOP_TIMEOUT:?}"
+            ),
+            _ => {}
         }
-        let _ = process.kill();
-        let _ = process.wait();
     }
 
     /// Kill the machine's process, and answer once it has ended and let go of what it held, so

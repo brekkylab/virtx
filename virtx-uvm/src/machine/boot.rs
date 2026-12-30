@@ -91,7 +91,7 @@ use sha2::{Digest as _, Sha256};
 use super::gpu;
 use super::wire::{self, CtrlReq, CtrlResp, IO_PORT_NAME, PORT_NAME};
 use super::wire::{GuestNetwork, MOUNT_TAG};
-use super::{Error, MachineConfig, Result, STOP_TIMEOUT, net, snapshot};
+use super::{Error, MachineConfig, Result, STOP_TIMEOUT, SYNC_TIMEOUT, net, snapshot};
 use crate::volume::{Remote, Served};
 
 /// The tag the guest kernel mounts as `/`, which libkrun's default kernel cmdline names
@@ -175,6 +175,9 @@ fn prefault_memory() -> bool {
 /// How often the agent is [pinged](CtrlReq::Ping) once it is up.
 const PING_EVERY: Duration = Duration::from_secs(5);
 
+/// How often the machine checks the guest's silence or shutdown deadline.
+pub(super) const CHECK_EVERY: Duration = Duration::from_secs(1);
+
 /// How long past its second the silence check may wake before this process is taken to have
 /// been paused meanwhile ([`Machine::pause`](super::Machine::pause)) rather than slow. It cannot
 /// tell a pause from a stall of the process as long, as on a host loaded enough to leave it
@@ -193,6 +196,41 @@ fn guest_silence() -> Duration {
         Ok(Ok(0)) => Duration::MAX,
         Ok(Ok(seconds)) => Duration::from_secs(seconds).max(2 * PING_EVERY),
         _ => Duration::from_secs(60),
+    }
+}
+
+/// Exit codes the host can read even when nothing is reading `ctrlout`.
+pub(super) const SYNC_FAILED: i32 = 124;
+pub(super) const REBOOT_FAILED: i32 = 125;
+
+/// The deadline the machine watches. During shutdown the agent is inside sync or
+/// reboot and cannot answer pings. A copy's Sync may still be in flight.
+enum Guest {
+    Running(Option<Instant>),
+    Syncing(Instant),
+    Rebooting(Instant),
+}
+
+impl Guest {
+    fn heard(&mut self, message: &CtrlResp, now: Instant) {
+        match self {
+            Self::Running(last) => *last = Some(now),
+            Self::Syncing(_) if matches!(message, CtrlResp::ShutdownSynced) => {
+                *self = Self::Rebooting(now);
+            }
+            _ => {}
+        }
+    }
+
+    fn expired(&self, now: Instant, silence: Duration) -> Option<i32> {
+        match self {
+            Self::Running(Some(last)) if now.duration_since(*last) > silence => Some(1),
+            Self::Syncing(start) if now.duration_since(*start) >= SYNC_TIMEOUT => Some(SYNC_FAILED),
+            Self::Rebooting(start) if now.duration_since(*start) >= STOP_TIMEOUT => {
+                Some(REBOOT_FAILED)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -576,7 +614,7 @@ pub(super) fn boot(
     // The root for the agent to build, then the host's messages on to it, and the agent's back -- `Ready` with where the ports
     // are published, which only this side knows. A host that has closed `ctrlin`, or written
     // something unreadable into it, is gone and will hear nothing more: the guest is shut down
-    // as the host would, killed if it has not ended by `STOP_TIMEOUT`. An agent that has
+    // just as it is on an explicit shutdown. An agent that has
     // stopped, or said something unreadable, takes no more commands, and the machine ends so
     // the host sees it has.
     //
@@ -587,11 +625,14 @@ pub(super) fn boot(
     // nothing can leave a write waiting.
     let mut ctrlin = ctrlin;
     let for_guest = Arc::new(Mutex::new(for_guest));
-    let heard = Arc::new(Mutex::new(restore.is_some().then(Instant::now)));
+    let guest = Arc::new(Mutex::new(Guest::Running(
+        restore.is_some().then(Instant::now),
+    )));
     // The info goes to a restored agent at once, which waits already, and to any other once it
     // says it waits: the clock in it is the host's as the agent takes it.
     std::thread::spawn({
         let for_guest = Arc::clone(&for_guest);
+        let guest = Arc::clone(&guest);
         let restoring = restore.is_some();
         let info = info.clone();
         move || {
@@ -599,15 +640,17 @@ pub(super) fn boot(
                 let _ = wire::send(&mut *for_guest.lock().unwrap(), &now(info));
             }
             while let Ok(Some(message)) = wire::recv::<CtrlReq>(&mut ctrlin) {
+                if matches!(message, CtrlReq::Shutdown) {
+                    break;
+                }
                 let _ = wire::send(&mut *for_guest.lock().unwrap(), &message);
             }
+            *guest.lock().unwrap() = Guest::Syncing(Instant::now());
             let _ = wire::send(&mut *for_guest.lock().unwrap(), &CtrlReq::Shutdown);
-            std::thread::sleep(STOP_TIMEOUT);
-            std::process::exit(1);
         }
     });
     std::thread::spawn({
-        let heard = Arc::clone(&heard);
+        let guest = Arc::clone(&guest);
         let for_info = Arc::clone(&for_guest);
         let info_after = info.clone();
         let rootfs = machine.rootfs.clone();
@@ -673,7 +716,7 @@ pub(super) fn boot(
                 // The guest's memory is said from a thread of the agent's own, which shows
                 // nothing of whether the agent answers.
                 if !matches!(message, CtrlResp::Memory { .. }) {
-                    *heard.lock().unwrap() = Some(Instant::now());
+                    guest.lock().unwrap().heard(&message, Instant::now());
                 }
                 let _ = match message {
                     CtrlResp::Ready(_) => {
@@ -701,7 +744,7 @@ pub(super) fn boot(
                         }
                         send(&CtrlResp::Ready(addresses.clone()))
                     }
-                    CtrlResp::Pong => Ok(()),
+                    CtrlResp::ShutdownSynced | CtrlResp::Pong => Ok(()),
                     CtrlResp::Memory { total, used } => {
                         said.lock().unwrap().said(Instant::now(), total, used);
                         Ok(())
@@ -715,11 +758,11 @@ pub(super) fn boot(
         }
     });
     std::thread::spawn({
-        let heard = Arc::clone(&heard);
+        let guest = Arc::clone(&guest);
         move || {
             loop {
                 std::thread::sleep(PING_EVERY);
-                if heard.lock().unwrap().is_some() {
+                if matches!(*guest.lock().unwrap(), Guest::Running(Some(_))) {
                     let _ = wire::send(&mut *for_guest.lock().unwrap(), &CtrlReq::Ping);
                 }
             }
@@ -732,16 +775,19 @@ pub(super) fn boot(
     std::thread::spawn(move || {
         let mut checked = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(CHECK_EVERY);
             let now = Instant::now();
-            let mut heard = heard.lock().unwrap();
-            if now.duration_since(checked) > PAUSED_PAST {
-                if heard.is_some() {
-                    *heard = Some(now);
+            let mut guest = guest.lock().unwrap();
+            if now.duration_since(checked) > PAUSED_PAST
+                && let Guest::Running(Some(last)) = &mut *guest
+            {
+                *last = now;
+            }
+            if let Some(code) = guest.expired(now, silence) {
+                if matches!(*guest, Guest::Running(_)) {
+                    log::error!("the guest has answered nothing for {silence:?}: it is ended");
                 }
-            } else if heard.is_some_and(|heard| heard.elapsed() > silence) {
-                log::error!("the guest has answered nothing for {silence:?}: it is ended");
-                std::process::exit(1);
+                std::process::exit(code);
             }
             checked = now;
         }
@@ -1000,6 +1046,27 @@ fn env(config: &Config, abin: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_shutdown_sync_starts_the_time_for_reboot() {
+        let start = Instant::now();
+        let mut guest = Guest::Syncing(start);
+        guest.heard(&CtrlResp::Synced, start);
+        let later = start + STOP_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(guest.expired(later, Duration::ZERO), None);
+        assert_eq!(
+            guest.expired(start + SYNC_TIMEOUT, Duration::ZERO),
+            Some(SYNC_FAILED)
+        );
+
+        guest.heard(&CtrlResp::ShutdownSynced, later);
+        guest.heard(&CtrlResp::Pong, later + Duration::from_secs(1));
+        assert_eq!(guest.expired(later, Duration::ZERO), None);
+        assert_eq!(
+            guest.expired(later + STOP_TIMEOUT, Duration::ZERO),
+            Some(REBOOT_FAILED)
+        );
+    }
 
     #[test]
     fn a_working_dir_the_image_left_empty_or_unset_is_the_root_and_a_relative_one_under_it() {

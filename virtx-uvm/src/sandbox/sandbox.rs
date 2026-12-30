@@ -1426,6 +1426,7 @@ impl Sandbox {
                 }
                 CtrlResp::Ready(_)
                 | CtrlResp::Log { .. }
+                | CtrlResp::ShutdownSynced
                 | CtrlResp::Pong
                 | CtrlResp::Memory { .. }
                 | CtrlResp::Waiting => {}

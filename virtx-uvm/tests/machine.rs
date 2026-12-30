@@ -30,6 +30,10 @@ use virtx_core::{
     SandboxState, Step, VolumeMount,
 };
 use virtx_uvm::backend::{Backing, Held, Refusal, Stored, Wanted};
+use virtx_uvm::disks::imago::{
+    self, Storage as _,
+    io_buffers::{IoVector, IoVectorMut},
+};
 use virtx_uvm::disks::{Disks, DynStorage, Held as DiskHeld, MachineDisk, set_disks};
 use virtx_uvm::outward::{self, Outward};
 use virtx_uvm::runs::{self, Ran};
@@ -275,15 +279,75 @@ struct Opened(PathBuf);
 
 impl MachineDisk for Opened {
     fn storage(&self) -> Box<dyn DynStorage> {
-        use virtx_uvm::disks::imago::{self, Storage as _};
         let options = imago::StorageOpenOptions::new()
             .write(true)
             .filename(&self.0);
-        Box::new(imago::file::File::open(options).unwrap())
+        let file = imago::file::File::open(options).unwrap();
+        let home = self.0.parent().unwrap().parent().unwrap();
+        if home.join("slow-flush").exists() {
+            return Box::new(SlowFlush(file, home.to_owned()));
+        }
+        Box::new(file)
     }
 
     fn booted(&self) {
         std::fs::write(mark(&self.0, "booted"), "").unwrap();
+    }
+}
+
+/// A real disk whose next flush, once asked, takes longer than the machine's exit timeout.
+#[derive(Debug)]
+struct SlowFlush(imago::file::File, PathBuf);
+
+impl std::fmt::Display for SlowFlush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl imago::Storage for SlowFlush {
+    fn size(&self) -> std::io::Result<u64> {
+        self.0.size()
+    }
+
+    fn mem_align(&self) -> usize {
+        self.0.mem_align()
+    }
+
+    fn req_align(&self) -> usize {
+        self.0.req_align()
+    }
+
+    unsafe fn pure_readv(&self, buf: IoVectorMut<'_>, offset: u64) -> std::io::Result<()> {
+        // SAFETY: the same buffer and offset, with the file's alignment.
+        unsafe { self.0.pure_readv(buf, offset) }
+    }
+
+    unsafe fn pure_writev(&self, buf: IoVector<'_>, offset: u64) -> std::io::Result<()> {
+        // SAFETY: as for pure_readv.
+        unsafe { self.0.pure_writev(buf, offset) }
+    }
+
+    unsafe fn invalidate_cache(&self) -> std::io::Result<()> {
+        // SAFETY: the caller guarantees the file's on-disk state is consistent.
+        unsafe { self.0.invalidate_cache() }
+    }
+
+    fn get_storage_helper(&self) -> &imago::storage::drivers::CommonStorageHelper {
+        self.0.get_storage_helper()
+    }
+
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        if std::fs::remove_file(self.1.join("delay")).is_ok() {
+            std::thread::sleep(Duration::from_secs(12));
+            self.0.sync()?;
+            return std::fs::write(self.1.join("flushed"), "");
+        }
+        self.0.sync()
     }
 }
 
@@ -1718,6 +1782,25 @@ async fn a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file(home: Home
     close(Arc::clone(&sandbox)).await;
     let refused = sandbox.sync().await;
     assert!(matches!(refused, Err(SandboxError::Ended)), "{refused:?}");
+}
+
+async fn a_park_waits_for_a_slow_disk_before_ending_the_machine(home: Home) {
+    std::fs::write(home.root.join("slow-flush"), "").unwrap();
+    let sandbox = home.sandbox(&small(), None).await;
+    let write = ["sh", "-c", "echo kept > /root/kept"];
+    assert_eq!(run(&sandbox, &write, None).await.unwrap().1, 0);
+    std::fs::write(home.root.join("delay"), "").unwrap();
+    tokio::time::timeout(HANG, sandbox.park())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(home.root.join("flushed").exists());
+    let read = ["cat", "/root/kept"];
+    assert_eq!(
+        run(&sandbox, &read, None).await.unwrap(),
+        (vec!["kept".to_owned()], 0)
+    );
+    close(sandbox).await;
 }
 
 /// A sandbox closed while its guest syncs hears the guest say it synced, and is closed once it
@@ -4603,6 +4686,7 @@ fn main() -> ExitCode {
         a_sandbox_answers_where_its_machine_is_and_how_it_was_made,
         a_sandbox_s_disk_is_the_embedder_s_served_while_its_machine_runs,
         a_sandbox_synced_has_what_its_guest_wrote_in_its_disk_s_file,
+        a_park_waits_for_a_slow_disk_before_ending_the_machine,
         a_sandbox_closed_while_it_syncs_hears_its_guest_sync,
         a_sandbox_s_disk_copied_as_it_writes_or_parked_is_whole_with_what_was_written,
         a_machine_paused_past_the_silence_bound_runs_on,

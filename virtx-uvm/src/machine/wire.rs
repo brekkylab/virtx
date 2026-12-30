@@ -121,8 +121,8 @@ pub enum CtrlReq {
     /// Linux numbers it, which is not every host's: `SIGUSR1` is 10 there and 30 on macOS. Not
     /// answered: what the process does with it, its [`Exited`](CtrlResp::Exited) says.
     Signal { id: u32, signal: i32 },
-    /// Put what the guest has written on its disks, and end the machine. Not answered: its
-    /// process ends.
+    /// Put what the guest has written on its disks, answer [`ShutdownSynced`](CtrlResp::ShutdownSynced)
+    /// and end the machine.
     Shutdown,
     /// Write `data` to the stdin of the process `id`, one [`Exec`](CtrlReq::Exec) started with
     /// it, closed after if `eof`. Answered with a [`Written`](CtrlResp::Written) carrying `seq`
@@ -176,6 +176,8 @@ pub enum CtrlResp {
     },
     /// What the guest had written is on its disks, as the last [`Sync`](CtrlReq::Sync) asked.
     Synced,
+    /// The shutdown sync is done. Only the machine's process hears this, before the reboot.
+    ShutdownSynced,
     /// A record of the machine process's `log`: whatever any Rust code in it -- libkrun, or
     /// this crate -- logs through the `log` facade, which `boot` points at `ctrlout`, under the
     /// `target` it was logged under, empty in a record that carries none. Among it are the

@@ -1,52 +1,38 @@
-//! The token service a registry names for anonymous pulls. A credentialed read or any write
-//! uses the ordinary client, never a trust decision learned during an anonymous pull.
+//! A registry can name an HTTPS token service on another host. Each registry
+//! gets its own client, using the same transport policy for reads, writes and tokens.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use http::header::WWW_AUTHENTICATE;
 use http_auth::parser::ChallengeParser;
-use oci_client::secrets::RegistryAuth;
 use oci_client::transport::{self, Body, EffectiveUrl, NoRedirect, Transport};
 use oci_client::{Client, client::ClientConfig};
 use reqwest::Url;
 use tokio::sync::OnceCell;
 use tower::ServiceExt;
 
-use super::{Reference, execute};
-use crate::public_addresses::PublicAddresses;
-
-pub(super) enum Issuers {
-    Direct,
-    Proxied(Option<Transport>),
-}
+use super::Reference;
 
 pub(super) struct RegistryClients {
-    pub(super) default: Client,
+    default: Client,
     transport: Transport,
-    issuers: Issuers,
-    anonymous: Mutex<HashMap<String, Arc<OnceCell<Client>>>>,
+    registries: Mutex<HashMap<String, Arc<OnceCell<Client>>>>,
 }
 
 impl RegistryClients {
-    pub(super) fn new(transport: Transport, issuers: Issuers) -> Self {
+    pub(super) fn new(transport: Transport) -> Self {
         Self {
             default: Client::new_with_transport(ClientConfig::default(), transport.clone()),
             transport,
-            issuers,
-            anonymous: Mutex::default(),
+            registries: Mutex::default(),
         }
     }
 
-    pub(super) async fn reader(&self, reference: &Reference, auth: &RegistryAuth) -> Client {
-        if !matches!(auth, RegistryAuth::Anonymous)
-            || matches!(self.issuers, Issuers::Proxied(None))
-        {
-            return self.default.clone();
-        }
+    pub(super) async fn for_registry(&self, reference: &Reference) -> Client {
         let registry = reference.resolve_registry();
         let cell = self
-            .anonymous
+            .registries
             .lock()
             .unwrap()
             .entry(registry.to_owned())
@@ -72,53 +58,19 @@ impl RegistryClients {
             .oneshot(request)
             .await
             .map_err(|_| ())?;
+        // A temporary refusal says nothing about the registry's token service.
+        if response.status().is_server_error() || response.status() == 429 {
+            return Err(());
+        }
         let Some(issuer) = token_origin(&url, &response) else {
             return Ok(self.default.clone());
         };
-        // A private-registry exception belongs to that registry, not to issuers that an
-        // unrelated one might name. This route either goes through a public-only policy
-        // proxy, or connects only to public addresses that have already been checked.
-        let tokens = match &self.issuers {
-            Issuers::Proxied(Some(tokens)) => tokens.clone(),
-            Issuers::Proxied(None) => return Err(()),
-            Issuers::Direct => {
-                let http = public_issuer(&issuer).await.ok_or(())?;
-                Transport::new(tower::service_fn(move |request| {
-                    execute(http.clone(), request, true)
-                }))
-            }
-        };
-        let origin = issuer.origin();
-        let ordinary = self.transport.clone();
-        let transport = Transport::new(tower::service_fn(move |request: transport::Request| {
-            let discovered_token = request.extensions().get::<NoRedirect>().is_some()
-                && Url::parse(&request.uri().to_string()).is_ok_and(|url| url.origin() == origin);
-            let transport = if discovered_token { &tokens } else { &ordinary };
-            transport.clone().oneshot(request)
-        }));
         let mut config = ClientConfig::default();
         config
             .trusted_token_origins
             .insert(registry.to_owned(), vec![issuer]);
-        Ok(Client::new_with_transport(config, transport))
+        Ok(Client::new_with_transport(config, self.transport.clone()))
     }
-}
-
-async fn public_issuer(issuer: &Url) -> Option<reqwest::Client> {
-    let host = issuer.host_str()?;
-    let addresses = PublicAddresses::default()
-        .resolve(host, issuer.port_or_known_default()?)
-        .await
-        .ok()?;
-    if addresses.is_empty() {
-        return None;
-    }
-    reqwest::Client::builder()
-        .user_agent(ClientConfig::default().user_agent)
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &addresses)
-        .build()
-        .ok()
 }
 
 /// Trust an origin, not a redirect or an arbitrary URI in a header. The exchange itself
@@ -166,6 +118,7 @@ mod tests {
     use super::*;
     use oci_client::RegistryOperation;
     use oci_client::errors::OciDistributionError;
+    use oci_client::secrets::RegistryAuth;
 
     fn challenge(url: &str, status: u16, realm: &str) -> transport::Response {
         http::Response::builder()
@@ -219,14 +172,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unproxied_discovered_issuer_must_resolve_to_public_addresses() {
-        for host in ["127.0.0.1", "[::1]", "localhost"] {
-            assert!(
-                public_issuer(&Url::parse(&format!("https://{host}/")).unwrap())
-                    .await
-                    .is_none(),
-                "{host}"
-            );
+    async fn a_temporary_refusal_does_not_decide_the_issuer() {
+        for status in [429, 503] {
+            let service = tower::service_fn(move |req: transport::Request| async move {
+                Ok::<_, transport::BoxError>(challenge(
+                    &req.uri().to_string(),
+                    status,
+                    "https://login.example/token",
+                ))
+            });
+            let clients = RegistryClients::new(Transport::new(service));
+            assert!(clients.discover("registry.example").await.is_err());
         }
     }
 
@@ -266,25 +222,10 @@ mod tests {
                     }
                 }
             });
-            // A mock policy proxy; no external requests are made.
-            let registry_service = service.clone();
-            let ordinary = Transport::new(tower::service_fn(move |request: transport::Request| {
-                assert_ne!(
-                    request.uri().authority().unwrap().as_str(),
-                    issuer,
-                    "a discovered token must not use the ordinary proxy"
-                );
-                registry_service.clone().oneshot(request)
-            }));
-            let tokens = Transport::new(tower::service_fn(move |request: transport::Request| {
-                assert_eq!(request.uri().authority().unwrap().as_str(), issuer);
-                service.clone().oneshot(request)
-            }));
-            let confined = RegistryClients::new(ordinary.clone(), Issuers::Proxied(None));
-            let clients = RegistryClients::new(ordinary, Issuers::Proxied(Some(tokens)));
+            let clients = RegistryClients::new(Transport::new(service));
             let reference =
                 Reference::with_tag(registry.into(), "sample/image".into(), "latest".into());
-            let reader = clients.reader(&reference, &RegistryAuth::Anonymous).await;
+            let reader = clients.for_registry(&reference).await;
             assert_eq!(
                 reader
                     .auth(
@@ -319,38 +260,78 @@ mod tests {
                     .await,
                 Err(OciDistributionError::UntrustedTokenRealm { .. })
             ));
-
-            // A custom proxy that does not supply a confined route gets no new trust.
-            let unconfigured = confined.reader(&reference, &RegistryAuth::Anonymous).await;
-            assert!(matches!(
-                unconfigured
-                    .auth(
-                        &reference,
-                        &RegistryAuth::Anonymous,
-                        RegistryOperation::Pull
-                    )
-                    .await,
-                Err(OciDistributionError::UntrustedTokenRealm { .. })
-            ));
-
-            let auth = RegistryAuth::Basic("sample".into(), "unused".into());
-            let credentialed = clients.reader(&reference, &auth).await;
-            assert!(matches!(
-                credentialed
-                    .auth(&reference, &auth, RegistryOperation::Pull)
-                    .await,
-                Err(OciDistributionError::UntrustedTokenRealm { .. })
-            ));
-            assert_eq!(
-                calls
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(h, _)| h == issuer)
-                    .count(),
-                1
-            );
         }
+    }
+
+    fn private_registry() -> (tempfile::TempDir, super::super::RegistryClient, Reference) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::super::Store::new(dir.path()).unwrap();
+        let mut registry = super::super::RegistryClient::new(store, None);
+        registry.auth = RegistryAuth::Basic("user".into(), "password".into());
+        let transport = Transport::new(tower::service_fn(|req: transport::Request| async move {
+            let uri = req.uri();
+            let auth = req.headers().get(http::header::AUTHORIZATION);
+            let response = http::Response::builder().extension(EffectiveUrl(uri.clone()));
+            let reply = match (uri.authority().unwrap().as_str(), uri.path()) {
+                ("registry.example", "/v2/") => {
+                    assert!(auth.is_none());
+                    challenge(&uri.to_string(), 401, "https://login.example/token")
+                }
+                ("login.example", "/token") => {
+                    assert!(req.extensions().get::<NoRedirect>().is_some());
+                    assert_eq!(auth.unwrap(), "Basic dXNlcjpwYXNzd29yZA==");
+                    response
+                        .body(Body::from(r#"{"token":"sample-token"}"#))
+                        .unwrap()
+                }
+                ("registry.example", "/v2/team/app/manifests/latest") if auth.is_none() => {
+                    challenge(&uri.to_string(), 401, "https://login.example/token")
+                }
+                ("registry.example", "/v2/team/app/manifests/latest") => {
+                    assert_eq!(auth.unwrap(), "Bearer sample-token");
+                    if req.method() == http::Method::PUT {
+                        response
+                            .status(201)
+                            .header(http::header::LOCATION, uri.to_string())
+                            .body(Body::empty())
+                            .unwrap()
+                    } else {
+                        assert_eq!(req.method(), http::Method::GET);
+                        response.body(Body::from(MANIFEST)).unwrap()
+                    }
+                }
+                _ => panic!("unexpected request to {uri}"),
+            };
+            Ok::<_, transport::BoxError>(reply)
+        }));
+        registry.client = RegistryClients::new(transport);
+        (
+            dir,
+            registry,
+            "registry.example/team/app:latest".parse().unwrap(),
+        )
+    }
+
+    const MANIFEST: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":2},"layers":[]}"#;
+
+    #[tokio::test]
+    async fn a_pull_with_credentials_uses_the_registry_s_token_service() {
+        let (_dir, registry, reference) = private_registry();
+        let (_, body, _) = registry.pull_manifest(&reference).await.unwrap();
+        assert_eq!(body, MANIFEST.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_push_with_credentials_uses_the_registry_s_token_service() {
+        let (_dir, registry, reference) = private_registry();
+        registry
+            .push_manifest(
+                &reference,
+                MANIFEST.as_bytes().to_vec(),
+                &oci_spec::image::MediaType::ImageManifest,
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -377,8 +358,8 @@ mod tests {
                 Ok::<_, transport::BoxError>(response)
             },
         ));
-        let reader = RegistryClients::new(transport.clone(), Issuers::Proxied(Some(transport)))
-            .reader(&reference, &RegistryAuth::Anonymous)
+        let reader = RegistryClients::new(transport)
+            .for_registry(&reference)
             .await;
         assert!(matches!(
             reader

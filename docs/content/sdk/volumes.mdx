@@ -200,7 +200,9 @@ A call that fails raises a [`VirtxError`](/docs/sdk/errors/) in Python, throws o
 | `400`, `invalid`, `… would be inside or over the source at …` | `add_source` | A source inside or over another one, or at the volume's root. Add each source in its own subdirectory. |
 | `400`, `invalid`, `making the source's store: …` | `add_source` | The store couldn't be made from what was given, such as malformed credentials. `add_source` doesn't contact the store, so a wrong key isn't caught here: it fails later, when something in the source is read. |
 | `403` | `remove_file`, `rename_file`, `copy_file` | The path is or holds a source, or a copy lands on one. `remove_source` it first. |
+| `400`, `invalid`, `… none is at or under /proc, /sys or /dev` | `create_sandbox` with `volumes` | A named or anonymous volume would hide a system path. Choose a path outside these directories. |
 | `400`, `invalid`, `… another volume is there` | `create_sandbox` with `volumes` | Two volumes are mounted at one path. Give each its own path. |
+| `400`, `invalid`, `… would hide an earlier volume: mount the parent first` | `create_sandbox` with `volumes` | A volume is listed after one mounted below its path. List the parent first. |
 | `409`, `in_use` | `remove` | A sandbox still mounts the volume. Remove that sandbox first. |
 
 Any call can also fail with `401`, `unauthorized` or `403`, `forbidden` (see [Client](/docs/sdk/client/#errors)), or with `source` `transport` when the connection drops. The client retries `503`, `capacity` and a `429`, `quota` for the request rate by itself for up to 30 seconds: see [Retries](/docs/sdk/errors/#retries).

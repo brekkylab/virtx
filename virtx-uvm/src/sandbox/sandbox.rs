@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
@@ -310,29 +310,37 @@ impl Sandbox {
                 spec.port
             )));
         }
-        let mut at = HashSet::new();
+        let mut at = BTreeSet::<String>::new();
         for volume in &args.volumes {
-            let anonymous = volume.volume.is_none();
             let why = match crate::mount_point(&volume.path) {
                 Err(why) => why,
-                Ok(_) if anonymous && volume.readonly => {
+                Ok(_) if volume.volume.is_none() && volume.readonly => {
                     "it starts empty, and read-only nothing could write to it"
                 }
-                // Where the agent mounts the kernel's own filesystems, which are no place of
-                // the sandbox's disk.
+                // A volume here would hide the guest's own filesystems.
                 Ok(path)
-                    if anonymous
-                        && ["/proc", "/sys", "/dev"].iter().any(|kernel| {
-                            path.strip_prefix(kernel)
-                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                        }) =>
+                    if ["/proc", "/sys", "/dev"].iter().any(|kernel| {
+                        path.strip_prefix(kernel)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    }) =>
                 {
                     "none is at or under /proc, /sys or /dev"
                 }
-                Ok(path) => match at.insert(path) {
-                    false => "another volume is there",
-                    true => continue,
-                },
+                Ok(mut path) => {
+                    // With a trailing slash, /data/ sorts just before its children and
+                    // cannot match /database/. Only the first path at or after it matters.
+                    path.push('/');
+                    match at.range(path.clone()..).next() {
+                        Some(other) if other == &path => "another volume is there",
+                        Some(other) if other.starts_with(&path) => {
+                            "would hide an earlier volume: mount the parent first"
+                        }
+                        _ => {
+                            at.insert(path);
+                            continue;
+                        }
+                    }
+                }
             };
             return Err(Error::Invalid(format!(
                 "volumes: {} at {}: {why}",

@@ -91,8 +91,9 @@ sandbox.exec(&SandboxExecArgs::new(["cat", "/data/config.json"])).complete(true)
 </TabItem>
 </Tabs>
 
+Choose a mount path outside `/proc`, `/sys` and `/dev`, which the guest uses for its own filesystems.
 Set `readonly` to mount it read-only: `VolumeMount("/data", volume, readonly=True)` in Python, `{ path: '/data', volume, readonly: true }` in Node.js, or `VolumeMount::new("/data").volume(volume.name()).readonly()` in Rust.
-A sandbox can mount several volumes. They are mounted in the order you list them, so a later volume can be mounted inside an earlier one. Two volumes at the same path are rejected.
+A sandbox can mount several volumes. They are mounted in the order you list them, so a later volume can be mounted inside an earlier one. Two volumes at the same path are rejected, and so is a volume listed after one mounted below its path.
 
 If the image's working directory is under a volume's path and the volume doesn't have it, the sandbox makes that directory in the volume as its VM boots. The volume keeps it, empty, even though no command wrote it. On a read-only mount the directory can't be made, and commands run in `/` instead.
 
@@ -230,59 +231,71 @@ A sandbox can mount named and anonymous volumes together, in the order you list 
 
    **Fix:** Give each its own path.
 
-4. **`409`, `exists`, `a source is at … already`**
+4. **`400`, `invalid`, `… would hide an earlier volume: mount the parent first`**
+
+   **Cause:** A volume is listed after one mounted below its path, such as `/data` after `/data/x`.
+
+   **Fix:** List the parent first.
+
+5. **`409`, `exists`, `a source is at … already`**
 
    **Cause:** A source is already at that path.
 
    **Fix:** `remove_source` it first, or use another path.
 
-5. **`400`, `invalid`, `… would be inside or over the source at …`**
+6. **`400`, `invalid`, `… would be inside or over the source at …`**
 
    **Cause:** A source inside or over another one, or at the volume's root.
 
    **Fix:** Add each source in its own subdirectory.
 
-6. **`400`, `invalid`, `… is or holds the source at …; remove it first`**
+7. **`400`, `invalid`, `… is or holds the source at …; remove it first`**
 
    **Cause:** A remove or rename of a path that holds a source.
 
    **Fix:** `remove_source` it first.
 
-7. **`409`, `in_use`, `volume … is mounted by a machine or being removed`**
+8. **`409`, `in_use`, `volume … is mounted by a machine or being removed`**
 
    **Cause:** A sandbox still mounts the volume.
 
    **Fix:** Remove that sandbox first.
 
-8. **`400`, `invalid`, `making the source's store: …`**
+9. **`400`, `invalid`, `making the source's store: …`**
 
    **Cause:** The store refused the credentials, or they are malformed.
 
    **Fix:** Check the API key or refresh token, and for Google Drive the `drive.readonly` scope.
 
-9. **`400`, `invalid`, `… an anonymous volume at …`**
+10. **`400`, `invalid`, `… an anonymous volume at …`**
 
-   **Cause:** An anonymous volume that is `readonly`, or whose path is at or under `/proc`, `/sys` or `/dev`.
+    **Cause:** An anonymous volume that is `readonly`, or whose path is at or under `/proc`, `/sys` or `/dev`.
 
-   **Fix:** Leave `readonly` out, and give it a path on the sandbox's own filesystem.
+    **Fix:** Leave `readonly` out, and give it a path on the sandbox's own filesystem.
 
-10. **`boot_failed`, `… an anonymous volume at …`**
+11. **`boot_failed`, `… an anonymous volume at …`**
 
     **Cause:** The volume could not be mounted at its path as the sandbox was made: the image has a file there, or the path is inside a read-only volume that has no directory for it.
 
     **Fix:** Give it a path that is a directory, or that nothing is at yet.
 
-11. **`boot_failed`, `… a named volume at …`**
+12. **`boot_failed`, `… a named volume at …`**
 
     **Cause:** On the sandbox's first boot, the guest could not create the named volume's mount directory. The message gives the path and the filesystem error.
 
     **Fix:** Check that each component of the path can be a directory and that there is room to create it. Correct the image or choose a different mount path, then create the sandbox again.
 
-12. **A named volume is missing after the sandbox starts again**
+13. **A named volume is missing after the sandbox starts again**
 
     **Cause:** If the guest cannot create the mount directory on a later boot, it starts without that volume. Run `dmesg` in the guest and look for `a named volume at …; booting without it` to see the path and the error.
 
     **Fix:** Correct the reported problem, for example by moving a file out of the way or freeing disk space. The volume is mounted the next time the sandbox's VM boots: on the first command after the server has stopped the VM, which it does when nothing has used the sandbox for a while ([`VIRTX_PARK_AFTER_MS`](/docs/sdk/environment-variables/), five minutes by default). Files written at the volume's path while it is absent are **not** in the volume. If you need those files, move them elsewhere before then: mounting the volume hides them.
+
+14. **`400`, `invalid`, `… none is at or under /proc, /sys or /dev`**
+
+    **Cause:** A named volume would hide part of the guest's own filesystems, even if mounted read-only.
+
+    **Fix:** Choose a path outside these directories, such as `/data`.
 
 ## Next
 

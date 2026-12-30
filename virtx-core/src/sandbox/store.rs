@@ -201,7 +201,7 @@ pub struct SandboxCreateArgs {
     pub gpu_memory_mib: Option<u32>,
 
     /// The volumes mounted into it, named and anonymous, in order, so a later path may be inside
-    /// an earlier one. Two at one path are refused.
+    /// an earlier one. A later mount at or above an earlier one is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeMount>,
 
@@ -610,8 +610,7 @@ impl<'de> Deserialize<'de> for PortSpec {
 /// one. Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeMount {
-    /// Where it appears to processes: absolute. An anonymous volume's is refused at or under
-    /// `/proc`, `/sys` and `/dev`.
+    /// An absolute path in the sandbox, outside `/proc`, `/sys` and `/dev`.
     pub path: String,
 
     /// Which volume, by name. Without one it is an anonymous volume: a directory of the

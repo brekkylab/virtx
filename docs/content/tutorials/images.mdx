@@ -97,13 +97,13 @@ A build, like a pull or a push, is a [job](/docs/tutorials/running-commands/#fol
 
 A tag is a `name:tag` that points at an image.
 
-- `tag_image` points a new tag at an image, given by a tag or by `name@algorithm:hex`.
+- `tag_image` points a new tag at an image, given by a tag or by `name@algorithm:hex`. If the new tag already points at another image, it moves.
 - `untag_image` removes a tag and keeps the image.
 - `list_image` lists every tag and the digest it points at.
 - `remove_image` removes the image a reference names, and every tag on it under that name.
 
-While a sandbox or a build uses an image, removing the image or moving or deleting its last tag fails with `409`. A pull or build that would move that tag fails as a job. In either case the tag stays where it was.
-To update `jq:latest` while a sandbox uses it, first give the current image another tag, such as `jq:1.7`.
+While a sandbox or a build uses an image, removing the image or its last tag fails with `409`, and no tags change.
+Moving its last tag to a new image still works: the server gives the old image a generated tag such as `app:sha256-0123456789ab`, the first 12 hex digits of its digest, using a longer name if that is taken. A prune removes the generated tag once no sandbox (parked or running) or build uses the old image. Giving the image that tag explicitly keeps it as an ordinary tag.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -274,7 +274,7 @@ The archive uses the standard OCI image layout, so other tools that support that
 
 ## Prune the registry
 
-Rebuilding or untagging a tag leaves the old image on the server. `prune_image` deletes every image that no tag points at and no sandbox uses, along with the layers only those images used. It returns the deleted images and the number of bytes freed. Images less than an hour old are kept, so an image a build or upload just wrote isn't deleted before it is tagged.
+Rebuilding or untagging a tag leaves the old image on the server. `prune_image` deletes every image that no tag points at and no sandbox uses, along with the layers only those images used. It returns the deleted images and the number of bytes freed. Generated tags of images no sandbox or build uses go first, so the images they named can go in the same prune. Images less than an hour old are kept, so an image a build or upload just wrote isn't deleted before it is tagged.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -323,7 +323,7 @@ From a shell, `virtx image prune` does the same. `virtx-server-tcp` also prunes 
 
    **Cause:** The image, or its last tag, is used by a sandbox or a build.
 
-   **Fix:** To move the tag, give the image another tag first. To remove the image, remove the sandbox or let the build finish.
+   **Fix:** Remove the sandbox, or let the build finish, then try again.
 
 4. **`Dockerfile:N: … is not one of FROM, RUN, ENV, WORKDIR and COPY`**
 

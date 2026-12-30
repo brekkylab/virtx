@@ -788,7 +788,7 @@ export class Client {
   getImageJob(id: string): Promise<ImageJob>
   /** Every tag on the server's images, as `name:tag`, with the digest it points at. */
   listImage(): Promise<ImageListOutputItem[]>
-  /** Point the tag `target` (`name:tag`) at the image `source` names (`name:tag` or `name@algorithm:hex`). Moving the last tag of an image a sandbox or a build uses is refused with `409`. */
+  /** Point the tag `target` (`name:tag`) at the image `source` names (`name:tag` or `name@algorithm:hex`), moving it if it is in use. */
   tagImage(source: string, target: string): Promise<void>
   /** Remove the tag `reference` (`name:tag`), leaving the image it points at. The last tag of an image a sandbox or a build uses is refused `409`, and kept. */
   untagImage(reference: string): Promise<void>

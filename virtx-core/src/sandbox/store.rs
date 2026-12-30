@@ -201,7 +201,7 @@ pub struct SandboxCreateArgs {
     pub gpu_memory_mib: Option<u32>,
 
     /// The volumes mounted into it, named and anonymous, in order, so a later path may be inside
-    /// an earlier one. Two at one path are refused.
+    /// an earlier one. A later mount at or above an earlier one is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VolumeMount>,
 

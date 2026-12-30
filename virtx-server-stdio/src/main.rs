@@ -787,6 +787,15 @@ mod tests {
                 vec![anonymous("/scratch", false), anonymous("//scratch/", false)],
                 "another volume is there",
             ),
+            (vec![at("/data/x"), at("/data")], "would hide"),
+            (
+                vec![
+                    anonymous("//data/x//y/", false),
+                    at("/data-old"),
+                    at("/data/"),
+                ],
+                "would hide",
+            ),
         ] {
             let spelled: Vec<_> = volumes.iter().map(|v| v.path.clone()).collect();
             let mut args = SandboxCreateArgs::new("nothing:here");
@@ -796,12 +805,20 @@ mod tests {
                 other => panic!("{spelled:?}: expected a refusal, got {other:?}"),
             }
         }
-        // Past the check of its volumes, which looks for no volume of an anonymous one's and
-        // takes a path that only begins as the kernel's own do: refused its image alone.
+        // Only the image is missing. /devices is outside /dev, /database is outside /data,
+        // and /data comes before its child /data/x.
         let mut args = SandboxCreateArgs::new("nothing:here");
-        args.volumes = ["/scratch", "/devices", "/sysroot", "/process"]
-            .map(|path| anonymous(path, false))
-            .into();
+        args.volumes = [
+            "/scratch",
+            "/devices",
+            "/sysroot",
+            "/process",
+            "/database",
+            "/data",
+            "/data/x",
+        ]
+        .map(|path| anonymous(path, false))
+        .into();
         assert_eq!(refused(args).await, 404);
         for name in ["nope", "skills", "../virtx-stdio"] {
             assert_eq!(refused(here().abin(name)).await, 400, "{name}");

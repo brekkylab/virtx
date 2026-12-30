@@ -102,6 +102,54 @@ fn a_port_reaches_what_listens_on_it_until_the_sandbox_goes() {
     assert!(gone, "its listener outlived it");
 }
 
+/// The guest writes more than fits in the connection before it reads the upload.
+/// The client drains that answer while it is still sending.
+#[test]
+fn a_forwarded_port_carries_both_directions_when_a_write_blocks() {
+    let client = common::tcp_client();
+    common::alpine(&client);
+    let sandbox = client
+        .create_sandbox(&SandboxCreateArgs::new(ALPINE).port(8000))
+        .wait()
+        .unwrap();
+    let serve = SandboxExecArgs::new([
+        "sh",
+        "-c",
+        "nc -l -p 8000 -e sh -c 'printf +; dd bs=1 count=1 >/dev/null 2>/dev/null; \
+         head -c 16777216 /dev/zero; head -c 16777216'",
+    ]);
+    sandbox.exec(&serve).wait().unwrap();
+    let forward = PortForwarder::open(&sandbox, 8000, PortSide::Sandbox, None)
+        .wait()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut stream = loop {
+        assert!(Instant::now() < deadline, "nothing answered on 8000");
+        let mut stream = TcpStream::connect(forward.local()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let mut ready = [0];
+        if stream.read_exact(&mut ready).is_ok() && ready == *b"+" {
+            break stream;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || writer.write_all(&vec![1; (16 << 20) + 1]).unwrap());
+        let mut bytes = vec![0; 16 << 20];
+        for expected in [0, 1] {
+            stream.read_exact(&mut bytes).unwrap();
+            assert!(bytes.iter().all(|&byte| byte == expected));
+        }
+    });
+    sandbox.remove().wait().unwrap();
+}
+
 /// A large answer reaches a reader that stops reading for a while, without holding up another
 /// port meanwhile; and the sandbox reaches its own published port, as any program in it would.
 #[test]

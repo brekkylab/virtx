@@ -33,7 +33,7 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 bytes = "1"
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 tokio-util = { version = "0.7", features = ["io"] }
 form_urlencoded = "1"
 # The files endpoints, each request answered as an axum response for whichever server mounts

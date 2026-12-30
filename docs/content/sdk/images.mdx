@@ -174,7 +174,7 @@ pub fn list_image(&self) -> Call<Vec<ImageListOutputItem>>
 
 ## `tag_image`
 
-Points the tag `target` at the image `source` names, moving it if it is in use.
+Points the tag `target` at the image `source` names, moving it if it is in use. The server retains a [generated tag](/docs/tutorials/images/#tagging) if moving the last tag would leave a sandbox's or build's image without a name.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">

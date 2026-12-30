@@ -221,7 +221,7 @@ pub fn keep_pruned(access: Arc<Access>) {
             every.tick().await;
             for home in access.homes() {
                 let pruned = move || {
-                    let pruned = home.images().prune(endpoints::PRUNE_GRACE);
+                    let pruned = home.registry().prune(endpoints::PRUNE_GRACE);
                     home.sweep_snapshots();
                     pruned
                 };

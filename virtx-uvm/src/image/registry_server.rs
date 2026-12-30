@@ -75,7 +75,7 @@ impl std::fmt::Debug for Kept {
     }
 }
 
-/// What keeps a tag from being taken away: called with the removal of a manifest's `DELETE`,
+/// What keeps a tag from being taken away: called for a manifest's `DELETE` or a prune,
 /// which it runs with why each tag is kept, if it is, holding still meanwhile what keeps them,
 /// so that none comes to be kept between its asking and the tags' removal.
 pub type KeptTags =
@@ -166,6 +166,19 @@ impl RegistryServer {
     /// taking nothing away. Said once: `false`, and nothing changed, where it was said before.
     pub fn keeping(&self, kept: KeptTags) -> bool {
         self.kept.set(Kept(kept)).is_ok()
+    }
+
+    /// Prune the images and unused generated tags, leaving tags the embedder keeps (such as a
+    /// package's image). Blocking work, as deleting an image is.
+    pub fn prune(&self, grace: Duration) -> store::Result<store::Pruned> {
+        let Some(kept) = self.kept.get() else {
+            return self.store.prune(grace);
+        };
+        let mut pruned = None;
+        (kept.0)(&mut |why| {
+            pruned = Some(self.store.prune_keeping(grace, |tag| why(tag).is_some()));
+        });
+        pruned.expect("what keeps tags runs their removal")
     }
 
     /// This registry, naming this host's paths as `host_paths` says.
@@ -621,10 +634,13 @@ impl RegistryServer {
                 let (store, name, reference) = (store.clone(), name.clone(), reference.clone());
                 tokio::task::spawn_blocking(move || named_by(&store, &name, &reference)).await??
             };
-            let locked = backing.lock_tags(named).await;
+            let locked = backing.lock_tags(named.iter().cloned()).await;
+            let backend = backing.get();
+            let backed = backend.is_some();
             let taken = {
                 let (store, name, reference) = (store.clone(), name.clone(), reference.clone());
                 tokio::task::spawn_blocking(move || {
+                    let pending = backed.then(|| store.reserve_tags(&named)).transpose()?;
                     let mut taken = None;
                     let mut take = |kept: &dyn Fn(&Reference) -> Option<String>| {
                         let held = |tag: &Reference| locked.holds(tag);
@@ -635,13 +651,13 @@ impl RegistryServer {
                         None => take(&|_| None),
                     }
                     let taken = taken.expect("what keeps tags runs their removal");
-                    taken.map(|taken| (taken, locked))
+                    taken.map(|taken| (taken, locked, pending))
                 })
                 .await??
             };
-            let (taken, _locked) = taken;
+            let (taken, _locked, _pending) = taken;
             let mut kept = false;
-            if let Some(backend) = backing.get() {
+            if let Some(backend) = backend {
                 for (at, (tag, _)) in taken.tags.iter().enumerate() {
                     match backend.untag(tag).await {
                         Ok(was) => kept |= was,
@@ -651,7 +667,8 @@ impl RegistryServer {
                             tokio::task::spawn_blocking(move || {
                                 for (tag, image) in back {
                                     if image.is_some()
-                                        && let Err(e) = store.restore_tag(&tag, image.as_ref())
+                                        && let Err(e) =
+                                            store.restore_tag_record(&tag, image.as_ref(), None)
                                     {
                                         eprintln!("putting {tag} back here: {e}");
                                     }
@@ -1098,12 +1115,20 @@ fn tagged(name: &str, tag: &str) -> Result<Reference> {
         .map_err(|e| refusal(StatusCode::BAD_REQUEST, "NAME_INVALID", e.to_string()))
 }
 
+fn in_use(image: &Digest) -> Refusal {
+    refusal(
+        StatusCode::CONFLICT,
+        "DENIED",
+        format!("in use: a sandbox or a build stands on {image}, and no other tag names it"),
+    )
+}
+
 /// What a manifest's `DELETE` took away here.
 struct Taken {
     /// Whether it named something here.
     here: bool,
     /// Each tag taken away, with the image it named here: none for a tag not here.
-    tags: Vec<(Reference, Option<Digest>)>,
+    tags: Vec<(Reference, Option<store::TagFile>)>,
     /// The image a digest named, to be removed once its tags are removed where they are kept,
     /// unless a tag names it still or something holds it by then.
     image: Option<Digest>,
@@ -1146,19 +1171,12 @@ fn delete_here(
         })
     };
     let unknown = || refusal(StatusCode::NOT_FOUND, "MANIFEST_UNKNOWN", reference);
-    let in_use = |image: &Digest| {
-        refusal(
-            StatusCode::CONFLICT,
-            "DENIED",
-            format!("in use: a sandbox or a build stands on {image}, and no other tag names it"),
-        )
-    };
     if !reference.contains(':') {
         let tag = tagged(name, reference)?;
         if let Some(refused) = keeps(&tag) {
             return Err(refused);
         }
-        return match store.remove_tag(&tag) {
+        return match store.remove_tag_record(&tag) {
             Ok(image) => Ok(Taken {
                 here: image.is_some(),
                 tags: vec![(tag, image)],
@@ -1201,14 +1219,14 @@ fn delete_here(
     let taken = match tags_here.is_empty() {
         // Named by no tag: removed now, as there is none to remove anywhere else first.
         true => store.remove_image(&digest).map(|_| Vec::new()),
-        false => store.remove_tags_of(&digest, |tag| repository(tag) == here && held(tag)),
+        false => store.remove_tag_records_of(&digest, |tag| repository(tag) == here && held(tag)),
     };
     match taken {
         Ok(tags) => Ok(Taken {
             here: true,
             image: (!tags.is_empty()).then(|| digest.clone()),
             tags: (tags.into_iter())
-                .map(|tag| (tag, Some(digest.clone())))
+                .map(|(tag, record)| (tag, Some(record)))
                 .collect(),
         }),
         Err(store::Error::InUse(image, _)) => Err(in_use(&image)),
@@ -1656,10 +1674,58 @@ mod tests {
         assert_eq!(body["errors"][0]["code"], "DENIED", "{body}");
         assert_eq!(store.tags().unwrap().len(), 1, "its last tag kept");
 
+        let (status, new) = push(server, "alpine", Some("3.21"), &erofs(b"replacement")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let tag = "alpine:3.21".parse().unwrap();
+        assert_eq!(store.get_tag(&tag).unwrap(), Some(new));
+        let kept = format!("sha256-{}", &image.digest()[..12]);
+        let (status, _, body) = send(server, Method::GET, "/images/v2/alpine/tags/list", b"").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["tags"],
+            json!(["3.21", kept])
+        );
+        let path = format!("/images/v2/alpine/manifests/{kept}");
+        let (status, _, body) = send(server, Method::GET, &path, b"").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, store.get_image_manifest(&image).unwrap().unwrap().0);
+
         drop(hold);
         let (status, _, _) = send(server, Method::DELETE, &by_digest, b"").await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(store.get_image(&image).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_prune_leaves_a_generated_tag_a_package_names() {
+        let scratch = Scratch::new("prune-package");
+        let (store, server) = (&scratch.0, &scratch.1);
+        let packages = crate::PackageStore::new(store.root()).unwrap();
+        assert!(server.keeping(packages.kept_tags()));
+
+        let (status, old) = push(server, "app", Some("latest"), &erofs(b"old")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let hold = store.hold_image(&old).unwrap();
+        let (status, _) = push(server, "app", Some("latest"), &erofs(b"new")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let name = format!("app:sha256-{}", &old.digest()[..12]);
+        let tag = name.parse().unwrap();
+        packages
+            .steady()
+            .put(
+                "app",
+                virtx_core::PackagePutArgs::new(virtx_core::SandboxCreateArgs::new(name.as_str())),
+                &[],
+                || "p1".into(),
+            )
+            .unwrap();
+
+        drop(hold);
+        assert!(server.prune(Duration::ZERO).unwrap().images.is_empty());
+        assert_eq!(store.get_tag(&tag).unwrap(), Some(old.clone()));
+        assert!(packages.remove("app").unwrap());
+        assert_eq!(server.prune(Duration::ZERO).unwrap().images, [old]);
+        assert_eq!(store.get_tag(&tag).unwrap(), None);
     }
 
     /// A tag its embedder keeps is not taken away, by its untagging or by its image's digest,
@@ -1816,8 +1882,10 @@ mod tests {
         tagged: std::sync::Mutex<Vec<(String, Digest)>>,
         untagged: std::sync::Mutex<Vec<String>>,
         kept: std::sync::Mutex<HashMap<String, Digest>>,
+        listed: Vec<Reference>,
         failing: bool,
         taking: bool,
+        moving: Option<Reference>,
         taken: std::sync::Mutex<Vec<store::ImageHold>>,
         paused: Option<tokio::sync::Semaphore>,
         untagging: std::sync::atomic::AtomicBool,
@@ -1878,7 +1946,9 @@ mod tests {
             Box::pin(async {
                 anyhow::ensure!(!self.failing, "the backend is down");
                 let untagged = format!("untagged@sha256:{}", "0".repeat(64));
-                Ok(vec!["kept:v1".parse().unwrap(), untagged.parse().unwrap()])
+                let mut tags = vec!["kept:v1".parse().unwrap(), untagged.parse().unwrap()];
+                tags.extend(self.listed.iter().cloned());
+                Ok(tags)
             })
         }
 
@@ -1891,6 +1961,11 @@ mod tests {
                 if self.failing && self.taking {
                     let held = self.here.as_ref().unwrap().hold_image(image)?;
                     self.taken.lock().unwrap().push(held);
+                }
+                if let Some(other) = &self.moving {
+                    let here = Store::open(self.here.as_ref().unwrap().root()).unwrap();
+                    here.prune(Duration::ZERO).unwrap();
+                    here.insert_tag(other, &kept_image(&here))?;
                 }
                 anyhow::ensure!(!self.failing, "the backend is down");
                 let told = (tag.to_string(), image.clone());
@@ -2063,14 +2138,81 @@ mod tests {
             ..Elsewhere::failing(store)
         });
         assert!(server.backing().set(elsewhere.clone()));
+        let before = kept_image(store);
+        store.insert_tag(&v1, &before).unwrap();
+        let (status, _) = push(server, "app", Some("v1"), &erofs(b"replaced")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(store.get_tag(&v1).unwrap(), Some(before));
+
         let (status, image) = push(server, "app", Some("v3"), &erofs(b"three")).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(elsewhere.taken.lock().unwrap().len(), 1, "taken");
+        assert_eq!(elsewhere.taken.lock().unwrap().len(), 2, "taken");
         assert_eq!(store.get_tag(&"app:v3".parse().unwrap()).unwrap(), None);
         assert!(
             store.get_image(&image).unwrap().is_some(),
             "the image stays"
         );
+    }
+
+    /// An alias the backend is about to refuse cannot stand in for the last tag.
+    #[tokio::test]
+    async fn a_tag_awaiting_its_backend_cannot_keep_a_held_image_named() {
+        let scratch = Scratch::new("backed-push-alias");
+        let (store, server) = (&scratch.0, &scratch.1);
+        let layer = erofs(b"one");
+        let (status, image) = push(server, "app", Some("v1"), &layer).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let _hold = store.hold_image(&image).unwrap();
+        let original: Reference = "app:v1".parse().unwrap();
+        let elsewhere = Elsewhere {
+            moving: Some(original.clone()),
+            ..Elsewhere::failing(store)
+        };
+        assert!(server.backing().set(std::sync::Arc::new(elsewhere)));
+
+        let (status, alias) = push(server, "app", Some("alias"), &layer).await;
+        assert_eq!(alias, image);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let generated: Reference = format!("app:sha256-{}", &image.digest()[..12])
+            .parse()
+            .unwrap();
+        assert_eq!(store.get_tag(&generated).unwrap(), Some(image));
+        assert_eq!(store.get_tag(&"app:alias".parse().unwrap()).unwrap(), None);
+        assert_eq!(store.get_tag(&original).unwrap(), Some(kept_image(store)));
+    }
+
+    #[tokio::test]
+    async fn a_generated_tag_does_not_take_a_name_kept_elsewhere() {
+        let scratch = Scratch::new("backed-retention");
+        let (store, server) = (&scratch.0, &scratch.1);
+        let (status, image) = push(server, "app", Some("latest"), &erofs(b"one")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let hold = store.hold_image(&image).unwrap();
+        let taken: Reference = format!("app:sha256-{}", &image.digest()[..12])
+            .parse()
+            .unwrap();
+        let kept: Reference = format!("app:sha256-{}", &image.digest()[..13])
+            .parse()
+            .unwrap();
+        let elsewhere = Arc::new(Elsewhere {
+            listed: vec![taken.clone()],
+            ..Elsewhere::over(store)
+        });
+        assert!(server.backing().set(elsewhere.clone()));
+
+        let (status, new) = push(server, "app", Some("latest"), &erofs(b"two")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(store.get_tag(&taken).unwrap(), None);
+        assert_eq!(store.get_tag(&kept).unwrap(), Some(image.clone()));
+        assert_eq!(
+            *elsewhere.tagged.lock().unwrap(),
+            [(String::from("docker.io/library/app:latest"), new)]
+        );
+
+        drop(hold);
+        assert_eq!(store.prune(Duration::ZERO).unwrap().images, [image]);
+        assert_eq!(store.get_tag(&kept).unwrap(), None);
+        assert!(elsewhere.untagged.lock().unwrap().is_empty());
     }
 
     /// A push of a tag whose `DELETE` is under way where the tag is kept waits for it, so that

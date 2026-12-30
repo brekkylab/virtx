@@ -239,21 +239,46 @@ impl Backing {
             (self.clone(), store.clone(), tag.clone(), image.clone());
         let tagging = tokio::spawn(async move {
             let _locked = backing.lock_tags([tag.clone()]).await;
+            let backend = backing.get();
+            let backed = backend.is_some();
             let written = (store.clone(), tag.clone(), image.clone());
-            let before = blocking(move || {
+            let change = blocking(move || {
                 let (store, tag, image) = written;
-                let before = store.get_tag(&tag)?;
-                store.insert_tag(&tag, &image)?;
-                Ok::<_, ImageStoreError>(before)
+                store.change_tag(&tag, &image, backed, None)
             })
             .await?;
-            let Some(backend) = backing.get() else {
+            let change = match change {
+                Some(change) => change,
+                None => {
+                    // Only a move that needs an extra local name asks for tags kept elsewhere.
+                    let names = backend
+                        .expect("a backend needs its names")
+                        .tags()
+                        .await
+                        .map_err(TagError::Kept)?;
+                    let written = (store.clone(), tag.clone(), image.clone());
+                    blocking(move || {
+                        let (store, tag, image) = written;
+                        store.change_tag(&tag, &image, backed, Some(&names))
+                    })
+                    .await?
+                    .expect("the backend's names were supplied")
+                }
+            };
+            let crate::image::store::TagChange {
+                previous,
+                pending: _pending,
+                generated,
+            } = change;
+            let Some(backend) = backend else {
                 return Ok(());
             };
             let Err(e) = backend.tagged(&tag, &image).await else {
                 return Ok(());
             };
-            let put_back = blocking(move || store.restore_tag(&tag, before.as_ref()));
+            let put_back = blocking(move || {
+                store.restore_tag_record(&tag, previous.as_ref(), generated.as_ref())
+            });
             if let Err(put) = put_back.await {
                 eprintln!("putting a tag back as it was here: {put}");
             }

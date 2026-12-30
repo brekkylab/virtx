@@ -103,6 +103,7 @@ A tag is a `name:tag` that points at an image.
 - `remove_image` removes the image a reference names, and every tag on it under that name.
 
 While a sandbox or a build uses an image, removing the image or its last tag fails with `409`, and no tags change.
+Moving its last tag to a new image still works: the server gives the old image a generated tag such as `app:sha256-0123456789ab`, the first 12 hex digits of its digest, using a longer name if that is taken. A prune removes the generated tag once no sandbox (parked or running) or build uses the old image and no package names the tag. Giving the image that tag explicitly keeps it as an ordinary tag.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
@@ -273,7 +274,7 @@ The archive uses the standard OCI image layout, so other tools that support that
 
 ## Prune the registry
 
-Rebuilding or untagging a tag leaves the old image on the server. `prune_image` deletes every image that no tag points at and no sandbox uses, along with the layers only those images used. It returns the deleted images and the number of bytes freed. Images less than an hour old are kept, so an image a build or upload just wrote isn't deleted before it is tagged.
+Rebuilding or untagging a tag leaves the old image on the server. `prune_image` deletes every image that no tag points at and no sandbox uses, along with the layers only those images used. It returns the deleted images and the number of bytes freed. Unused generated tags go first, so the images they named can go in the same prune. Images less than an hour old are kept, so an image a build or upload just wrote isn't deleted before it is tagged.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">

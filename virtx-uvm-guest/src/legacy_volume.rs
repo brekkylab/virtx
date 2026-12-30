@@ -12,12 +12,24 @@ use std::path::{Component, Path, PathBuf};
 pub(super) enum Refusal {
     Link,
     MountPoint,
-    Io(io::Error),
+    DirectIo(io::Error),
+    AliasIo(io::Error),
+}
+
+impl Refusal {
+    fn obstruction(error: io::Error, alias: bool) -> Self {
+        if alias {
+            Self::AliasIo(error)
+        } else {
+            Self::DirectIo(error)
+        }
+    }
 }
 
 impl From<io::Error> for Refusal {
     fn from(error: io::Error) -> Self {
-        Self::Io(error)
+        // An error checking the immutable image or a link leaves its target unverified.
+        Self::AliasIo(error)
     }
 }
 
@@ -37,6 +49,31 @@ fn open(dir: &File, name: &OsStr) -> io::Result<File> {
     }
     // SAFETY: openat returned a new descriptor.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Make a missing direct volume directory under its open parent. If another sandbox
+/// creates the name in the meantime, the caller opens it with O_NOFOLLOW as usual.
+fn make(dir: &File, name: &OsStr) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: name stays alive; dir's descriptor selects its parent.
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        Ok(())
+    } else {
+        Err(e)
+    }
+}
+
+fn protected(at: &Path) -> bool {
+    at.components().nth(1).is_some_and(|name| {
+        matches!(
+            name.as_os_str().as_bytes(),
+            b"dev" | b"proc" | b"sys" | b"abin" | b"alib"
+        )
+    })
 }
 
 /// Read the link itself, through its O_PATH descriptor, not its name.
@@ -115,17 +152,16 @@ fn mount_root(dir: &File) -> io::Result<bool> {
     Ok(unsafe { stat.assume_init() }.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0)
 }
 
-/// Resolve an already existing directory for a kept sandbox. Every link must have the
-/// same target as the link in its immutable image. A link cannot cross into or out of a
-/// mounted volume or name a system share. Absolute targets start at the open guest root;
-/// relative targets use the open ancestor directories. No name is created or mounted
-/// while validating the path.
+/// Resolve a directory for an older kept sandbox, returning whether it crosses a link.
+/// Direct paths keep their original mount order, and missing directories are made.
+/// Every link must match the immutable image; its resolved target must exist, must
+/// stay in the guest, outside system shares, and must not hide or cross a mount.
 pub(super) fn resolve(
     root: &File,
     image: &File,
     at: &str,
     mounted: &[PathBuf],
-) -> Result<(File, PathBuf), Refusal> {
+) -> Result<(File, PathBuf, bool), Refusal> {
     let mut parts = Path::new(at).components();
     if parts.next() != Some(Component::RootDir) {
         return Err(Refusal::Link);
@@ -137,7 +173,7 @@ pub(super) fn resolve(
         };
         rest.push_back(name.to_owned());
     }
-    let mut dirs = vec![root.try_clone()?];
+    let mut dirs = vec![root.try_clone().map_err(Refusal::DirectIo)?];
     let mut path = PathBuf::from("/");
     let mut hops = 0;
     while let Some(name) = rest.pop_front() {
@@ -157,33 +193,36 @@ pub(super) fn resolve(
             b"." => continue,
             _ => {}
         }
-        if path == Path::new("/")
-            && matches!(
-                name.as_os_str().as_bytes(),
-                b"dev" | b"proc" | b"sys" | b"abin" | b"alib"
-            )
-        {
-            return Err(Refusal::MountPoint);
-        }
         let next = path.join(&name);
         let covered = mounted.iter().any(|mount| next.starts_with(mount));
-        if hops != 0 && covered {
+        if hops != 0 && (covered || protected(&next)) {
             return Err(Refusal::MountPoint);
         }
-        let expected = if covered {
+        // The kernel's mounts and other volumes can hide the image's entries here.
+        // No link in them is an image link that we can verify.
+        let expected = if covered || protected(&next) {
             None
         } else {
             image_link(image, &next)?
         };
-        let dir = match open(dirs.last().unwrap(), &name) {
+        let parent = dirs.last().unwrap();
+        let obstruction = |e| Refusal::obstruction(e, hops != 0);
+        let dir = match open(parent, &name) {
             Ok(dir) => dir,
             Err(_) if expected.is_some() => return Err(Refusal::Link),
-            Err(e) => return Err(e.into()),
+            Err(e) if hops == 0 && e.kind() == io::ErrorKind::NotFound => {
+                make(parent, &name).map_err(obstruction)?;
+                open(parent, &name).map_err(obstruction)?
+            }
+            Err(e) => return Err(obstruction(e)),
         };
         let meta = dir.metadata()?;
         if meta.is_symlink() {
+            let Some(expected) = expected else {
+                return Err(Refusal::Link);
+            };
             let link = target(&dir)?;
-            if expected.as_ref() != Some(&link) || hops == 40 {
+            if expected != link || hops == 40 {
                 return Err(Refusal::Link);
             }
             hops += 1;
@@ -195,7 +234,7 @@ pub(super) fn resolve(
                 return Err(Refusal::Link);
             }
             if !meta.is_dir() {
-                return Err(io::Error::from_raw_os_error(libc::ENOTDIR).into());
+                return Err(obstruction(io::Error::from_raw_os_error(libc::ENOTDIR)));
             }
             dirs.push(dir);
             path = next;
@@ -203,12 +242,12 @@ pub(super) fn resolve(
     }
     let dir = dirs.pop().unwrap();
     if path == Path::new("/")
-        || mounted.iter().any(|mount| mount.starts_with(&path))
-        || mount_root(&dir)?
+        || (hops != 0
+            && (mounted.iter().any(|mount| mount.starts_with(&path)) || mount_root(&dir)?))
     {
         return Err(Refusal::MountPoint);
     }
-    Ok((dir, path))
+    Ok((dir, path, hops != 0))
 }
 
 #[cfg(test)]
@@ -244,7 +283,7 @@ mod tests {
             }
         }
 
-        fn resolve(&self, at: &str, mounted: &[&str]) -> Result<(File, PathBuf), Refusal> {
+        fn resolve(&self, at: &str, mounted: &[&str]) -> Result<(File, PathBuf, bool), Refusal> {
             let mounted = mounted.iter().map(PathBuf::from).collect::<Vec<_>>();
             resolve(
                 &File::open(&self.guest).unwrap(),
@@ -275,7 +314,8 @@ mod tests {
             ("/var/run/cache", "/run/cache"),
             ("/lib", "/usr/lib"),
         ] {
-            let (dir, canonical) = tree.resolve(asked, &[]).unwrap();
+            let (dir, canonical, alias) = tree.resolve(asked, &[]).unwrap();
+            assert!(alias);
             assert_eq!(canonical, Path::new(actual));
             assert_eq!(
                 dir.metadata().unwrap().ino(),
@@ -360,11 +400,40 @@ mod tests {
     }
 
     #[test]
+    fn direct_legacy_paths_recreate_missing_directories_and_keep_old_mount_order() {
+        let tree = Tree::new("legacy-direct");
+        fs::create_dir_all(tree.guest.join("data")).unwrap();
+        assert_eq!(
+            tree.resolve("/data/cache", &["/data"]).unwrap().1,
+            Path::new("/data/cache"),
+        );
+        assert!(tree.guest.join("data/cache").is_dir());
+        assert_eq!(
+            tree.resolve("/data", &["/data/cache"]).unwrap().1,
+            Path::new("/data"),
+        );
+        // An older record names this system mount directly, not via an alias.
+        for root in [&tree.image, &tree.guest] {
+            fs::create_dir_all(root.join("dev/shm")).unwrap();
+        }
+        let (_, path, alias) = tree.resolve("/dev/shm", &[]).unwrap();
+        assert_eq!(path, Path::new("/dev/shm"));
+        assert!(!alias);
+        // The direct-path compatibility does not let a link in a system mount
+        // redirect a volume, even if the image has an identical link there.
+        tree.link_both("dev/shm/link", "/run");
+        assert!(matches!(
+            tree.resolve("/dev/shm/link/app", &[]),
+            Err(Refusal::Link)
+        ));
+    }
+
+    #[test]
     fn validation_neither_creates_missing_alias_targets_nor_follows_loops() {
         let tree = Tree::new("legacy-missing");
         assert!(matches!(
             tree.resolve("/var/run/missing", &[]),
-            Err(Refusal::Io(ref e)) if e.kind() == io::ErrorKind::NotFound
+            Err(Refusal::AliasIo(ref e)) if e.kind() == io::ErrorKind::NotFound
         ));
         assert!(!tree.guest.join("run/missing").exists());
         tree.link_both("loop", "loop");

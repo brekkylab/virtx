@@ -752,11 +752,33 @@ struct LegacyMounts {
     mounted: Vec<PathBuf>,
 }
 
+struct MountTarget {
+    dir: File,
+    canonical: Option<PathBuf>,
+    required: bool,
+}
+
+struct MountFailure {
+    error: io::Error,
+    required: bool,
+}
+
 impl LegacyMounts {
-    fn target(&self, at: &str, out: &Out, volume: usize) -> io::Result<(File, PathBuf)> {
+    fn target(&self, at: &str, out: &Out, volume: usize) -> Result<MountTarget, MountFailure> {
         match legacy_volume::resolve(&self.root, &self.image, at, &self.mounted) {
-            Ok(target) => Ok(target),
-            Err(legacy_volume::Refusal::Io(e)) => Err(e),
+            Ok((dir, path, alias)) => Ok(MountTarget {
+                dir,
+                canonical: Some(path),
+                required: alias,
+            }),
+            Err(legacy_volume::Refusal::DirectIo(error)) => Err(MountFailure {
+                error,
+                required: false,
+            }),
+            Err(legacy_volume::Refusal::AliasIo(error)) => Err(MountFailure {
+                error,
+                required: true,
+            }),
             Err(refusal) => {
                 send(
                     out,
@@ -766,30 +788,36 @@ impl LegacyMounts {
                         symlink: matches!(refusal, legacy_volume::Refusal::Link),
                     },
                 );
-                Err(io::Error::other(format!(
-                    "cannot verify a legacy volume at {at}"
-                )))
+                Err(MountFailure {
+                    error: io::Error::other(format!("cannot verify a legacy volume at {at}")),
+                    required: true,
+                })
             }
         }
     }
 }
 
-/// A legacy directory must be verified before it is mounted. No fallback to the
-/// requested spelling or to a different directory is made on refusal.
+/// A new sandbox requires all its volumes on its first boot. An older sandbox
+/// also requires any volume it reaches through a verified image link.
 fn mount_target(
     at: &str,
     out: &Out,
-    fatal: Option<usize>,
+    volume: Option<usize>,
+    reopening: bool,
     legacy: Option<&LegacyMounts>,
-) -> io::Result<(File, Option<PathBuf>)> {
+) -> Result<MountTarget, MountFailure> {
     match legacy {
-        Some(legacy) => {
-            let volume = fatal.expect("a legacy volume is required");
-            legacy
-                .target(at, out, volume)
-                .map(|(dir, path)| (dir, Some(path)))
+        Some(legacy) => legacy.target(at, out, volume.expect("a legacy volume")),
+        None => {
+            let required = !reopening;
+            volume_dir(at, out, if required { volume } else { None })
+                .map(|dir| MountTarget {
+                    dir,
+                    canonical: None,
+                    required,
+                })
+                .map_err(|error| MountFailure { error, required })
         }
-        None => volume_dir(at, out, fatal).map(|dir| (dir, None)),
     }
 }
 
@@ -804,34 +832,49 @@ fn mount_disk(
     out: &Out,
     mut legacy: Option<&mut LegacyMounts>,
 ) -> io::Result<()> {
-    let required = !reopening || legacy.is_some();
-    let mounted = mount_target(at, out, required.then_some(volume), legacy.as_deref()).and_then(
-        |(target, canonical)| {
-            // A new one takes the mode and owner of what it is mounted over, so one
-            // over `/tmp` is as writable as `/tmp` was.
-            if made {
-                let over = target.metadata()?;
-                std::os::unix::fs::fchown(&dir, Some(over.uid()), Some(over.gid()))?;
-                dir.set_permissions(fs::Permissions::from_mode(over.mode() & 0o7777))?;
-            }
-            let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
-            let path = format!("/proc/self/fd/{}", target.as_raw_fd());
-            mount(Some(&source), &path, None, libc::MS_BIND, None)?;
-            if let (Some(legacy), Some(path)) = (legacy.as_mut(), canonical) {
+    let mounted = mount_target(at, out, Some(volume), reopening, legacy.as_deref()).and_then(
+        |MountTarget {
+             dir: target,
+             canonical,
+             required,
+         }| {
+            let mounted = (|| -> io::Result<()> {
+                // A new one takes the mode and owner of what it is mounted over, so one
+                // over `/tmp` is as writable as `/tmp` was.
+                if made {
+                    let over = target.metadata()?;
+                    std::os::unix::fs::fchown(&dir, Some(over.uid()), Some(over.gid()))?;
+                    dir.set_permissions(fs::Permissions::from_mode(over.mode() & 0o7777))?;
+                }
+                let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
+                let path = format!("/proc/self/fd/{}", target.as_raw_fd());
+                mount(Some(&source), &path, None, libc::MS_BIND, None)?;
+                Ok(())
+            })();
+            if mounted.is_ok()
+                && let (Some(legacy), Some(path)) = (legacy.as_mut(), canonical)
+            {
                 legacy.mounted.push(path);
             }
-            Ok(())
+            mounted.map_err(|error| MountFailure { error, required })
         },
     );
     let said = |e: io::Error| format!("an anonymous volume at {at}: {e}");
     match mounted {
         Ok(()) => {}
-        // A first boot requires its volumes. An older kept sandbox must not write to
-        // its disk in place of a volume whose legacy path cannot be verified either.
-        Err(e) if required => return Err(io::Error::new(e.kind(), said(e))),
+        // A first boot and an older sandbox's image alias require the volume.
+        Err(MountFailure {
+            error,
+            required: true,
+        }) => {
+            return Err(io::Error::new(error.kind(), said(error)));
+        }
         // A job has since put something in the way: booted without it, which
         // leaves a sandbox whose jobs can clear the way for its next boot.
-        Err(e) => warn(format!("{}; booting without it", said(e))),
+        Err(MountFailure {
+            error,
+            required: false,
+        }) => warn(format!("{}; booting without it", said(error))),
     }
     Ok(())
 }
@@ -844,20 +887,30 @@ fn mount_share(
     out: &Out,
     legacy: Option<&mut LegacyMounts>,
 ) -> io::Result<()> {
-    let required = !reopening || legacy.is_some();
-    let fatal = if required { volume } else { None };
-    let (target, canonical) = match mount_target(at, out, fatal, legacy.as_deref()) {
+    let MountTarget {
+        dir: target,
+        canonical,
+        ..
+    } = match mount_target(at, out, volume, reopening, legacy.as_deref()) {
         Ok(target) => target,
-        Err(e) if !tag.starts_with(wire::MOUNT_TAG) => return Err(e),
-        Err(e) if !required => {
+        Err(failure) if !tag.starts_with(wire::MOUNT_TAG) => return Err(failure.error),
+        Err(MountFailure {
+            error,
+            required: false,
+        }) => {
             // Let a job repair the mount point before the next boot.
-            warn(format!("a named volume at {at}: {e}; booting without it"));
+            warn(format!(
+                "a named volume at {at}: {error}; booting without it"
+            ));
             return Ok(());
         }
-        Err(e) => {
+        Err(MountFailure {
+            error,
+            required: true,
+        }) => {
             return Err(io::Error::new(
-                e.kind(),
-                format!("a named volume at {at}: {e}"),
+                error.kind(),
+                format!("a named volume at {at}: {error}"),
             ));
         }
     };
@@ -1852,6 +1905,42 @@ mod tests {
         let failed = mount_disk(at, 0, source(), false, false, &out, None).unwrap_err();
         assert!(failed.to_string().contains(at));
         mount_disk(at, 0, source(), false, true, &out, None).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_boot_skips_both_volumes_when_a_file_blocks_a_direct_path() {
+        let dir = scratch("legacy-direct-blocked");
+        let guest = dir.join("guest");
+        let image = dir.join("image");
+        fs::create_dir(&guest).unwrap();
+        fs::create_dir(&image).unwrap();
+        fs::write(guest.join("blocked"), b"ordinary file").unwrap();
+        let mut legacy = LegacyMounts {
+            root: File::open(&guest).unwrap(),
+            image: File::open(image).unwrap(),
+            mounted: Vec::new(),
+        };
+        let control = dir.join("control");
+        let out = Arc::new(Mutex::new(File::create(&control).unwrap()));
+        let tag = format!("{}0", wire::MOUNT_TAG);
+        let at = "/blocked";
+        assert!(mount_share(&tag, at, Some(0), true, &out, Some(&mut legacy)).is_ok());
+        assert!(
+            mount_disk(
+                at,
+                1,
+                File::open(&dir).unwrap(),
+                false,
+                true,
+                &out,
+                Some(&mut legacy)
+            )
+            .is_ok()
+        );
+        assert!(legacy.mounted.is_empty());
+        assert_eq!(fs::metadata(control).unwrap().len(), 0);
+        assert_eq!(fs::read(guest.join("blocked")).unwrap(), b"ordinary file");
         fs::remove_dir_all(dir).unwrap();
     }
 

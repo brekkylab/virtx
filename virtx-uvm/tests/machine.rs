@@ -4079,6 +4079,71 @@ async fn an_old_record_keeps_volumes_at_unchanged_image_aliases(home: Home) {
     close(sandbox).await;
 }
 
+/// A record from an older server keeps its direct paths and lets a job repair a
+/// volume blocked by a file, including a directory in another volume.
+async fn an_old_record_keeps_direct_mounts_and_allows_repair(home: Home) {
+    let outer = home.volumes.create("legacy-outer").unwrap();
+    home.volumes.create("legacy-cache").unwrap();
+    let system = home.volumes.create("legacy-system").unwrap();
+    let first = home.volumes.create("legacy-first").unwrap();
+    let parent = home.volumes.create("legacy-parent").unwrap();
+    for (volume, text) in [(&system, "system"), (&first, "first"), (&parent, "parent")] {
+        std::fs::write(volume.files().join("file"), format!("{text}\n")).unwrap();
+    }
+    let args = small()
+        .volume(VolumeMount::new("/data").volume("legacy-outer"))
+        .volume(VolumeMount::new("/data/cache").volume("legacy-cache"))
+        .volume("/srv/cache");
+    let sandbox = home.making(&args, None, true).await.unwrap();
+    let write = "echo named > /data/cache/file; echo anonymous > /srv/cache/file; \
+        mv /srv /moved; touch /srv";
+    assert_eq!(
+        run(&sandbox, &["sh", "-ec", write], None).await.unwrap().1,
+        0
+    );
+    let id = sandbox.id().to_owned();
+    leave(sandbox).await;
+
+    // Another client of the outer volume removed the nested mount directory.
+    std::fs::remove_dir(outer.files().join("cache")).unwrap();
+    // Stand in for an old record, including paths and order that new creates refuse.
+    let path = home.root.join("sandbox").join(format!("{id}.json"));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        record.as_object_mut().unwrap().remove("strict_mount_paths"),
+        Some(true.into())
+    );
+    let volumes = args
+        .volume(VolumeMount::new("/dev/shm").volume("legacy-system"))
+        .volume(VolumeMount::new("/old/x").volume("legacy-first"))
+        .volume(VolumeMount::new("/old").volume("legacy-parent"))
+        .volumes;
+    record["args"]["volumes"] = serde_json::to_value(volumes).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let sandbox = home.kept().pop().unwrap();
+    let read = "test -f /srv; cat /data/cache/file /dev/shm/file /old/file; \
+        dmesg | grep -q 'an anonymous volume at /srv/cache: Not a directory.*booting without it'";
+    assert_eq!(
+        run(&sandbox, &["sh", "-ec", read], None).await.unwrap(),
+        (vec!["named".into(), "system".into(), "parent".into()], 0),
+    );
+    assert_eq!(
+        std::fs::read_to_string(first.files().join("file")).unwrap(),
+        "first\n"
+    );
+    assert_eq!(run(&sandbox, &["rm", "/srv"], None).await.unwrap().1, 0);
+    sandbox.park().await.unwrap();
+    assert_eq!(
+        run(&sandbox, &["cat", "/srv/cache/file"], None)
+            .await
+            .unwrap(),
+        (vec!["anonymous".into()], 0),
+    );
+    close(sandbox).await;
+}
+
 async fn a_reopened_sandbox_skips_volumes_behind_a_new_symlink(home: Home) {
     home.volumes.create("data").unwrap();
     let args = small()
@@ -4834,6 +4899,7 @@ fn main() -> ExitCode {
         an_anonymous_volume_keeps_what_it_holds_as_the_rest_of_its_disk_does,
         an_anonymous_volume_is_mounted_in_order_with_the_named_ones,
         an_old_record_keeps_volumes_at_unchanged_image_aliases,
+        an_old_record_keeps_direct_mounts_and_allows_repair,
         a_reopened_sandbox_skips_volumes_behind_a_new_symlink,
         a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount,
         a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,

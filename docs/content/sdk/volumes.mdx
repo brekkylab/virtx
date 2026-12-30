@@ -204,7 +204,7 @@ A call that fails raises a [`VirtxError`](/docs/sdk/errors/) in Python, throws o
 | `400`, `invalid`, `… another volume is there` | `create_sandbox` with `volumes` | Two volumes are mounted at one path. Give each its own path. |
 | `400`, `invalid`, `… would hide an earlier volume: mount the parent first` | `create_sandbox` with `volumes` | A volume is listed after one mounted below its path. List the parent first. |
 | `400`, `invalid`, `… the path crosses a symbolic link` or `… already a mount point` | `create_sandbox` with `volumes` | Choose a path with no symbolic links and a final directory that is not already mounted. |
-| Volume mount refused on reopening an older kept sandbox | A job or file request waking a sandbox | Older image aliases are accepted only when the image links and existing target can be verified. If a legacy path is refused, recover its data before creating a replacement at a concrete path. |
+| Volume mount refused on reopening an older kept sandbox | A job or file request waking a sandbox | Older image aliases are accepted only when the image links and existing target can be verified. If a legacy alias is refused, recover its data before creating a replacement at a concrete path. |
 | `409`, `in_use` | `remove` | A sandbox still mounts the volume. Remove that sandbox first. |
 
 Any call can also fail with `401`, `unauthorized` or `403`, `forbidden` (see [Client](/docs/sdk/client/#errors)), or with `source` `transport` when the connection drops. The client retries `503`, `capacity` and a `429`, `quota` for the request rate by itself for up to 30 seconds: see [Retries](/docs/sdk/errors/#retries).

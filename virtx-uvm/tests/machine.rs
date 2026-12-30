@@ -4093,10 +4093,10 @@ async fn an_old_record_keeps_direct_mounts_and_allows_repair(home: Home) {
     let args = small()
         .volume(VolumeMount::new("/data").volume("legacy-outer"))
         .volume(VolumeMount::new("/data/cache").volume("legacy-cache"))
-        .volume("/srv/cache");
+        .volume("/scratch/cache");
     let sandbox = home.making(&args, None, true).await.unwrap();
-    let write = "echo named > /data/cache/file; echo anonymous > /srv/cache/file; \
-        mv /srv /moved; touch /srv";
+    let write = "echo named > /data/cache/file; echo anonymous > /scratch/cache/file; \
+        mv /scratch /moved; touch /scratch";
     assert_eq!(
         run(&sandbox, &["sh", "-ec", write], None).await.unwrap().1,
         0
@@ -4123,8 +4123,8 @@ async fn an_old_record_keeps_direct_mounts_and_allows_repair(home: Home) {
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
 
     let sandbox = home.kept().pop().unwrap();
-    let read = "test -f /srv; cat /data/cache/file /dev/shm/file /old/file; \
-        dmesg | grep -q 'an anonymous volume at /srv/cache: Not a directory.*booting without it'";
+    let read = "test -f /scratch; cat /data/cache/file /dev/shm/file /old/file; \
+        dmesg | grep -q 'an anonymous volume at /scratch/cache: Not a directory.*booting without it'";
     assert_eq!(
         run(&sandbox, &["sh", "-ec", read], None).await.unwrap(),
         (vec!["named".into(), "system".into(), "parent".into()], 0),
@@ -4133,10 +4133,10 @@ async fn an_old_record_keeps_direct_mounts_and_allows_repair(home: Home) {
         std::fs::read_to_string(first.files().join("file")).unwrap(),
         "first\n"
     );
-    assert_eq!(run(&sandbox, &["rm", "/srv"], None).await.unwrap().1, 0);
+    assert_eq!(run(&sandbox, &["rm", "/scratch"], None).await.unwrap().1, 0);
     sandbox.park().await.unwrap();
     assert_eq!(
-        run(&sandbox, &["cat", "/srv/cache/file"], None)
+        run(&sandbox, &["cat", "/scratch/cache/file"], None)
             .await
             .unwrap(),
         (vec!["anonymous".into()], 0),

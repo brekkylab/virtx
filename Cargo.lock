@@ -4088,6 +4088,7 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "http",
+ "http-auth",
  "http-body",
  "http-body-util",
  "http-over-x",

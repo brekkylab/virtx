@@ -145,6 +145,8 @@ You don't need to build an image to start. `pull_image` copies an image from a r
 
 If the registry needs credentials, pass them as `auth`: a username with a password or access token, or a bearer token. Without `auth`, pulls and pushes are anonymous. These credentials are for the registry, not for the VirtX server.
 
+An anonymous pull can get a token from the HTTPS service named by the registry's own `401` at `/v2/`. A newly discovered service is specific to that registry. It must have a public address; allowing a private registry does not also trust it as another registry's token service. The client does not send your registry credentials to a newly discovered host or follow redirects from its token endpoint.
+
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 

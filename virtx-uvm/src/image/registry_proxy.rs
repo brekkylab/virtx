@@ -81,7 +81,12 @@ impl PublicRegistries {
 
 impl RegistryProxy for PublicRegistries {
     fn pass(&self) -> Box<dyn ProxyPass> {
-        let refused = Arc::new(Mutex::new(None));
+        self.pass_recording(Arc::new(Mutex::new(None)))
+    }
+}
+
+impl PublicRegistries {
+    fn pass_recording(&self, refused: Arc<Mutex<Option<ProxyRefusal>>>) -> Box<dyn ProxyPass> {
         let (url, accepting) = match self.listen(&refused) {
             Ok((url, accepting)) => (url, Some(accepting)),
             Err(e) => {
@@ -109,6 +114,10 @@ struct Pass {
 }
 
 impl ProxyPass for Pass {
+    fn public_token_pass(&self) -> Option<Box<dyn ProxyPass>> {
+        Some(PublicRegistries::default().pass_recording(self.refused.clone()))
+    }
+
     fn url(&self) -> &str {
         &self.url
     }
@@ -309,6 +318,17 @@ mod tests {
 
         assert!(!connected(&registry), "the registry was connected to");
         assert_eq!(pass.refused(), None);
+    }
+
+    #[tokio::test]
+    async fn a_registry_private_exception_is_not_a_discovered_token_issuer() {
+        let (registry, port) = listener();
+        let host = format!("127.0.0.1:{port}");
+        let pass = PublicRegistries::new([&host]).unwrap().pass();
+        let issuers = pass.public_token_pass().unwrap();
+        assert_eq!(connect(&*issuers, &host).await.0, "HTTP/1.1 403 Forbidden");
+        assert_eq!(pass.refused().unwrap().host, host);
+        assert!(!connected(&registry));
     }
 
     #[tokio::test]

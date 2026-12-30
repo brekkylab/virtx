@@ -7,6 +7,9 @@
 //! each blob and manifest became, and a push what it sent each layer and image as, so the next
 //! copy either way skips what the other side has already.
 
+mod realm;
+
+use realm::{Issuers, RegistryClients};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -14,7 +17,6 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures_util::future::BoxFuture;
 use http_body_util::{BodyExt, Limited};
-use oci_client::Client;
 use oci_client::client::{ClientConfig, LayerDescriptor};
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::{IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE};
@@ -154,6 +156,12 @@ pub trait RegistryProxy: Send + Sync {
 
 /// A client's way through a [`RegistryProxy`].
 pub trait ProxyPass: Send + Sync {
+    /// An egress path to public addresses only, for a token service named by a registry.
+    /// Without it, anonymous pulls keep the ordinary client's explicit issuer policy.
+    fn public_token_pass(&self) -> Option<Box<dyn ProxyPass>> {
+        None
+    }
+
     /// The proxy's URL, as the client names it: its credentials in it, if it takes any.
     fn url(&self) -> &str;
 
@@ -202,12 +210,12 @@ tokio::task_local! {
 }
 
 /// Limit the stream before oci-client collects a manifest, token or refusal.
-fn client(proxy: Option<&str>) -> reqwest::Result<Client> {
+fn client(proxy: Option<&dyn ProxyPass>) -> reqwest::Result<RegistryClients> {
     let config = ClientConfig::default();
     let builder = || -> reqwest::Result<_> {
         let mut builder = reqwest::Client::builder().user_agent(config.user_agent);
         if let Some(proxy) = proxy {
-            builder = builder.proxy(reqwest::Proxy::all(proxy)?);
+            builder = builder.proxy(reqwest::Proxy::all(proxy.url())?);
         }
         Ok(builder)
     };
@@ -218,15 +226,49 @@ fn client(proxy: Option<&str>) -> reqwest::Result<Client> {
     let transport = tower::service_fn(move |request: transport::Request| {
         let token = request.extensions().get::<NoRedirect>().is_some();
         let http = if token { tokens.clone() } else { http.clone() };
-        async move {
-            let response = http.execute(reqwest::Request::try_from(request)?).await?;
-            let url = response.url().as_str().parse()?;
-            let mut response = http::Response::from(response).map(Body::wrap);
-            response.extensions_mut().insert(EffectiveUrl(url));
-            Ok::<_, transport::BoxError>(bounded(response, token))
-        }
+        execute(http, request, token)
     });
-    Ok(Client::new_with_transport(config, transport))
+    let issuers = match proxy {
+        None => Issuers::Direct,
+        Some(pass) => Issuers::Proxied(
+            pass.public_token_pass()
+                .map(|pass| {
+                    let http = reqwest::Client::builder()
+                        .user_agent(config.user_agent)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .proxy(reqwest::Proxy::all(pass.url())?)
+                        .build()?;
+                    let pass: Arc<dyn ProxyPass> = Arc::from(pass);
+                    Ok::<_, reqwest::Error>(transport::Transport::new(tower::service_fn(
+                        move |request| {
+                            let http = http.clone();
+                            let pass = pass.clone();
+                            async move {
+                                let _hold = pass;
+                                execute(http, request, true).await
+                            }
+                        },
+                    )))
+                })
+                .transpose()?,
+        ),
+    };
+    Ok(RegistryClients::new(
+        transport::Transport::new(transport),
+        issuers,
+    ))
+}
+
+async fn execute(
+    http: reqwest::Client,
+    request: transport::Request,
+    token: bool,
+) -> std::result::Result<transport::Response, transport::BoxError> {
+    let response = http.execute(reqwest::Request::try_from(request)?).await?;
+    let url = response.url().as_str().parse()?;
+    let mut response = http::Response::from(response).map(Body::wrap);
+    response.extensions_mut().insert(EffectiveUrl(url));
+    Ok(bounded(response, token))
 }
 
 /// Tokens and errors can arrive during a blob pull but have their own limit.
@@ -258,7 +300,7 @@ fn bounded(response: transport::Response, token: bool) -> transport::Response {
 /// the architecture follows the host: the guest that runs the image is Linux even on a Mac.
 pub struct RegistryClient {
     store: Store,
-    client: Client,
+    client: RegistryClients,
     auth: oci_client::secrets::RegistryAuth,
     /// Docker Hub's mirror, which its anonymous pulls of Docker Hub's images go to first
     /// ([`RegistryClient::with_mirror`]).
@@ -312,7 +354,7 @@ impl RegistryClient {
             return Ok(self);
         };
         let pass = proxy.pass();
-        self.client = client(Some(pass.url())).map_err(|e| Error::Io {
+        self.client = client(Some(pass.as_ref())).map_err(|e| Error::Io {
             context: "making a registry client".into(),
             source: std::io::Error::other(e),
         })?;
@@ -391,8 +433,8 @@ impl RegistryClient {
         let manifest_type = MediaType::ImageManifest.to_string();
         let index_type = MediaType::ImageIndex.to_string();
 
-        let (body, digest) = self
-            .client
+        let client = self.client.reader(reference, &self.auth).await;
+        let (body, digest) = client
             .pull_manifest_raw(
                 reference,
                 &self.auth,
@@ -423,7 +465,7 @@ impl RegistryClient {
                 })
                 .ok_or_else(|| malformed(format!("no manifest for linux/{arch}")))?;
             let platform = reference.clone_with_digest(entry.digest().to_string());
-            self.client
+            client
                 .pull_manifest_raw(
                     &platform,
                     &self.auth,
@@ -488,7 +530,8 @@ impl RegistryClient {
     ) -> Result<()> {
         // Only the manifest calls hand the client credentials; a blob asked for first would
         // go anonymously.
-        self.client
+        let client = self.client.reader(reference, &self.auth).await;
+        client
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
         let layer = LayerDescriptor {
@@ -497,7 +540,7 @@ impl RegistryClient {
         };
         let limit = usize::try_from(descriptor.size()).unwrap_or(usize::MAX);
         BLOB_LIMIT
-            .scope(limit, self.client.pull_blob(reference, &layer, sink))
+            .scope(limit, client.pull_blob(reference, &layer, sink))
             .await
             .map_err(|e| self.pull_error(reference, e))
     }
@@ -551,10 +594,11 @@ impl RegistryClient {
 
     /// `HEAD /v2/<name>/blobs/<digest>`: whether the repository has the blob.
     pub async fn blob_exists(&self, reference: &Reference, digest: &Digest) -> Result<bool> {
-        self.client
+        let client = self.client.reader(reference, &self.auth).await;
+        client
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
-        self.client
+        client
             .blob_exists(reference, digest.as_ref())
             .await
             .map_err(|e| self.failed(reference, e))
@@ -569,9 +613,11 @@ impl RegistryClient {
         digest: &Digest,
     ) -> Result<()> {
         self.client
+            .default
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
         self.client
+            .default
             .push_blob(reference, blob, digest.as_ref())
             .await
             .map_err(|e| self.failed(reference, e))?;
@@ -587,9 +633,11 @@ impl RegistryClient {
         digest: &Digest,
     ) -> Result<()> {
         self.client
+            .default
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
         self.client
+            .default
             .mount_blob(reference, from, digest.as_ref())
             .await
             .map_err(|e| self.failed(reference, e))
@@ -605,6 +653,7 @@ impl RegistryClient {
         media_type: &MediaType,
     ) -> Result<Digest> {
         self.client
+            .default
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
         let digest = format!("{:x}", Sha256::digest(&body))
@@ -618,6 +667,7 @@ impl RegistryClient {
             )
         })?;
         self.client
+            .default
             .push_manifest_raw(reference, body, content_type)
             .await
             .map_err(|e| self.failed(reference, e))?;
@@ -627,7 +677,8 @@ impl RegistryClient {
     /// `GET /v2/<name>/tags/list`: the tags in `reference`'s repository, as far as the
     /// registry answers in one page.
     pub async fn list_tags(&self, reference: &Reference) -> Result<Vec<String>> {
-        self.client
+        let client = self.client.reader(reference, &self.auth).await;
+        client
             .list_tags(reference, &self.auth, None, None)
             .await
             .map(|response| response.tags)

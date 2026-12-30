@@ -30,6 +30,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt",
 # file, and a request's body read as it arrives; and a storage backend's answers, which it
 # awaits.
 http = "1"
+http-auth = { version = "0.1", default-features = false }
 http-body = "1"
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

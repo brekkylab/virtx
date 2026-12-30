@@ -4,7 +4,9 @@
 //! own in the access, and routes of its own beside these; the server a config alone makes is
 //! [`configured`], which does both.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::access::{self, Access};
@@ -12,10 +14,12 @@ use crate::config::Config;
 use crate::endpoints;
 use anyhow::Context as _;
 use axum::Extension;
+use axum::body::{Body, Bytes, HttpBody};
 use axum::middleware::Next;
 use axum::response::IntoResponse as _;
 use axum::routing::any;
 use http::{HeaderName, HeaderValue, Method, header};
+use http_body_util::BodyExt as _;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// What a server's binary is spawned with to be a machine.
@@ -117,7 +121,93 @@ pub fn router(access: Arc<Access>, own: axum::Router) -> axum::Router {
         .route(&registry, any(images.clone()))
         .route(&format!("{registry}/"), any(images.clone()))
         .route(&format!("{registry}/{{*rest}}"), any(images))
+        .layer(axum::middleware::from_fn(lingering))
         .layer(cors)
+}
+
+/// An HTTP/1 connection closed with an upload still arriving can reset before the client
+/// reads the answer. Read what the handler left, bounded even for a caller refused at auth.
+async fn lingering(request: axum::extract::Request, next: Next) -> axum::response::Response {
+    if !matches!(
+        request.version(),
+        http::Version::HTTP_10 | http::Version::HTTP_11
+    ) || request.body().is_end_stream()
+    {
+        return next.run(request).await;
+    }
+    let expect = request
+        .headers()
+        .get(header::EXPECT)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+    let (send, mut rest) = tokio::sync::oneshot::channel();
+    let response = next
+        .run(request.map(|body| {
+            Body::new(Upload {
+                body,
+                expect,
+                send: Some(send),
+            })
+        }))
+        .await;
+    // A streaming response may still own the request body.
+    if let Ok(mut body) = rest.try_recv() {
+        let drain = async {
+            let mut left = 64 << 20;
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Ok(data) = frame.into_data() {
+                    if data.len() >= left {
+                        break;
+                    }
+                    left -= data.len();
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(30), drain).await;
+    }
+    response
+}
+
+/// Give the unread tail back to [`lingering`] on drop. Polling an untouched
+/// `Expect: 100-continue` body would ask the client to start an upload we refused.
+struct Upload {
+    body: Body,
+    expect: bool,
+    send: Option<tokio::sync::oneshot::Sender<Body>>,
+}
+
+impl HttpBody for Upload {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        self.expect = false;
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None | Some(Err(_)))) {
+            self.send = None;
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if !self.expect
+            && let Some(send) = self.send.take()
+        {
+            let _ = send.send(std::mem::take(&mut self.body));
+        }
+    }
 }
 
 /// The images and the machines' snapshots of every home `access` has, pruned every hour from
@@ -514,6 +604,19 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap(),
             json!({ "oidc": oidc })
+        );
+        let refused = reqwest::Client::new()
+            .put(format!("{}volumes/data/files/a", served.url))
+            .bearer_auth("wrong")
+            .header("virtx-project", "demo")
+            .body(vec![0; 3 << 20])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            refused.json::<Value>().await.unwrap()["error"]["code"],
+            "unauthorized"
         );
         let list = served.send("GET", "volumes/", None, "").await;
         assert_eq!(list.0, StatusCode::UNAUTHORIZED);
@@ -1700,6 +1803,123 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_an_http1_upload_already_owed_is_drained_and_only_up_to_the_bound() {
+        use axum::body::{Body, Bytes};
+        use http::Version;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::ServiceExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(home.path());
+        let access = Access::new(
+            Vec::new(),
+            Arc::new(TokenIsUser(HashSet::new())),
+            Arc::new(TcpMembership::new(home.path())),
+            store.clone(),
+            Arc::new(store),
+        );
+        let app = super::router(Arc::new(access), axum::Router::new());
+        for (version, expect, error_at, reads) in [
+            (Version::HTTP_11, false, None, 64),
+            (Version::HTTP_11, false, Some(1), 2),
+            (Version::HTTP_11, true, None, 0),
+            (Version::HTTP_2, false, None, 0),
+        ] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&count);
+            let chunk = Bytes::from(vec![0; 1 << 20]);
+            let chunks = (0..65).map(move |index| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                if Some(index) == error_at {
+                    return Err(std::io::Error::other("upload interrupted"));
+                }
+                Ok(chunk.clone())
+            });
+            let mut request = http::Request::put("/volumes/data/files/a").version(version);
+            if expect {
+                request = request.header(http::header::EXPECT, "100-Continue");
+            }
+            let request = request
+                .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(count.load(Ordering::Relaxed), reads);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_upload_and_the_request_after_it_both_get_their_answers() {
+        let served = Served::spawn("refused-upload").await;
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let uploads = format!("{}images/oci/v2/app/blobs/uploads/", served.url);
+        let started = client
+            .post(&uploads)
+            .header("virtx-project", "demo")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(started.status(), StatusCode::ACCEPTED);
+        let location = started.headers()[http::header::LOCATION].to_str().unwrap();
+        let upload = Url::parse(&served.url).unwrap().join(location).unwrap();
+        for (request, status, code) in [
+            (
+                client.put(format!("{}sandboxes/gone/files/a", served.url)),
+                404,
+                "not_found",
+            ),
+            (
+                client.patch(format!("{uploads}gone")),
+                404,
+                "BLOB_UPLOAD_UNKNOWN",
+            ),
+            (
+                client
+                    .patch(upload)
+                    .header(http::header::CONTENT_RANGE, "1-3145728"),
+                416,
+                "",
+            ),
+            (
+                client
+                    .post(format!("{}sandboxes/gone/jobs/j/stdin", served.url))
+                    .header(http::header::EXPECT, "100-continue"),
+                413,
+                "too_large",
+            ),
+        ] {
+            let response = request
+                .header("virtx-project", "demo")
+                .body(vec![0; 3 << 20])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            if status == 416 {
+                assert_eq!(response.headers()[http::header::RANGE], "0-0");
+                assert!(response.bytes().await.unwrap().is_empty());
+            } else {
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(
+                    body["error"]["code"]
+                        .as_str()
+                        .or(body["errors"][0]["code"].as_str()),
+                    Some(code),
+                    "{body}"
+                );
+            }
+            let list = client
+                .get(format!("{}sandboxes/", served.url))
+                .header("virtx-project", "demo")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(list.status(), StatusCode::OK);
+            assert_eq!(list.json::<Value>().await.unwrap(), json!([]));
+        }
+    }
+
     /// A body is read to its end before it is refused, over a socket as a client sends it: with
     /// part of a body over the limit sent, nothing is answered; with the rest, `413`. A body that
     /// breaks off is `400` `invalid`.
@@ -2485,10 +2705,15 @@ mod tests {
 
         // Held elsewhere: a write refused `423`, a removal `409` `in_use`, and nothing changed.
         beyond.held.lock().unwrap().insert("away".into());
-        let (status, _) = served
-            .send("PUT", "volumes/away/files/note", Some("demo"), "no")
-            .await;
-        assert_eq!(status, StatusCode::LOCKED);
+        let locked = reqwest::Client::new()
+            .put(format!("{}volumes/away/files/note", served.url))
+            .header("virtx-project", "demo")
+            .body(vec![0; 3 << 20])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::LOCKED);
+        assert_eq!(locked.text().await.unwrap(), "away is held elsewhere");
         let (status, refused) = served
             .send("DELETE", "volumes/away", Some("demo"), "")
             .await;

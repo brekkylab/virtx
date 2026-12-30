@@ -7,16 +7,20 @@
 //! each blob and manifest became, and a push what it sent each layer and image as, so the next
 //! copy either way skips what the other side has already.
 
+mod realm;
+
+use realm::RegistryClients;
 use std::io::Write;
 use std::sync::Arc;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures_util::future::BoxFuture;
-use oci_client::Client;
+use http_body_util::{BodyExt, Limited};
 use oci_client::client::{ClientConfig, LayerDescriptor};
 use oci_client::errors::OciDistributionError;
 use oci_client::manifest::{IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE};
+use oci_client::transport::{self, Body, EffectiveUrl, NoRedirect};
 use oci_spec::image::{
     Arch, Descriptor, Digest, ImageConfiguration, ImageIndex, ImageManifest, ImageManifestBuilder,
     MediaType, Os, Sha256Digest,
@@ -116,7 +120,7 @@ impl Error {
         let reference = reference.to_string();
         let source = Box::new(source);
         match *source {
-            OciDistributionError::AuthenticationFailure(_)
+            OciDistributionError::AuthenticationFailure { .. }
             | OciDistributionError::UnauthorizedError { .. } => {
                 Error::Unauthorized { reference, source }
             }
@@ -190,6 +194,67 @@ pub trait PublicImages: Send + Sync {
     fn pulled(&self, origin: &Digest, manifest: &[u8], config: &[u8], image: &Digest);
 }
 
+const REPLY_LIMIT: usize = 8 << 20;
+const LAYER_LIMIT: u64 = 2 << 30;
+
+tokio::task_local! {
+    // One client can pull several blobs at once. Follow the pull across redirects
+    // and alternate URLs without inferring what it asked for from a URL.
+    static BLOB_LIMIT: usize;
+}
+
+/// Limit the stream before oci-client collects a manifest, token or refusal.
+fn client(proxy: Option<&dyn ProxyPass>) -> reqwest::Result<RegistryClients> {
+    let config = ClientConfig::default();
+    let builder = || -> reqwest::Result<_> {
+        let mut builder = reqwest::Client::builder().user_agent(config.user_agent);
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(reqwest::Proxy::all(proxy.url())?);
+        }
+        Ok(builder)
+    };
+    let http = builder()?.build()?;
+    let tokens = builder()?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let transport = tower::service_fn(move |request: transport::Request| {
+        let token = request.extensions().get::<NoRedirect>().is_some();
+        let http = if token { tokens.clone() } else { http.clone() };
+        execute(http, request, token)
+    });
+    Ok(RegistryClients::new(transport::Transport::new(transport)))
+}
+
+async fn execute(
+    http: reqwest::Client,
+    request: transport::Request,
+    token: bool,
+) -> std::result::Result<transport::Response, transport::BoxError> {
+    let response = http.execute(reqwest::Request::try_from(request)?).await?;
+    let url = response.url().as_str().parse()?;
+    let mut response = http::Response::from(response).map(Body::wrap);
+    response.extensions_mut().insert(EffectiveUrl(url));
+    Ok(bounded(response, token))
+}
+
+/// Tokens and errors can arrive during a blob pull but have their own limit.
+fn bounded(response: transport::Response, token: bool) -> transport::Response {
+    let limit = if !token && response.status().is_success() {
+        BLOB_LIMIT.try_with(|limit| *limit).unwrap_or(REPLY_LIMIT)
+    } else {
+        REPLY_LIMIT
+    };
+    response.map(|body| {
+        Body::wrap(Limited::new(body, limit).map_err(move |error| {
+            if error.is::<http_body_util::LengthLimitError>() {
+                format!("registry response exceeds the byte limit of {limit}").into()
+            } else {
+                error
+            }
+        }))
+    })
+}
+
 /// A client of remote OCI registries, with one set of credentials, copying images to and from
 /// one store.
 ///
@@ -201,7 +266,7 @@ pub trait PublicImages: Send + Sync {
 /// the architecture follows the host: the guest that runs the image is Linux even on a Mac.
 pub struct RegistryClient {
     store: Store,
-    client: Client,
+    client: RegistryClients,
     auth: oci_client::secrets::RegistryAuth,
     /// Docker Hub's mirror, which its anonymous pulls of Docker Hub's images go to first
     /// ([`RegistryClient::with_mirror`]).
@@ -237,7 +302,7 @@ impl RegistryClient {
         };
         RegistryClient {
             store,
-            client: Client::new(ClientConfig::default()),
+            client: client(None).expect("building the registry client"),
             auth,
             mirror: None,
             pass: None,
@@ -255,13 +320,7 @@ impl RegistryClient {
             return Ok(self);
         };
         let pass = proxy.pass();
-        let config = ClientConfig {
-            https_proxy: Some(pass.url().to_owned()),
-            http_proxy: Some(pass.url().to_owned()),
-            ..ClientConfig::default()
-        };
-        // `Client::new` would fall back to a client with no proxy at all.
-        self.client = Client::try_from(config).map_err(|e| Error::Io {
+        self.client = client(Some(pass.as_ref())).map_err(|e| Error::Io {
             context: "making a registry client".into(),
             source: std::io::Error::other(e),
         })?;
@@ -340,8 +399,8 @@ impl RegistryClient {
         let manifest_type = MediaType::ImageManifest.to_string();
         let index_type = MediaType::ImageIndex.to_string();
 
-        let (body, digest) = self
-            .client
+        let client = self.client.for_registry(reference).await;
+        let (body, digest) = client
             .pull_manifest_raw(
                 reference,
                 &self.auth,
@@ -372,7 +431,7 @@ impl RegistryClient {
                 })
                 .ok_or_else(|| malformed(format!("no manifest for linux/{arch}")))?;
             let platform = reference.clone_with_digest(entry.digest().to_string());
-            self.client
+            client
                 .pull_manifest_raw(
                     &platform,
                     &self.auth,
@@ -405,10 +464,9 @@ impl RegistryClient {
         manifest: &ImageManifest,
     ) -> Result<(Vec<u8>, ImageConfiguration)> {
         let descriptor = manifest.config();
-        // A capacity hint and no more, so that a descriptor claiming a size nobody has
-        // cannot ask for it.
-        let mut blob = Vec::with_capacity(descriptor.size().min(1 << 20) as usize);
-        self.pull_blob(reference, descriptor, &mut blob).await?;
+        let blob = self
+            .buffered_blob(reference, descriptor, REPLY_LIMIT as u64)
+            .await?;
 
         let name = reference.to_string();
         let config: ImageConfiguration = serde_json::from_slice(&blob)
@@ -438,17 +496,39 @@ impl RegistryClient {
     ) -> Result<()> {
         // Only the manifest calls hand the client credentials; a blob asked for first would
         // go anonymously.
-        self.client
+        let client = self.client.for_registry(reference).await;
+        client
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
         let layer = LayerDescriptor {
             digest: descriptor.digest().as_ref(),
             urls: descriptor.urls(),
         };
-        self.client
-            .pull_blob(reference, &layer, sink)
+        let limit = usize::try_from(descriptor.size()).unwrap_or(usize::MAX);
+        BLOB_LIMIT
+            .scope(limit, client.pull_blob(reference, &layer, sink))
             .await
             .map_err(|e| self.pull_error(reference, e))
+    }
+
+    async fn buffered_blob(
+        &self,
+        reference: &Reference,
+        descriptor: &Descriptor,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        if descriptor.size() > limit {
+            return Err(Error::Manifest(
+                reference.to_string(),
+                format!(
+                    "blob {} exceeds the limit of {limit} bytes",
+                    descriptor.digest()
+                ),
+            ));
+        }
+        let mut blob = Vec::new();
+        self.pull_blob(reference, descriptor, &mut blob).await?;
+        Ok(blob)
     }
 
     /// The layer `descriptor` names, fetched and read into a tree. Its bytes are checked
@@ -463,8 +543,9 @@ impl RegistryClient {
         reference: &Reference,
         descriptor: &Descriptor,
     ) -> Result<FsTree> {
-        let mut blob = Vec::with_capacity(descriptor.size().min(1 << 30) as usize);
-        self.pull_blob(reference, descriptor, &mut blob).await?;
+        let blob = self
+            .buffered_blob(reference, descriptor, LAYER_LIMIT)
+            .await?;
 
         let media_type = descriptor.media_type().clone();
         let tree =
@@ -479,10 +560,11 @@ impl RegistryClient {
 
     /// `HEAD /v2/<name>/blobs/<digest>`: whether the repository has the blob.
     pub async fn blob_exists(&self, reference: &Reference, digest: &Digest) -> Result<bool> {
-        self.client
+        let client = self.client.for_registry(reference).await;
+        client
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
-        self.client
+        client
             .blob_exists(reference, digest.as_ref())
             .await
             .map_err(|e| self.failed(reference, e))
@@ -496,10 +578,11 @@ impl RegistryClient {
         blob: Vec<u8>,
         digest: &Digest,
     ) -> Result<()> {
-        self.client
+        let client = self.client.for_registry(reference).await;
+        client
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
-        self.client
+        client
             .push_blob(reference, blob, digest.as_ref())
             .await
             .map_err(|e| self.failed(reference, e))?;
@@ -514,10 +597,11 @@ impl RegistryClient {
         from: &Reference,
         digest: &Digest,
     ) -> Result<()> {
-        self.client
+        let client = self.client.for_registry(reference).await;
+        client
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
-        self.client
+        client
             .mount_blob(reference, from, digest.as_ref())
             .await
             .map_err(|e| self.failed(reference, e))
@@ -532,7 +616,8 @@ impl RegistryClient {
         body: Vec<u8>,
         media_type: &MediaType,
     ) -> Result<Digest> {
-        self.client
+        let client = self.client.for_registry(reference).await;
+        client
             .store_auth_if_needed(reference.resolve_registry(), &self.auth)
             .await;
         let digest = format!("{:x}", Sha256::digest(&body))
@@ -545,7 +630,7 @@ impl RegistryClient {
                 format!("its media type {media_type}: {e}"),
             )
         })?;
-        self.client
+        client
             .push_manifest_raw(reference, body, content_type)
             .await
             .map_err(|e| self.failed(reference, e))?;
@@ -555,7 +640,8 @@ impl RegistryClient {
     /// `GET /v2/<name>/tags/list`: the tags in `reference`'s repository, as far as the
     /// registry answers in one page.
     pub async fn list_tags(&self, reference: &Reference) -> Result<Vec<String>> {
-        self.client
+        let client = self.client.for_registry(reference).await;
+        client
             .list_tags(reference, &self.auth, None, None)
             .await
             .map(|response| response.tags)
@@ -824,6 +910,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_registry_reply_is_limited_even_without_a_length() {
+        use bytes::Bytes;
+        use http_body::Frame;
+        use http_body_util::StreamBody;
+
+        let chunks = [Bytes::from(vec![0; REPLY_LIMIT]), Bytes::from_static(b"x")];
+        let frames = futures_util::stream::iter(
+            chunks.map(|bytes| Ok::<_, std::io::Error>(Frame::data(bytes))),
+        );
+        let reply = http::Response::new(Body::wrap(StreamBody::new(frames)));
+        let mut body = bounded(reply, false).into_body();
+        assert_eq!(
+            body.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .len(),
+            REPLY_LIMIT
+        );
+        let error = body.frame().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("8388608"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_descriptor_limits_the_blob_but_not_a_token_or_refusal() {
+        BLOB_LIMIT
+            .scope(3, async {
+                let reply = || http::Response::new(Body::from_bytes("four"));
+                let error = bounded(reply(), false)
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("limit of 3"), "{error}");
+                let mut refusal = reply();
+                *refusal.status_mut() = http::StatusCode::FORBIDDEN;
+                for response in [bounded(refusal, false), bounded(reply(), true)] {
+                    assert_eq!(
+                        response.into_body().collect().await.unwrap().to_bytes(),
+                        "four"
+                    );
+                }
+            })
+            .await;
+    }
+
     #[test]
     fn credentials_become_the_clients() {
         let scratch = Scratch::new("credentials");
@@ -866,7 +1001,10 @@ mod tests {
                 OciDistributionError::UnauthorizedError {
                     url: "https://registry-1.docker.io/v2/nosuchrepo/none/manifests/1".into(),
                 },
-                OciDistributionError::AuthenticationFailure("denied".into()),
+                OciDistributionError::AuthenticationFailure {
+                    status: 403,
+                    reason: "denied".into(),
+                },
             ]
         };
 
@@ -876,7 +1014,7 @@ mod tests {
             anonymous.pull_error(&reference, unauthorized).to_string(),
             "docker.io/nosuchrepo/none:1: not found, or private and pulled without credentials (the registry answers both with 401)"
         );
-        // A token refused carries no status, so it is not said to be a 401.
+        // A refusal by the token service does not say whether the image exists.
         let error = anonymous.pull_error(&reference, token_refused);
         assert!(matches!(error, Error::Unauthorized { .. }), "{error}");
 

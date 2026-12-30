@@ -156,6 +156,8 @@ You don't need to build an image to start. `pull_image` copies an image from a r
 
 If the registry needs credentials, pass them as `auth`: a username with a password or access token, or a bearer token. Without `auth`, pulls and pushes are anonymous. These credentials are for the registry, not for the VirtX server.
 
+For pulls and pushes, the registry can name an HTTPS token service in its own `401` at `/v2/`. Only give credentials to a registry you trust to choose that service. Token requests do not follow redirects.
+
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
@@ -203,6 +205,12 @@ client.push_image("ghcr.io/me/jq:1", Some(auth)).complete(true).await?;
 
 </TabItem>
 </Tabs>
+
+### Pull limits
+
+Pulls, including those for a build's base image, accept up to 8 MiB each for a manifest, index, config, token or error response. A layer can be up to 2 GiB as downloaded. A blob cannot exceed the size its descriptor gives.
+
+Each layer can expand to 8 GiB of data, 1,000,000 entries including implied directories, and 16 MiB of extended archive metadata. Archive paths can be up to 4,096 bytes long. A job that goes over a limit fails and names the limit.
 
 ### Registries on your own server
 

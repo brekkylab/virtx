@@ -1085,7 +1085,7 @@ fn build_client(options: &Options) -> anyhow::Result<()> {
 fn build_gpu_deps() -> anyhow::Result<()> {
     let scripts = root_path().join("xtask/scripts");
     let mut deps = if cfg!(windows) {
-        let mut ps = Command::new("powershell");
+        let mut ps = windows_powershell();
         ps.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(scripts.join("build-deps.ps1"));
         ps
@@ -1097,6 +1097,15 @@ fn build_gpu_deps() -> anyhow::Result<()> {
     let status = deps.status().context("running build-deps")?;
     ensure!(status.success(), "building the GPU libraries failed");
     Ok(())
+}
+
+/// Windows PowerShell, without the `PSModulePath` it would inherit. PowerShell 7's lists its own
+/// modules first, and Windows PowerShell started with it does not find `Get-FileHash`. Without the
+/// variable it makes its own.
+fn windows_powershell() -> Command {
+    let mut ps = Command::new("powershell");
+    ps.env_remove("PSModulePath");
+    ps
 }
 
 /// The servers named, in one cargo run, each signed. Always with the GPU. A host without a
@@ -2453,6 +2462,13 @@ mod tests {
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect()
         })
+    }
+
+    #[test]
+    fn windows_powershell_does_not_inherit_powershell_7_s_module_path() {
+        let ps = windows_powershell();
+        let changed: Vec<_> = ps.get_envs().collect();
+        assert_eq!(changed, [("PSModulePath".as_ref(), None)]);
     }
 
     #[test]

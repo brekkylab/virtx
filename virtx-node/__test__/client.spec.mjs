@@ -47,6 +47,7 @@ test('an image is named by the object it was given', () => {
 test('a recipe chains steps and gives them in wire order', () => {
   const recipe = new virtx.Recipe('alpine:3.20')
   assert.equal(recipe.run('apk add jq'), recipe)
+  assert.equal(recipe.run('install', [{ id: 'npm' }]), recipe)
   assert.equal(recipe.env('A', '1'), recipe)
   assert.equal(recipe.workdir('/app'), recipe)
   assert.equal(recipe.copy('/src/tool', '/usr/bin/'), recipe)
@@ -55,6 +56,7 @@ test('a recipe chains steps and gives them in wire order', () => {
     base: 'alpine:3.20',
     steps: [
       { run: 'apk add jq' },
+      { run_with_secrets: { command: 'install', mounts: [{ id: 'npm' }] } },
       { env: { key: 'A', value: '1' } },
       { workdir: '/app' },
       { copy: { from: '/src/tool', to: '/usr/bin/' } },

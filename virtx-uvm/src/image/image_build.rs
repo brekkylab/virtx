@@ -7,7 +7,7 @@
 //! by the client. `ENV` and `WORKDIR` change only the config, which every later `RUN` runs under
 //! and the image keeps.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -92,8 +92,31 @@ pub async fn build_step(
     spec: &MachineSpec,
     report: impl FnMut(String) + Send,
 ) -> Result<()> {
+    build_step_with_secrets(
+        store,
+        image,
+        layers,
+        step,
+        &BTreeMap::new(),
+        (vm, spec),
+        report,
+    )
+    .await
+}
+
+/// Like [`build_step`], with a build's secrets available only to the steps that
+/// mount them. Such a step's output stays out of the build log.
+pub async fn build_step_with_secrets(
+    store: &Store,
+    image: &mut ImageConfiguration,
+    layers: &mut Vec<Digest>,
+    step: &Step,
+    secrets: &BTreeMap<String, String>,
+    machine: (&[OsString], &MachineSpec),
+    report: impl FnMut(String) + Send,
+) -> Result<()> {
     let before = layers.len();
-    step_further(store, image, layers, step, vm, spec, report).await?;
+    step_further(store, image, layers, step, secrets, machine, report).await?;
     let layered = layers.len() > before;
     let mut history = image.history().clone().unwrap_or_default();
     let told = history
@@ -119,11 +142,12 @@ async fn step_further(
     image: &mut ImageConfiguration,
     layers: &mut Vec<Digest>,
     step: &Step,
-    vm: &[OsString],
-    spec: &MachineSpec,
+    secrets: &BTreeMap<String, String>,
+    (vm, spec): (&[OsString], &MachineSpec),
     mut report: impl FnMut(String) + Send,
 ) -> Result<()> {
     let mut config = image.config().clone().unwrap_or_default();
+    let mut files = BTreeMap::new();
     let command = match step {
         Step::Env { key, value } => {
             let mut env = config.env().clone().unwrap_or_default();
@@ -155,6 +179,18 @@ async fn step_further(
             return Ok(());
         }
         Step::Run(command) => command,
+        Step::RunWithSecrets { mounts, command } => {
+            for mount in mounts {
+                let Some(value) = secrets.get(&mount.id) else {
+                    return Err(Error::Machine(machine::Error::NotStarted(format!(
+                        "missing build secret {}",
+                        mount.id
+                    ))));
+                };
+                files.insert(mount.path(), value.clone());
+            }
+            command
+        }
     };
 
     let rootfs = {
@@ -210,7 +246,8 @@ async fn step_further(
     let cmd = cmd.map(str::to_owned).to_vec();
     let (lines, mut said) = tokio::sync::mpsc::unbounded_channel();
     let ran = tokio::task::spawn_blocking(move || {
-        machine.exec(cmd, false, Default::default(), None)?;
+        let private = !files.is_empty();
+        machine.exec_with_secrets(cmd, false, Default::default(), None, files)?;
         let id = loop {
             match machine.recv() {
                 Some(CtrlResp::Started(started)) => {
@@ -229,7 +266,10 @@ async fn step_further(
                 Some(CtrlResp::Stdout { id: of, line } | CtrlResp::Stderr { id: of, line })
                     if of == id =>
                 {
-                    let _ = lines.send(line);
+                    // Output can contain the file verbatim, even across several lines.
+                    if !private {
+                        let _ = lines.send(line);
+                    }
                 }
                 Some(CtrlResp::Exited { id: of, code, .. }) if of == id => return Ok(code),
                 Some(_) => {}

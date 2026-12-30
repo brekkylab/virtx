@@ -84,8 +84,10 @@ class Recipe {
     this.steps = [...steps]
   }
 
-  run(command) {
-    this.steps.push({ run: command })
+  run(command, mounts) {
+    this.steps.push(
+      mounts === undefined ? { run: command } : { run_with_secrets: { command, mounts } },
+    )
     return this
   }
 
@@ -304,9 +306,9 @@ class Client {
   }
 
   // Starts the build: the job, and its log as the job's `log`.
-  buildImage(recipe, reference) {
+  buildImage(recipe, reference, secrets) {
     const declared = recipe instanceof Recipe ? recipe.toJSON() : recipe
-    return this._imageJob('virtx_client_build_image', { recipe: declared, reference })
+    return this._imageJob('virtx_client_build_image', { recipe: declared, reference, secrets })
   }
 
   pullImage(reference, auth) {

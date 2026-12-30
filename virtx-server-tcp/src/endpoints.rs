@@ -45,8 +45,8 @@ use virtx_uvm::{
     ImageConfiguration, ImageHold, ImageStore, ImageStoreError, LOG_LIMIT, MachineError,
     MachineSpec, NoRoom, Os, PublicImages, PublicRegistries, Reference, RegistryClient,
     RegistryError, RegistryProxy, RegistryServer, Sandbox, SandboxError, StorageBackend,
-    UnknownSandbox, Volume, VolumeError, VolumeStore, based_on, build_step, park_after,
-    signal_number,
+    UnknownSandbox, Volume, VolumeError, VolumeStore, based_on, build_step_with_secrets,
+    park_after, signal_number,
 };
 
 use virtx_uvm::{PackageStore, ProjectError, ProjectId};
@@ -1313,6 +1313,7 @@ async fn copy_context(
 
 async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whole) -> Answer {
     let args: ImageBuildArgs = body(&request)?;
+    args.check_secrets().map_err(invalid)?;
     let reference = reference(&args.reference)?;
     if args.recipe.base != "scratch" {
         self::reference(&args.recipe.base)?;
@@ -1337,7 +1338,10 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
     // boot one at a time -- so a build there is none for is refused `503` as a sandbox is,
     // rather than failing as a job. It is held from then on, its base's pull and the steps
     // before its first `RUN` included.
-    let boots = recipe.steps.iter().any(|step| matches!(step, Step::Run(_)));
+    let boots = recipe
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Run(_) | Step::RunWithSecrets { .. }));
     let room = match boots {
         true => virtx_uvm::admit(&BUILD_MACHINE)?,
         false => None,
@@ -1363,13 +1367,13 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
             let steps = recipe.steps.len();
             for (index, step) in recipe.steps.iter().enumerate() {
                 report(format!("STEP {}/{steps}: {step}", index + 1));
-                build_step(
+                build_step_with_secrets(
                     &images,
                     &mut image,
                     &mut layers,
                     step,
-                    &vm,
-                    &BUILD_MACHINE,
+                    &args.secrets,
+                    (&vm, &BUILD_MACHINE),
                     &mut report,
                 )
                 .await?;

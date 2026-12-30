@@ -29,7 +29,7 @@ pub use backend::StorageBackend;
 pub use files::Files;
 pub use fstree::*;
 pub use image::{
-    image_build::{Error as BuildError, based_on, build_step},
+    image_build::{Error as BuildError, based_on, build_step, build_step_with_secrets},
     registry_client::{
         Error as RegistryError, ProxyPass, ProxyRefusal, PublicImages, Reference, RegistryClient,
         RegistryProxy,

@@ -72,6 +72,7 @@ from virtx import Client, Recipe
 async def main() -> None:
     async with Client.spawn() as client:
         recipe = Recipe("alpine:latest").run("apk add --no-cache jq")
+        # RUN --mount=type=secret,id=npm → build_image(recipe, tag, secrets={"npm": token})
         await client.build_image(recipe, "jq:latest").complete(print=True)
 
         sandbox = await client.create_sandbox("jq:latest")
@@ -102,6 +103,7 @@ async function main() {
   const client = Client.spawn()
   try {
     const recipe = new Recipe('alpine:latest').run('apk add --no-cache jq')
+    // RUN --mount=type=secret,id=npm → buildImage(recipe, tag, { npm: token })
     await client.buildImage(recipe, 'jq:latest').complete({ print: true })
 
     const sandbox = await client.createSandbox('jq:latest')
@@ -138,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::spawn_virtx([] as [&str; 0]).await?;
 
     let recipe = Recipe::new("alpine:latest").step("apk add --no-cache jq");
+    // RUN --mount=type=secret,id=npm → build_image_with_secrets(recipe, tag, secrets)
     client.build_image(recipe, "jq:latest").complete(true).await?;
 
     let sandbox = client

@@ -29,6 +29,7 @@ def test_an_image_name_is_written_as_the_wire_has_it() -> None:
 def test_a_recipe_collects_its_steps_as_the_wire_has_them() -> None:
     recipe = Recipe("alpine:3.20")
     assert recipe.run("apk add jq") is recipe
+    assert recipe.run("install", mounts=[{"id": "npm"}]) is recipe
     assert recipe.env("A", "1") is recipe
     assert recipe.workdir("/app") is recipe
     assert recipe.copy("/src/tool", "/usr/bin/") is recipe
@@ -37,6 +38,7 @@ def test_a_recipe_collects_its_steps_as_the_wire_has_them() -> None:
         "base": "alpine:3.20",
         "steps": [
             {"run": "apk add jq"},
+            {"run_with_secrets": {"command": "install", "mounts": [{"id": "npm"}]}},
             {"env": {"key": "A", "value": "1"}},
             {"workdir": "/app"},
             {"copy": {"from": "/src/tool", "to": "/usr/bin/"}},

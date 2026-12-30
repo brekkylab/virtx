@@ -26,24 +26,27 @@ See [Working with images](/docs/tutorials/images/).
 
 **Job.** Builds `recipe` and points `reference` (`name:tag`) at the result.
 
+For a [secret mount](/docs/tutorials/images/), pass the contents separately from the recipe. Python takes `recipe.run("install", mounts=[{"id": "key"}])` and `client.build_image(recipe, tag, secrets={"key": value})`. Node and the browser take `recipe.run('install', [{ id: 'key' }])` and `client.buildImage(recipe, tag, { key: value })`. In Rust, use `Step::RunWithSecrets` or parse the Dockerfile and call `client.build_image_with_secrets(recipe, tag, secrets)` with a `BTreeMap<String, String>`.
+
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">
 
 ```python
-def build_image(recipe: Recipe | Mapping[str, Any], reference: str) -> StartedJob[ImageJob, ImageJobEntry]
+def build_image(recipe: Recipe | Mapping[str, Any], reference: str, *, secrets: Mapping[str, str] | None = None) -> StartedJob[ImageJob, ImageJobEntry]
 ```
 
 </TabItem>
 <TabItem label="Node.js" icon="node">
 
 ```ts
-buildImage(recipe: Recipe | ReturnType<Recipe['toJSON']>, reference: string): StartedJob<ImageJob, ImageJobEntry>
+buildImage(recipe: Recipe | ReturnType<Recipe['toJSON']>, reference: string, secrets?: Record<string, string>): StartedJob<ImageJob, ImageJobEntry>
 ```
 
 </TabItem>
 <TabItem label="Rust" icon="seti:rust">
 
 ```rust
+pub fn build_image_with_secrets(&self, recipe: Recipe, reference: impl Into<String>, secrets: BTreeMap<String, String>) -> StartedJob<ImageJob, ImageJobEntry>
 pub fn build_image(&self, recipe: Recipe, reference: impl Into<String>) -> StartedJob<ImageJob, ImageJobEntry>
 ```
 

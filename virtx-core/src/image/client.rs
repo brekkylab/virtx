@@ -41,6 +41,7 @@ pub(crate) async fn build(
     client: &Client,
     recipe: super::Recipe,
     reference: String,
+    secrets: std::collections::BTreeMap<String, String>,
     _context: Option<(&std::path::Path, Option<&std::path::Path>)>,
 ) -> Result<ImageJob, Error> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -51,7 +52,11 @@ pub(crate) async fn build(
         .then(|| recipe.clone());
     #[cfg(not(target_arch = "wasm32"))]
     let recipe = super::context::upload(client, recipe, _context).await?;
-    let args = ImageBuildArgs { recipe, reference };
+    let args = ImageBuildArgs {
+        recipe,
+        reference,
+        secrets,
+    };
     let start = || {
         client
             .wire()

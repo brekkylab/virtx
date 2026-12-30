@@ -173,8 +173,15 @@ impl Client {
     pub async fn call(&self, name: &str, args: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
         match name {
             "build_image" => {
-                let ImageBuildArgs { recipe, reference } = read(args)?;
-                json(self.build_image(recipe, reference).await)
+                let ImageBuildArgs {
+                    recipe,
+                    reference,
+                    secrets,
+                } = read(args)?;
+                json(
+                    self.build_image_with_secrets(recipe, reference, secrets)
+                        .await,
+                )
             }
             "pull_image" => {
                 let ImagePullArgs { reference, auth } = read(args)?;

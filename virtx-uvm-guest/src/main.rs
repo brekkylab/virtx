@@ -1270,7 +1270,8 @@ fn serve() -> io::Result<()> {
                 stdin,
                 env,
                 cwd,
-            } => exec(&out, &stdins, cmd, stdin, env, cwd),
+                secrets,
+            } => exec(&out, &stdins, cmd, stdin, env, cwd, secrets),
             // Handed to its writer, never written here: a process not reading holds up no other.
             // Answered `Closed` at once for a process with no stdin here. An `eof` not queued
             // leaves the stdin open.
@@ -1363,6 +1364,68 @@ fn find_in(dev: &Path, ports: &Path, name: &str, wait: Duration) -> io::Result<P
     }
 }
 
+/// Only an empty mount point touches the upper disk. No command is running while
+/// the build machine sets these up, so no component can change under the walk.
+fn mount_secret(path: &Path, value: &str, parents: &mut Vec<PathBuf>) -> io::Result<bool> {
+    let mut dir = PathBuf::from("/");
+    for part in path.parent().unwrap().components().skip(1) {
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&dir)?;
+                parents.push(dir.clone());
+            }
+            _ => return Err(io::Error::other("secret parent is not a directory")),
+        }
+    }
+    let created = match File::create_new(path) {
+        Ok(_) => true,
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(path)?.is_file() =>
+        {
+            false
+        }
+        Err(e) => return Err(e),
+    };
+    // /dev/shm is a fresh tmpfs in this machine. Drop the name as soon as the
+    // bind mount holds the file, before the command can see the staging path.
+    let source = "/dev/shm/.virtx-secret";
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(source)?;
+    file.write_all(value.as_bytes())?;
+    drop(file);
+    let target = path.to_str().unwrap();
+    mount(Some(source), target, None, libc::MS_BIND, None)?;
+    fs::remove_file(source)?;
+    mount(
+        None,
+        target,
+        None,
+        libc::MS_BIND
+            | libc::MS_REMOUNT
+            | libc::MS_RDONLY
+            | libc::MS_NOSUID
+            | libc::MS_NODEV
+            | libc::MS_NOEXEC,
+        None,
+    )?;
+    Ok(created)
+}
+
+fn remove_mount_point(path: &str) -> io::Result<()> {
+    let target = std::ffi::CString::new(path)?;
+    // SAFETY: target is a live, nul-terminated path.
+    if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    fs::remove_file(path)
+}
+
 /// Start `cmd` in a process group of its own, its stdin a pipe if `stdin`, answer the host with
 /// its pid -- before anything it writes, which goes after -- and send how it ended once it has.
 fn exec(
@@ -1372,7 +1435,23 @@ fn exec(
     stdin: bool,
     env: BTreeMap<String, String>,
     cwd: Option<String>,
+    secrets: BTreeMap<String, String>,
 ) {
+    let mut created = Vec::new();
+    let mut parents = Vec::new();
+    for (path, value) in secrets {
+        match mount_secret(Path::new(&path), &value, &mut parents) {
+            Ok(true) => created.push(path),
+            Ok(false) => {}
+            Err(e) => {
+                send(
+                    out,
+                    &CtrlResp::Started(Err(format!("mounting secret at {path}: {e}"))),
+                );
+                return;
+            }
+        }
+    }
     let mut command = Command::new(&cmd[0]);
     command
         .args(&cmd[1..])
@@ -1436,7 +1515,28 @@ fn exec(
         // running in the background (`server &`) holds open for as long as that runs. What it
         // wrote before it ended is said first, so its end is the last thing said of it: each
         // pipe read up to what was in it as the process ended, or to its end if sooner.
-        let code = code(&mut child);
+        let mut code = code(&mut child);
+        if !created.is_empty() {
+            for path in created {
+                if remove_mount_point(&path).is_err() && code == 0 {
+                    code = 1;
+                }
+            }
+            // Keep any directory the command populated.
+            for dir in parents.into_iter().rev() {
+                if let Err(e) = fs::remove_dir(dir)
+                    && !matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    )
+                    && code == 0
+                {
+                    code = 1;
+                }
+            }
+            // SAFETY: sync takes no arguments. Persist removals before the host reads the layer.
+            unsafe { libc::sync() };
+        }
         // Killed, and the kernel's OOM killer killed in its cgroup, or it was killed for
         // thrashing at its limit: its memory ran out. Read before the cgroup goes.
         let starved = cgroup.as_ref().and_then(|own| WATCHED.remove(own));

@@ -224,7 +224,7 @@ An image job copies an image between the server's [images](#images) and another 
 | `GET /images/jobs/` | | `200`, array of image jobs |
 | `POST /images/jobs/pull/` | `{reference, auth?}` | `201`, the job |
 | `POST /images/jobs/push/` | `{reference, auth?}` | `201`, the job |
-| `POST /images/jobs/build/` | `{recipe, reference}` | `201`, the job |
+| `POST /images/jobs/build/` | `{recipe, reference, secrets?}` | `201`, the job |
 | `GET /images/jobs/{id}` | | `200`, the job |
 | `DELETE /images/jobs/{id}` | | `204` |
 | `GET /images/jobs/{id}/events` | | `200`, its [log](#events) |
@@ -252,7 +252,12 @@ The job then fails, its `error` naming the host.
 A build builds an image from `recipe` into the server's images and tags it `reference`, as a push of it would.
 The image's history keeps each step as its Dockerfile instruction, in `created_by`; its config's labels `org.opencontainers.image.base.name` and `org.opencontainers.image.base.digest` name its base as `recipe` does and by the base's digest on the server, in place of any the base had. A build keeps no time in the image, so the same recipe over the same base builds the same image.
 
-`recipe` is `{"v": 1, "base", "steps"}`, each step one of `{"run": command}`, `{"env": {"key", "value"}}`, `{"workdir": directory}` and `{"copy": {"digest", "to"}}`.
+`recipe` is `{"v": 1, "base", "steps"}`, each step one of `{"run": command}`, `{"run_with_secrets": {"command", "mounts": [{"id", "target"?}, ...]}}`, `{"env": {"key", "value"}}`, `{"workdir": directory}` and `{"copy": {"digest", "to"}}`.
+
+`secrets` maps ids to UTF-8 file contents. A `run_with_secrets` mounts only the files it names, read-only, at `target` or `/run/secrets/<id>`. Use letters and digits from ASCII, `.`, `_` and `-` in an id, except `.` and `..` alone. Each target is a distinct absolute file path outside `/dev`, `/proc` and `/sys`, without empty, `.` or `..` segments, commas or whitespace. The server refuses the build with `400` before starting a job if a step lacks a requested secret, has no mounts or mounts more than 1 MiB of contents. An older server refuses the unknown step.
+
+The server MUST keep these files outside the image and the values out of the job and its log. The history names the mounts and the command. The job omits that command's stdout and stderr. A command can still copy the file into the image or send its contents elsewhere. Only build trusted recipes with secrets.
+
 A `copy` puts the file or directory in the tar named by `digest`, at `to` in the image, owned by root and with each file's mode: a file at `to`, or in it where `to` ends with `/` or is a directory; a directory's contents under `to`.
 `to`'s directories are followed through the image's symlinks, and a relative `to` is under the working directory.
 Before requesting a build the client packs each source as an uncompressed tar of at most 512 MiB and 250,000 entries including the first. The client checks both limits before upload. It follows a symlink named as the source and preserves symlinks inside a directory. The first entry is a single file by its source basename, or `.` for a directory followed by its contents in name order. Paths are relative, with no `..` components. Entries have owner and group 0, mtime 0 and their original modes.

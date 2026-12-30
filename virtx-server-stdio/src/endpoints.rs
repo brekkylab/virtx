@@ -39,7 +39,7 @@ use virtx_uvm::{
     DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Digest, Files, HostPaths, ImageConfiguration, ImageHold,
     ImageStore, ImageStoreError, LOG_LIMIT, MachineError, MachineSpec, Os, Project, ProjectError,
     Reference, RegistryClient, RegistryServer, Sandbox, SandboxError, Volume, VolumeError,
-    VolumeStore, based_on, build_step, park_after, signal_number,
+    VolumeStore, based_on, build_step_with_secrets, park_after, signal_number,
 };
 use virtx_uvm::{PackageStore, ProjectId};
 
@@ -671,6 +671,7 @@ async fn copy_context(
 
 async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whole) -> Answer {
     let args: ImageBuildArgs = body(&request)?;
+    args.check_secrets().map_err(invalid)?;
     let reference = reference(&args.reference)?;
     if args.recipe.base != "scratch" {
         self::reference(&args.recipe.base)?;
@@ -699,21 +700,24 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
             let steps = recipe.steps.len();
             for (index, step) in recipe.steps.iter().enumerate() {
                 report(format!("STEP {}/{steps}: {step}", index + 1));
-                build_step(
+                build_step_with_secrets(
                     &images,
                     &mut image,
                     &mut layers,
                     step,
-                    &vm,
-                    &MachineSpec {
-                        vcpus: DEFAULT_VCPUS,
-                        ram_mib: DEFAULT_MEMORY_MIB,
-                        gpu: false,
-                        gpu_memory_mib: None,
-                        network: true,
-                        outward: None,
-                        egress_policy: None,
-                    },
+                    &args.secrets,
+                    (
+                        &vm,
+                        &MachineSpec {
+                            vcpus: DEFAULT_VCPUS,
+                            ram_mib: DEFAULT_MEMORY_MIB,
+                            gpu: false,
+                            gpu_memory_mib: None,
+                            network: true,
+                            outward: None,
+                            egress_policy: None,
+                        },
+                    ),
                     &mut report,
                 )
                 .await?;

@@ -70,9 +70,12 @@ class Recipe:
         self.base = base
         self.steps: list[Mapping[str, Any]] = list(steps)
 
-    def run(self, command: str) -> Recipe:
+    def run(self, command: str, *, mounts: Iterable[Mapping[str, str]] | None = None) -> Recipe:
         """A command, run through ``sh -c`` with every earlier ``env``."""
-        self.steps.append({"run": command})
+        if mounts is None:
+            self.steps.append({"run": command})
+        else:
+            self.steps.append({"run_with_secrets": {"command": command, "mounts": list(mounts)}})
         return self
 
     def env(self, key: str, value: str) -> Recipe:

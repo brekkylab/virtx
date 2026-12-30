@@ -193,7 +193,18 @@ impl Client {
         recipe: Recipe,
         reference: impl Into<String>,
     ) -> Result<ImageJob, Error> {
-        image::client::build(self, recipe, reference.into(), None).await
+        self.build_image_with_secrets(recipe, reference, Default::default())
+            .await
+    }
+
+    /// Build with the contents of the recipe's secret mounts, keyed by id.
+    pub async fn build_image_with_secrets(
+        &self,
+        recipe: Recipe,
+        reference: impl Into<String>,
+        secrets: std::collections::BTreeMap<String, String>,
+    ) -> Result<ImageJob, Error> {
+        image::client::build(self, recipe, reference.into(), secrets, None).await
     }
 
     /// Start pulling `reference` from its registry, to point it at what it pulls; without

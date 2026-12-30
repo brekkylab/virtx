@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// The largest frame either end reads.
-const MAX_FRAME: usize = 16 << 20;
+pub const MAX_FRAME: usize = 16 << 20;
 
 /// The name of the virtio-console port the channel runs on inside the machine.
 pub const PORT_NAME: &str = "virtx-ctrl";
@@ -346,6 +346,9 @@ pub struct IoMeta {
     pub len: u64,
     /// When it was last modified, since the Unix epoch.
     pub modified: Option<Duration>,
+    /// A regular file's inode, change time in seconds and nanoseconds within that second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<(u64, i64, i64)>,
 }
 
 /// Why the guest did not do what it was asked.

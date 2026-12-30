@@ -4544,15 +4544,28 @@ async fn a_put_to_a_sandbox_s_file_answers_the_etag_of_the_file_it_wrote(home: H
         (StatusCode::OK, Some(put.as_str()))
     );
 
-    // The tag a write was answered is the one the next write is taken over. That write is
-    // longer: a tag is a file's length and time, and the guest's file times move a clock tick at
-    // a time, so two writes in a row can have one time.
-    let (status, again) = sent(Method::PUT, Some(&put), "three").await;
+    // Replacing a file with one of the same length must invalidate the previous tag.
+    let (status, again) = sent(Method::PUT, Some(&put), "two").await;
+    assert_ne!(again.as_deref(), Some(put.as_str()));
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, got) = sent(Method::GET, None, "").await;
     assert_eq!(got, again);
     let (status, _) = sent(Method::PUT, Some(&put), "old").await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+
+    // A command in the guest can change a file in place and restore its exact mtime.
+    let rewrite = async |text: &str| {
+        let cmd = format!("cd /tmp && printf {text} >a.txt && touch -t 202001011000 a.txt");
+        let (_, code) = run(&sandbox, &["sh", "-ec", &cmd], None).await.unwrap();
+        assert_eq!(code, 0);
+        sent(Method::GET, None, "").await.1.unwrap()
+    };
+    let first = rewrite("abc").await;
+    let second = rewrite("xyz").await;
+    assert_ne!(first, second);
+    let (status, _) = sent(Method::PUT, Some(&first), "old").await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(sent(Method::GET, None, "").await.1, Some(second));
     close(sandbox).await;
 }
 
@@ -4664,11 +4677,18 @@ async fn of_two_conditional_writes_to_a_mounted_volume_s_file_one_lands(home: Ho
 
     home.volumes.create("data").unwrap();
     let mounting = SandboxCreateArgs {
-        volumes: vec![VolumeMount {
-            volume: Some("data".into()),
-            path: "/data".into(),
-            readonly: false,
-        }],
+        volumes: vec![
+            VolumeMount {
+                volume: Some("data".into()),
+                path: "/data".into(),
+                readonly: false,
+            },
+            VolumeMount {
+                volume: Some("data".into()),
+                path: "/readonly".into(),
+                readonly: true,
+            },
+        ],
         ..small()
     };
     let sandbox = home.sandbox(&mounting, None).await;
@@ -4709,6 +4729,30 @@ async fn of_two_conditional_writes_to_a_mounted_volume_s_file_one_lands(home: Ho
             tag(true, there.clone()).await,
             etag,
             "{there}: one file, one tag"
+        );
+
+        let head = Request::head(format!("/sandboxes/s/files/readonly/{there}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(true, head).await.headers()[header::ETAG], etag);
+        let list = Request::builder()
+            .method("PROPFIND")
+            .uri("/sandboxes/s/files/readonly/")
+            .header("Depth", "1")
+            .body(Body::empty())
+            .unwrap();
+        let response = send(true, list).await;
+        assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+        let xml = response.into_body().collect().await.unwrap().to_bytes();
+        let href = format!("/readonly/{there}</D:href>");
+        let entry = std::str::from_utf8(&xml)
+            .unwrap()
+            .split("</D:response>")
+            .find(|entry| entry.contains(&href))
+            .expect("the read-only mount lists the file");
+        assert!(
+            entry.contains(&format!("<D:getetag>{etag}</D:getetag>")),
+            "{entry}"
         );
 
         for (path, condition, value) in [

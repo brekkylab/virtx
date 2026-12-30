@@ -26,6 +26,16 @@ pub(super) struct Files {
 }
 
 impl Files {
+    /// A volume file must have the same tag through either path, including on read-only mounts.
+    fn in_volume(&self, path: &str) -> bool {
+        self.mounts.iter().any(|(mount, _)| {
+            path == mount
+                || path
+                    .strip_prefix(mount)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     /// Ask `request` of the guest, with `data` to write, off the runtime's threads.
     async fn io(&self, request: IoReq, data: Vec<u8>) -> io::Result<(IoResp, Vec<u8>)> {
         let machine = Arc::clone(&self.machine);
@@ -47,8 +57,10 @@ impl Files {
 
 impl Filesystem for Files {
     async fn stat(&self, path: &str) -> io::Result<Meta> {
-        match self.io(IoReq::Stat { path: at(path) }, Vec::new()).await? {
-            (IoResp::Meta(meta), _) => Ok(described(&meta)),
+        let path = at(path);
+        let volume = self.in_volume(&path);
+        match self.io(IoReq::Stat { path }, Vec::new()).await? {
+            (IoResp::Meta(meta), _) => Ok(described(&meta, volume)),
             _ => Err(io::Error::other(
                 "the agent answered a stat with no metadata",
             )),
@@ -56,7 +68,9 @@ impl Filesystem for Files {
     }
 
     async fn read_dir(&self, path: &str) -> io::Result<Vec<Entry>> {
-        let request = IoReq::ReadDir { path: at(path) };
+        let path = at(path);
+        let volume = self.in_volume(&path);
+        let request = IoReq::ReadDir { path };
         let IoResp::Entries(entries) = self.io(request, Vec::new()).await?.0 else {
             return Err(io::Error::other(
                 "the agent answered a listing with no entries",
@@ -66,7 +80,7 @@ impl Filesystem for Files {
             .into_iter()
             .map(|(name, meta)| Entry {
                 name,
-                meta: described(&meta),
+                meta: described(&meta, volume),
             })
             .collect())
     }
@@ -183,12 +197,18 @@ fn at(path: &str) -> String {
     format!("/{path}")
 }
 
-fn described(meta: &IoMeta) -> Meta {
+fn described(meta: &IoMeta, volume: bool) -> Meta {
+    // A guest command can restore mtime after an in-place write. The inode
+    // distinguishes replacements and ctime changes even when mtime is restored.
+    let etag = meta
+        .version
+        .filter(|_| !volume)
+        .map(|(ino, secs, nanos)| format!("\"{:x}-{ino:x}-{secs:x}-{nanos:x}\"", meta.len));
     Meta {
         is_dir: meta.is_dir,
         size: meta.len,
         modified: meta.modified.map(|since| UNIX_EPOCH + since),
-        etag: None,
+        etag,
     }
 }
 

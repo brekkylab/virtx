@@ -1667,12 +1667,28 @@ fn files(mut port: File) -> io::Result<()> {
         };
         let mut read = Vec::new();
         let answer = file_io(request, &data, &mut read).unwrap_or_else(IoResp::Failed);
+        if matches!(answer, IoResp::Entries(_)) {
+            send_listing(&mut port, &answer)?;
+            continue;
+        }
         wire::send(&mut port, &answer)?;
         if answer == IoResp::Data {
             wire::send_data(&mut port, &read)?;
         }
     }
     Ok(())
+}
+
+/// Refuse a listing that outgrows a frame before writing any of it, so the
+/// next request still starts on a frame boundary.
+fn send_listing(port: &mut impl io::Write, answer: &IoResp) -> io::Result<()> {
+    let bytes = serde_json::to_vec(answer).map_err(io::Error::other)?;
+    if bytes.len() > wire::MAX_FRAME {
+        let failure = IoFailure::Other("directory listing too large".into());
+        wire::send(port, &IoResp::Failed(failure))
+    } else {
+        wire::send_data(port, &bytes)
+    }
 }
 
 /// Do `request`, with `data` to write, and put what it read in `read`.
@@ -1853,6 +1869,9 @@ fn described(meta: &fs::Metadata) -> Option<IoMeta> {
         return None;
     }
     Some(IoMeta {
+        version: kind
+            .is_file()
+            .then(|| (meta.ino(), meta.ctime(), meta.ctime_nsec())),
         is_dir: kind.is_dir(),
         len: if kind.is_dir() { 0 } else { meta.len() },
         modified: meta
@@ -1892,6 +1911,26 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_oversized_listing_leaves_the_next_reply_readable() {
+        let mut port = Vec::new();
+        let meta = IoMeta {
+            is_dir: false,
+            len: 0,
+            modified: None,
+            version: Some((1, 2, 3)),
+        };
+        let entries = vec![("a".repeat(wire::MAX_FRAME), meta)];
+        send_listing(&mut port, &IoResp::Entries(entries)).unwrap();
+        wire::send(&mut port, &IoResp::Done).unwrap();
+        let mut input = port.as_slice();
+        assert!(matches!(
+            wire::recv(&mut input).unwrap(),
+            Some(IoResp::Failed(_))
+        ));
+        assert_eq!(wire::recv(&mut input).unwrap(), Some(IoResp::Done));
     }
 
     #[test]

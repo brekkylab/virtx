@@ -120,9 +120,9 @@ impl Upper {
         upper.kept.then_some(upper)
     }
 
-    /// Delete what sandboxes whose process ended without deleting them left under `dir`, that
-    /// nothing holds: each disk with no record, each record with no disk, each record half
-    /// written, and each lock file with no disk beside it. A disk with its record is kept.
+    /// Where no server holds the sandbox lock, delete disks without records, records without
+    /// disks, partial writes and stray locks. A machine still shutting down can hold a disk
+    /// open, but without a record no server can start it again.
     pub(super) fn sweep(dir: &Path) {
         for id in ids(dir) {
             let path = dir.join(format!("{id}.ext4"));
@@ -230,22 +230,11 @@ fn delete(path: &Path) -> io::Result<()> {
         let _ = fs::remove_file(Record::part(dir, &id));
     }
     let _ = fs::remove_file(part(path));
-    // Leave a disk still in use by a machine shutting down for a later sweep.
-    let vm = crate::lock::machine_path(path);
-    match File::open(&vm) {
-        Ok(file) => {
-            if crate::lock::held(file)? {
-                return Ok(());
-            }
-        }
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let _ = fs::remove_file(vm);
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
+    let _ = fs::remove_file(crate::lock::machine_path(path));
     // What the embedder keeps beside it goes with it ([`Disks::forget`](crate::disks::Disks)).
     if let Err(e) = crate::disks::disks().forget(path) {
         eprintln!("forgetting the disk {}: {e}", path.display());
@@ -476,17 +465,15 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_leaves_a_disk_until_its_machine_ends() {
+    fn a_sweep_deletes_a_disk_its_machine_still_holds() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("busy.ext4");
         fs::write(&path, b"busy").unwrap();
         let machine = crate::lock::machine(&path).unwrap();
+        let disk = File::open(&path).unwrap();
         Upper::sweep(dir.path());
-        assert!(Upper::lives(dir.path()));
-        assert!(path.is_file());
-
+        drop(disk);
         drop(machine);
-        Upper::sweep(dir.path());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -498,15 +485,19 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::write(path.join("in"), b"").unwrap();
         fs::write(lock_path(&path), b"").unwrap();
+        let machine = crate::lock::machine_path(&path);
+        fs::write(&machine, b"").unwrap();
 
         Upper::sweep(dir.path());
         assert!(lock_path(&path).is_file());
+        assert!(machine.is_file());
 
         fs::remove_dir_all(&path).unwrap();
         fs::write(&path, b"").unwrap();
         Upper::sweep(dir.path());
         assert!(!path.exists());
         assert!(!lock_path(&path).exists());
+        assert!(!machine.exists());
     }
 
     #[test]

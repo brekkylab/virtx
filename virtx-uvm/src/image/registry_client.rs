@@ -195,7 +195,7 @@ pub trait PublicImages: Send + Sync {
 }
 
 const REPLY_LIMIT: usize = 8 << 20;
-const LAYER_LIMIT: u64 = 2 << 30;
+pub(super) const LAYER_LIMIT: u64 = 2 << 30;
 
 tokio::task_local! {
     // One client can pull several blobs at once. Follow the pull across redirects

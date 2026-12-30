@@ -611,6 +611,11 @@ Images are listed, tagged and removed with the specification's requests:
 | Export an image | `GET` its manifest, and each blob it names |
 | Import an image | Push each blob, then `PUT` its manifest by tag |
 
+Push a single image manifest. Its layers can be `application/vnd.oci.image.layer.v1.tar`, `application/vnd.oci.image.layer.v1.tar+gzip`, Docker's `application/vnd.docker.image.rootfs.diff.tar.gzip`, or virtx's `application/vnd.erofs.layer.v1`.
+The server keeps the original blobs and manifest at their pushed digests and converts archive layers to EROFS for the VM.
+An upload, including all its chunks, is at most 8 GiB. For an archive layer the stored blob is at most 2 GiB and the uncompressed tar stream, including headers and padding, is at most 8 GiB with at most 1,000,000 entries. The manifest and config are each at most 4 MiB.
+When the manifest is put, an unsupported layer type, a malformed archive or a layer whose uncompressed digest differs from the corresponding `rootfs.diff_ids` entry gives `400 MANIFEST_INVALID` and leaves the tag unchanged.
+
 A sandbox stands on the image it was made from, from its `POST` until its `DELETE`, its VM parked or not, and a build on its base while it runs.
 A `DELETE` that would leave an image a sandbox or a build stands on with no tag -- the image's removal, or the untagging of its last tag -- is refused with `409 Conflict` and the code `DENIED`, and removes nothing.
 So is a `DELETE` that would take away a tag a [package](#packages) names: its untagging, or the removal of the image it points at.

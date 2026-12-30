@@ -766,7 +766,8 @@ impl Store {
                     "rootfs" => {
                         (extension == "erofs" || extension == "vmdk") && rootfs.contains(stem)
                     }
-                    // A lock is needed while its image or tag is there.
+                    // A refused deletion can put a tag back even while its file is absent.
+                    "tag" if extension == "lock" => Self::held(path.clone())?,
                     "image" | "tag" => extension == "json" || path.with_extension("json").is_file(),
                     "origin" => extension == "json" && self.origin_is_whole(&path),
                     _ => extension == "json",
@@ -877,6 +878,15 @@ impl Store {
         }))
     }
 
+    /// Reserve every name before removing any. A backend can refuse a deletion,
+    /// and another store must not generate that name before it is put back.
+    pub(crate) fn reserve_tags(&self, tags: &[Reference]) -> Result<Vec<Locked>> {
+        let _change = self.change()?;
+        tags.iter()
+            .map(|tag| Self::hold(self.tag_path(tag).with_extension("lock")))
+            .collect()
+    }
+
     /// File an unused tag in the repository of the one being moved. Never replace another tag,
     /// including one the backend lists that is not here yet.
     fn retain_tag(
@@ -894,7 +904,10 @@ impl Store {
             let tag = name
                 .parse::<Reference>()
                 .map_err(|e| Error::io("naming a held image", io::Error::other(e)))?;
-            if !reserved.contains(&tag) && self.tag_record(&tag)?.is_none() {
+            if !reserved.contains(&tag)
+                && self.tag_record(&tag)?.is_none()
+                && !Self::held(self.tag_path(&tag).with_extension("lock"))?
+            {
                 self.write_tag(&tag, image, true)?;
                 return Ok(tag);
             }
@@ -1018,10 +1031,7 @@ impl Store {
     fn remove_tag_file(&self, reference: &Reference) -> Result<bool> {
         let path = self.tag_path(reference);
         match fs::remove_file(&path) {
-            Ok(()) => {
-                let _ = fs::remove_file(path.with_extension("lock"));
-                Ok(true)
-            }
+            Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::io(format!("removing {}", path.display()), e)),
         }
@@ -1925,6 +1935,31 @@ mod tests {
             .unwrap();
         assert_eq!(store.prune(Duration::ZERO).unwrap().images, [old]);
         assert_eq!(store.get_tag(&kept).unwrap(), None);
+    }
+
+    #[test]
+    fn a_pending_deletion_reserves_its_name_across_stores_and_prune() {
+        let scratch = Scratch::new("delete-pending");
+        let store = &scratch.0;
+        let old = store.insert_image(&config("old"), &[]).unwrap();
+        let new = store.insert_image(&config("new"), &[]).unwrap();
+        let latest = reference("app:latest");
+        let short = reference(&format!("app:sha256-{}", &old.digest()[..12]));
+        let longer = reference(&format!("app:sha256-{}", &old.digest()[..13]));
+        let _hold = store.hold_image(&old).unwrap();
+        store.insert_tag(&latest, &old).unwrap();
+        store.insert_tag(&short, &new).unwrap();
+        store.insert_tag(&reference("app:stable"), &new).unwrap();
+        let _pending = store.reserve_tags(std::slice::from_ref(&short)).unwrap();
+        let removed = store.remove_tag_record(&short).unwrap();
+        let other = Store::open(store.root()).unwrap();
+        other.prune(Duration::ZERO).unwrap();
+        other.insert_tag(&latest, &new).unwrap();
+        store
+            .restore_tag_record(&short, removed.as_ref(), None)
+            .unwrap();
+        assert_eq!(store.get_tag(&short).unwrap(), Some(new));
+        assert_eq!(store.get_tag(&longer).unwrap(), Some(old));
     }
 
     #[test]

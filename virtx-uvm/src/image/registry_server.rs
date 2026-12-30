@@ -634,10 +634,13 @@ impl RegistryServer {
                 let (store, name, reference) = (store.clone(), name.clone(), reference.clone());
                 tokio::task::spawn_blocking(move || named_by(&store, &name, &reference)).await??
             };
-            let locked = backing.lock_tags(named).await;
+            let locked = backing.lock_tags(named.iter().cloned()).await;
+            let backend = backing.get();
+            let backed = backend.is_some();
             let taken = {
                 let (store, name, reference) = (store.clone(), name.clone(), reference.clone());
                 tokio::task::spawn_blocking(move || {
+                    let pending = backed.then(|| store.reserve_tags(&named)).transpose()?;
                     let mut taken = None;
                     let mut take = |kept: &dyn Fn(&Reference) -> Option<String>| {
                         let held = |tag: &Reference| locked.holds(tag);
@@ -648,13 +651,13 @@ impl RegistryServer {
                         None => take(&|_| None),
                     }
                     let taken = taken.expect("what keeps tags runs their removal");
-                    taken.map(|taken| (taken, locked))
+                    taken.map(|taken| (taken, locked, pending))
                 })
                 .await??
             };
-            let (taken, _locked) = taken;
+            let (taken, _locked, _pending) = taken;
             let mut kept = false;
-            if let Some(backend) = backing.get() {
+            if let Some(backend) = backend {
                 for (at, (tag, _)) in taken.tags.iter().enumerate() {
                     match backend.untag(tag).await {
                         Ok(was) => kept |= was,

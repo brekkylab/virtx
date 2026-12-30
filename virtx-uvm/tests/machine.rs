@@ -4023,6 +4023,14 @@ async fn a_reopened_sandbox_skips_volumes_behind_a_new_symlink(home: Home) {
 
 async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home) {
     home.volumes.create("data").unwrap();
+    let mut kept = home.volumes.create("kept").unwrap();
+    kept.add_source(
+        "notes".into(),
+        virtx_core::RemoteSource::Notion {
+            api_key: "unused".into(),
+        },
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         let outer = home.volumes.create("outer").unwrap();
@@ -4072,9 +4080,11 @@ async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home)
             "symbolic link",
         ),
         (
-            small().volume(VolumeMount::new("/proc").volume("data")),
+            small()
+                .volume(VolumeMount::new("/kept").volume("kept"))
+                .volume(VolumeMount::new("/kept/notes").volume("data")),
             "data",
-            "/proc",
+            "/kept/notes",
             "mount point",
         ),
     ] {

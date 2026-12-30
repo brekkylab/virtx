@@ -47,7 +47,10 @@ impl Files {
 
 impl Filesystem for Files {
     async fn stat(&self, path: &str) -> io::Result<Meta> {
-        match self.io(IoReq::Stat { path: at(path) }, Vec::new()).await? {
+        let path = at(path);
+        // A mounted volume uses its own validator, including the second check in stat_latest.
+        let tag = mounted(&self.mounts, &path).is_none();
+        match self.io(IoReq::Stat { path, tag }, Vec::new()).await? {
             (IoResp::Meta(meta), _) => Ok(described(&meta)),
             _ => Err(io::Error::other(
                 "the agent answered a stat with no metadata",
@@ -56,7 +59,10 @@ impl Filesystem for Files {
     }
 
     async fn read_dir(&self, path: &str) -> io::Result<Vec<Entry>> {
-        let request = IoReq::ReadDir { path: at(path) };
+        let path = at(path);
+        // Ask about a child: the directory itself may be the mount point.
+        let tag = mounted(&self.mounts, &format!("{path}/.")).is_none();
+        let request = IoReq::ReadDir { path, tag };
         let IoResp::Entries(entries) = self.io(request, Vec::new()).await?.0 else {
             return Err(io::Error::other(
                 "the agent answered a listing with no entries",
@@ -188,7 +194,7 @@ fn described(meta: &IoMeta) -> Meta {
         is_dir: meta.is_dir,
         size: meta.len,
         modified: meta.modified.map(|since| UNIX_EPOCH + since),
-        etag: None,
+        etag: meta.etag.clone(),
     }
 }
 

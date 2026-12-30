@@ -24,7 +24,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,8 @@ use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use sha2::{Digest as _, Sha256};
 
 mod legacy_volume;
 
@@ -1667,6 +1669,18 @@ fn files(mut port: File) -> io::Result<()> {
         };
         let mut read = Vec::new();
         let answer = file_io(request, &data, &mut read).unwrap_or_else(IoResp::Failed);
+        if matches!(answer, IoResp::Entries(_)) {
+            // Refuse an oversized listing before writing any of its frame. The next
+            // request must still start on a frame boundary.
+            let bytes = serde_json::to_vec(&answer).map_err(io::Error::other)?;
+            if bytes.len() > wire::MAX_FRAME {
+                let failure = IoFailure::Other("directory listing too large".into());
+                wire::send(&mut port, &IoResp::Failed(failure))?;
+            } else {
+                wire::send_data(&mut port, &bytes)?;
+            }
+            continue;
+        }
         wire::send(&mut port, &answer)?;
         if answer == IoResp::Data {
             wire::send_data(&mut port, &read)?;
@@ -1678,13 +1692,12 @@ fn files(mut port: File) -> io::Result<()> {
 /// Do `request`, with `data` to write, and put what it read in `read`.
 fn file_io(request: IoReq, data: &[u8], read: &mut Vec<u8>) -> Result<IoResp, IoFailure> {
     match request {
-        IoReq::Stat { path } => {
-            let meta = fs::symlink_metadata(shown(&path)?).map_err(failed)?;
-            described(&meta)
-                .map(IoResp::Meta)
-                .ok_or(IoFailure::NotFound)
+        IoReq::Stat { path, tag } => {
+            let path = shown(&path)?;
+            let meta = fs::symlink_metadata(&path).map_err(failed)?;
+            described(&path, meta, tag).map(IoResp::Meta)
         }
-        IoReq::ReadDir { path } => {
+        IoReq::ReadDir { path, tag } => {
             let path = shown(&path)?;
             let at_root = path == Path::new("/");
             let mut entries = Vec::new();
@@ -1697,8 +1710,12 @@ fn file_io(request: IoReq, data: &[u8], read: &mut Vec<u8>) -> Result<IoResp, Io
                     continue;
                 }
                 // Not followed: a link is left out, whatever it points at.
-                if let Some(meta) = entry.metadata().ok().as_ref().and_then(described) {
-                    entries.push((name, meta));
+                if let Ok(meta) = entry.metadata() {
+                    match described(&entry.path(), meta, tag) {
+                        Ok(meta) => entries.push((name, meta)),
+                        Err(IoFailure::NotFound) => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             Ok(IoResp::Entries(entries))
@@ -1745,7 +1762,8 @@ fn file_io(request: IoReq, data: &[u8], read: &mut Vec<u8>) -> Result<IoResp, Io
         }
         IoReq::Rename { from, to, keep } => {
             let (from, to) = (below_root(&from)?, below_root(&to)?);
-            if described(&fs::symlink_metadata(&from).map_err(failed)?).is_none() {
+            let meta = fs::symlink_metadata(&from).map_err(failed)?;
+            if !meta.is_file() && !meta.is_dir() {
                 return Err(IoFailure::NotFound);
             }
             if keep
@@ -1847,12 +1865,22 @@ fn open_file(
 }
 
 /// What `meta` is, if it is a file or a directory.
-fn described(meta: &fs::Metadata) -> Option<IoMeta> {
+fn described(path: &Path, mut meta: fs::Metadata, tag: bool) -> Result<IoMeta, IoFailure> {
     let kind = meta.file_type();
     if !kind.is_file() && !kind.is_dir() {
-        return None;
+        return Err(IoFailure::NotFound);
     }
-    Some(IoMeta {
+    // Two writes of the same length can share a guest clock tick, even in place.
+    // Read at most the observed length so a writer appending cannot keep us here.
+    let etag = if tag && kind.is_file() {
+        let file = open_file(path, File::options().read(true), IoFailure::NotFound)?;
+        meta = file.metadata().map_err(failed)?;
+        Some(content_tag(&file, meta.len()).map_err(failed)?)
+    } else {
+        None
+    };
+    Ok(IoMeta {
+        etag,
         is_dir: kind.is_dir(),
         len: if kind.is_dir() { 0 } else { meta.len() },
         modified: meta
@@ -1860,6 +1888,39 @@ fn described(meta: &fs::Metadata) -> Option<IoMeta> {
             .ok()
             .and_then(|at| at.duration_since(UNIX_EPOCH).ok()),
     })
+}
+
+/// Hash the length and each nonzero block with its offset. A hole and the same
+/// bytes written as zeros agree, even when the filesystem reports no holes.
+fn content_tag(file: &File, len: u64) -> io::Result<String> {
+    const BLOCK: u64 = 64 * 1024;
+    let mut digest = Sha256::new();
+    digest.update(len.to_be_bytes());
+    let mut buffer = vec![0; len.min(BLOCK) as usize];
+    let mut at = 0;
+    while at < len {
+        let chunk = &mut buffer[..(len - at).min(BLOCK) as usize];
+        file.read_exact_at(chunk, at)?;
+        if chunk.iter().any(|&byte| byte != 0) {
+            digest.update(at.to_be_bytes());
+            digest.update(chunk);
+        } else if at + BLOCK < len {
+            // SAFETY: this file is open, and read_exact_at ignores the seek position.
+            let data = unsafe { libc::lseek(file.as_raw_fd(), (at + BLOCK) as _, libc::SEEK_DATA) };
+            if data >= 0 {
+                at = data as u64 / BLOCK * BLOCK;
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::ENXIO) => break,
+                Some(libc::EINVAL) => {}
+                _ => return Err(e),
+            }
+        }
+        at += BLOCK;
+    }
+    Ok(format!("\"{:x}\"", digest.finalize()))
 }
 
 /// What failing with `e` is told as. A link at the end of a path, which `O_NOFOLLOW` will not

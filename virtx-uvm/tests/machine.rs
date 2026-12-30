@@ -4508,15 +4508,28 @@ async fn a_put_to_a_sandbox_s_file_answers_the_etag_of_the_file_it_wrote(home: H
         (StatusCode::OK, Some(put.as_str()))
     );
 
-    // The tag a write was answered is the one the next write is taken over. That write is
-    // longer: a tag is a file's length and time, and the guest's file times move a clock tick at
-    // a time, so two writes in a row can have one time.
-    let (status, again) = sent(Method::PUT, Some(&put), "three").await;
+    // Even a write of the same length within a guest clock tick changes the tag.
+    let (status, again) = sent(Method::PUT, Some(&put), "two").await;
+    assert_ne!(again.as_deref(), Some(put.as_str()));
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, got) = sent(Method::GET, None, "").await;
     assert_eq!(got, again);
     let (status, _) = sent(Method::PUT, Some(&put), "old").await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+
+    // A command in the guest can change a file in place and restore its exact mtime.
+    let rewrite = async |text: &str| {
+        let cmd = format!("cd /tmp && printf {text} >a.txt && touch -t 202001011000 a.txt");
+        let (_, code) = run(&sandbox, &["sh", "-ec", &cmd], None).await.unwrap();
+        assert_eq!(code, 0);
+        sent(Method::GET, None, "").await.1.unwrap()
+    };
+    let first = rewrite("abc").await;
+    let second = rewrite("xyz").await;
+    assert_ne!(first, second);
+    let (status, _) = sent(Method::PUT, Some(&first), "old").await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(sent(Method::GET, None, "").await.1, Some(second));
     close(sandbox).await;
 }
 

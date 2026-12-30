@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// The largest frame either end reads.
-const MAX_FRAME: usize = 16 << 20;
+pub const MAX_FRAME: usize = 16 << 20;
 
 /// The name of the virtio-console port the channel runs on inside the machine.
 pub const PORT_NAME: &str = "virtx-ctrl";
@@ -301,9 +301,9 @@ pub enum Taken {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IoReq {
     /// What `path` is: [`IoResp::Meta`].
-    Stat { path: String },
+    Stat { path: String, tag: bool },
     /// The entries of the directory `path`, each by its name: [`IoResp::Entries`].
-    ReadDir { path: String },
+    ReadDir { path: String, tag: bool },
     /// Up to `len` bytes of `path` from `offset`, and never more than [`MAX_DATA`]:
     /// [`IoResp::Data`].
     Read { path: String, offset: u64, len: u64 },
@@ -346,6 +346,9 @@ pub struct IoMeta {
     pub len: u64,
     /// When it was last modified, since the Unix epoch.
     pub modified: Option<Duration>,
+    /// A regular file's content tag when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
 }
 
 /// Why the guest did not do what it was asked.

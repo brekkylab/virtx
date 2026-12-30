@@ -532,10 +532,9 @@ mod tests {
         assert_eq!(labels["maintainer"], "virtx");
     }
 
-    /// A COPY puts a file of this machine, the client's own, in the image, with no machine;
-    /// one from a relative path is refused before the build starts.
+    /// A client uploads a COPY source and the server builds the image without a VM.
     #[tokio::test]
-    async fn a_build_copies_a_file_of_this_machine_and_refuses_a_relative_source() {
+    async fn a_build_copies_a_file_uploaded_by_the_client() {
         let server = Server::spawn("build-copy").await;
         let file = server.home.join("tool");
         std::fs::write(&file, "tool").unwrap();
@@ -561,15 +560,27 @@ mod tests {
             layer.entry(b"usr/bin/tool").unwrap(),
             Some(virtx_uvm::Entry::File { data, .. }) if data == b"tool"
         ));
+    }
 
-        let relative = Recipe::new("scratch").step(Step::copy("tool", "/usr/bin/"));
-        let refused = server
-            .client
-            .build_image(relative, "copied:2")
+    /// An older client can send a path directly. A relative path must never be
+    /// resolved against the server's working directory.
+    #[tokio::test]
+    async fn a_build_refuses_a_relative_source_sent_as_a_path() {
+        let server = Server::spawn("build-relative").await;
+        let args = virtx_core::ImageBuildArgs {
+            recipe: Recipe::new("scratch").step(Step::copy("tool", "/usr/bin/")),
+            reference: "copied:2".to_owned(),
+        };
+        let request = http::Request::post("/images/jobs/build/")
+            .body(axum::body::Body::from(serde_json::to_vec(&args).unwrap()))
+            .unwrap();
+        let Ok(response) = server.app.clone().oneshot(request).await;
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
-            .unwrap_err();
-        assert_eq!(refused.status(), Some(400), "{refused}");
-        assert!(refused.to_string().contains("COPY tool"), "{refused}");
+            .unwrap();
+        let refused = std::str::from_utf8(&body).unwrap();
+        assert!(refused.contains("COPY tool"), "{refused}");
     }
 
     /// A port on local of a sandbox that is not here is `404`.

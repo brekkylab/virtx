@@ -599,14 +599,30 @@ impl Sandbox {
         let (image, layers) = images.get_image(&digest)?.ok_or_else(missing)?;
 
         let mut volume_holds = Vec::new();
+        let mut points = crate::MountPoints::default();
         let volumes = args
             .volumes
             .iter()
             .map(|asked| {
                 // An anonymous one is no volume of the store's: its machine's disk holds it.
-                let path = match &asked.volume {
-                    Some(named) => {
-                        let volume = volumes.open(named)?;
+                let volume = asked
+                    .volume
+                    .as_ref()
+                    .map(|name| volumes.open(name))
+                    .transpose()?;
+                if record.is_none() {
+                    points
+                        .reserve(&asked.path, volume.as_ref())
+                        .map_err(|why| {
+                            Error::Invalid(format!(
+                                "volumes: {} at {}: {why}",
+                                asked.volume.as_deref().unwrap_or("an anonymous volume"),
+                                asked.path
+                            ))
+                        })?;
+                }
+                let path = match volume {
+                    Some(volume) => {
                         volume_holds.push(volume.hold()?);
                         Some(volume.path().to_owned())
                     }

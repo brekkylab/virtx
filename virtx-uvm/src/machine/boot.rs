@@ -304,6 +304,7 @@ pub(super) fn boot(
         );
     }
     let mut holds = Vec::with_capacity(machine.volumes.len());
+    let mut points = crate::MountPoints::default();
     for (i, asked) in machine.volumes.iter().enumerate() {
         let volume = match &asked.path {
             Some(path) => Some(crate::Volume::open(path)?),
@@ -318,16 +319,10 @@ pub(super) fn boot(
             })
         };
         // The guest is given the spelling checked, not the one asked.
-        let at = match crate::mount_point(&asked.at) {
+        let at = match points.reserve(&asked.at, volume.as_ref()) {
             Ok(at) => at,
             Err(why) => return refused(why),
         };
-        if machine.volumes[..i]
-            .iter()
-            .any(|other| crate::mount_point(&other.at).is_ok_and(|other| other == at))
-        {
-            return refused("another volume is mounted there");
-        }
         let Some(volume) = volume else {
             if asked.read_only {
                 return refused("an anonymous volume is not read-only");
@@ -374,7 +369,7 @@ pub(super) fn boot(
             info.mounts.push(wire::Mount::Share {
                 volume: Some(i),
                 tag: tag.clone(),
-                at: format!("{at}/{}", mount.path),
+                at: mount.mount_at(&at),
             });
             shares.push(
                 FsDevice::new_external(&tag, Arc::new(served))

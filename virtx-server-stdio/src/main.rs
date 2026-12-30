@@ -855,6 +855,29 @@ mod tests {
                 other => panic!("{spelled:?}: expected a refusal, got {other:?}"),
             }
         }
+        server.client.create_volume(Some("outer")).await.unwrap();
+        server
+            .client
+            .create_volume_source(
+                "outer",
+                "notes",
+                virtx_core::RemoteSource::Notion {
+                    api_key: "unused".into(),
+                },
+            )
+            .await
+            .unwrap();
+        for inner in [at("/data/notes"), anonymous("//data/notes/", false)] {
+            let args = here()
+                .volume(VolumeMount::new("/data//").volume("outer"))
+                .volume(inner);
+            match server.client.create_sandbox(&args).await {
+                Err(Error::Status(400, body, _)) => {
+                    assert!(body.contains("another volume or source is there"), "{body}");
+                }
+                other => panic!("expected a source collision, got {other:?}"),
+            }
+        }
         // Only the image is missing. /devices is outside /dev, /database is outside /data,
         // and /data comes before its child /data/x.
         let mut args = SandboxCreateArgs::new("nothing:here");

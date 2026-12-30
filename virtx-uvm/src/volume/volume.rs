@@ -213,6 +213,13 @@ pub struct Source {
     pub source: RemoteSource,
 }
 
+impl Source {
+    /// Where this source is mounted in the guest when its volume is at `at`.
+    pub(crate) fn mount_at(&self, at: &str) -> String {
+        format!("{at}/{}", self.path)
+    }
+}
+
 /// A volume held by a sandbox or a machine that mounts it, beside any other, and against its
 /// removal, until this drops.
 #[derive(Debug)]

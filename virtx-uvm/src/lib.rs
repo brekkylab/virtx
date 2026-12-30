@@ -135,6 +135,32 @@ pub(crate) fn mount_point(at: &str) -> std::result::Result<String, &'static str>
     }
 }
 
+/// A volume and each source in it take a mount point in the guest. The sources
+/// can change while a sandbox is parked, so each boot checks them again.
+#[derive(Default)]
+pub(crate) struct MountPoints(std::collections::BTreeSet<String>);
+
+impl MountPoints {
+    pub(crate) fn reserve(
+        &mut self,
+        path: &str,
+        volume: Option<&Volume>,
+    ) -> std::result::Result<String, &'static str> {
+        let at = mount_point(path)?;
+        if !self.0.insert(at.clone()) {
+            return Err("another volume or source is there");
+        }
+        if let Some(volume) = volume {
+            for source in volume.sources() {
+                if !self.0.insert(source.mount_at(&at)) {
+                    return Err("another volume or source is there");
+                }
+            }
+        }
+        Ok(at)
+    }
+}
+
 /// Where virtx keeps what it keeps on this host: `$VIRTX_HOME`, or a `virtx` directory in the
 /// platform's cache directory.
 pub fn cache_root() -> std::path::PathBuf {

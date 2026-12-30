@@ -195,9 +195,9 @@ client.push_image("ghcr.io/me/jq:1", Some(auth)).complete(true).await?;
 
 ### Pull limits
 
-Pulls, including those for a build's base image, accept up to 8 MiB each for a manifest, index, config, token or error response. A layer can be up to 512 MiB as downloaded. A blob cannot exceed the size its descriptor gives.
+Pulls, including those for a build's base image, accept up to 8 MiB each for a manifest, index, config, token or error response. A layer can be up to 2 GiB as downloaded. A blob cannot exceed the size its descriptor gives.
 
-Each layer can expand to 2 GiB of data, 100,000 entries including implied directories, and 16 MiB of extended archive metadata. Archive paths can be up to 4,096 bytes long. A job that goes over a limit fails and names the limit.
+Each layer can expand to 8 GiB of data, 1,000,000 entries including implied directories, and 16 MiB of extended archive metadata. Archive paths can be up to 4,096 bytes long. A job that goes over a limit fails and names the limit.
 
 ### Registries on your own server
 

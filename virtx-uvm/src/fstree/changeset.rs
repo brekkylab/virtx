@@ -72,8 +72,8 @@ impl FsTree {
     }
 }
 
-const MAX_DATA: u64 = 2 << 30;
-const MAX_ENTRIES: usize = 100_000;
+const MAX_DATA: u64 = 8 << 30;
+const MAX_ENTRIES: usize = 1_000_000;
 const MAX_METADATA: u64 = 16 << 20;
 
 /// tar reads GNU long names and pax records into memory before yielding an entry.
@@ -514,7 +514,7 @@ mod tests {
         let blob = gzip.finish().unwrap();
         let error = FsTree::from_changeset(&MediaType::ImageLayerGzip, &blob[..]).unwrap_err();
         assert!(
-            matches!(error, Error::Malformed(_)) && error.to_string().contains("2147483648"),
+            matches!(error, Error::Malformed(_)) && error.to_string().contains("8589934592"),
             "{error}"
         );
     }

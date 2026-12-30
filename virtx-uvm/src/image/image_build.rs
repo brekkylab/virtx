@@ -399,8 +399,10 @@ fn uploaded(store: &Store, layers: &[Digest], digest: &str, to: &str) -> Result<
         let mut entry = entry.map_err(invalid)?;
         let name = entry.path_bytes();
         let relative = name.strip_prefix(b"./").unwrap_or(&name);
-        if index >= 100_000
-            || index > 0 && !directory
+        if index >= virtx_core::MAX_COPY_ENTRIES {
+            return Err(refused("COPY exceeds 250,000 entries"));
+        }
+        if index > 0 && !directory
             || name.len() > 4096
             || !(index == 0 && directory)
                 && (relative.split(|b| *b == b'/').count() > 256
@@ -408,7 +410,7 @@ fn uploaded(store: &Store, layers: &[Digest], digest: &str, to: &str) -> Result<
                         .split(|b| *b == b'/')
                         .any(|part| matches!(part, b"" | b"." | b"..")))
         {
-            return Err(refused("invalid COPY entry path or too many entries"));
+            return Err(refused("invalid COPY entry path"));
         }
         let mut at = root.clone();
         if index != 0 {

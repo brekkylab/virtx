@@ -661,9 +661,12 @@ async fn copy_context(
     Extension(home): Extension<Arc<Home>>,
     axum::extract::Path(digest): axum::extract::Path<String>,
     request: Request,
-) -> StatusCode {
+) -> Result<StatusCode, Refused> {
     let (parts, body) = request.into_parts();
-    home.images.copy_context(parts.method, digest, body).await
+    home.images
+        .copy_context(parts.method, digest, body)
+        .await
+        .map_err(|(status, code, message)| refused(status, code, message))
 }
 
 async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whole) -> Answer {

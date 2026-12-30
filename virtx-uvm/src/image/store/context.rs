@@ -1,17 +1,24 @@
 //! COPY uploads are project-local and immutable. A build holds its inputs from
 //! admission through its last step, including time spent pulling the base.
 
-use std::{fs::File, io::Write, path::PathBuf, time::SystemTime};
+use std::{
+    fs::File,
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
 
 use axum::{
-    body::{Body, to_bytes},
+    body::Body,
     http::{Method, StatusCode},
 };
 use sha2::{Digest as _, Sha256};
 use virtx_core::{MAX_COPY_BYTES, Step};
 
-use super::{Error, Result, Store, write_atomically};
+use super::Store;
 use crate::lock::Locked;
+use futures_util::StreamExt as _;
+use tokio::io::AsyncWriteExt as _;
+use tokio::time::{Instant, timeout_at};
 
 pub struct Contexts(Vec<Locked>);
 
@@ -53,51 +60,118 @@ impl Store {
     }
 
     /// HEAD renews the upload's grace period so it can be reused by the next build.
-    pub async fn copy_context(&self, method: Method, digest: String, body: Body) -> StatusCode {
-        let Some(path) = self.context_path(&digest) else {
-            return StatusCode::BAD_REQUEST;
-        };
-        // Bound the number of full tar bodies in memory, including those waiting
-        // for the store lock. HEAD needs no slot.
-        static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    pub async fn copy_context(
+        &self,
+        method: Method,
+        digest: String,
+        body: Body,
+    ) -> Result<StatusCode, Failure> {
+        let path = self.context_path(&digest).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "invalid COPY digest".into(),
+            )
+        })?;
         let upload = if method == Method::PUT {
-            let permit = UPLOADS.acquire().await.expect("the upload pool stays open");
-            let Ok(bytes) = to_bytes(body, MAX_COPY_BYTES).await else {
-                return StatusCode::PAYLOAD_TOO_LARGE;
-            };
-            Some((bytes, permit))
+            // Each project has its own slots. HEAD never waits behind a body.
+            let permit = self
+                .uploads
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("the upload pool stays open");
+            let dir = self.root.join("context/sha256");
+            let part = tokio::task::spawn_blocking(move || {
+                let part = tempfile::Builder::new().suffix(".part").tempfile_in(dir)?;
+                part.as_file().lock()?;
+                Ok::<_, std::io::Error>(part.into_parts())
+            })
+            .await
+            .map_err(internal)?
+            .map_err(internal)?;
+            let (file, name) = part;
+            let mut file = tokio::fs::File::from_std(file);
+            receive(body, &mut file, &digest).await?;
+            Some((name, file.into_std().await, permit))
         } else {
             None
         };
         let store = self.clone();
-        let answer = tokio::task::spawn_blocking(move || -> Result<StatusCode> {
-            if let Some((bytes, _)) = &upload
-                && format!("sha256:{:x}", Sha256::digest(bytes)) != digest
-            {
-                return Ok(StatusCode::BAD_REQUEST);
-            }
-            let _change = store.change()?;
-            if path.is_file() {
+        tokio::task::spawn_blocking(move || {
+            let _change = store.change().map_err(internal)?;
+            if path.try_exists().map_err(internal)? {
                 File::options()
                     .write(true)
                     .open(path)
                     .and_then(|file| file.set_modified(SystemTime::now()))
-                    .map_err(|e| Error::io("renewing a COPY context", e))?;
+                    .map_err(internal)?;
                 return Ok(StatusCode::NO_CONTENT);
             }
-            let Some((bytes, _permit)) = upload else {
+            let Some((name, file, _permit)) = upload else {
                 return Ok(StatusCode::NOT_FOUND);
             };
-            write_atomically(&path, |file| {
-                file.write_all(&bytes)
-                    .map_err(|e| Error::io("writing a COPY context", e))
-            })?;
+            drop(file);
+            name.persist(path).map_err(internal)?;
             Ok(StatusCode::CREATED)
         })
-        .await;
-        match answer {
-            Ok(Ok(status)) => status,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        }
+        .await
+        .map_err(internal)?
     }
+}
+
+type Failure = (StatusCode, &'static str, String);
+
+fn internal(error: impl std::fmt::Display) -> Failure {
+    eprintln!("storing a COPY context: {error}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "could not store the COPY context".into(),
+    )
+}
+
+/// Give each nonempty chunk its own deadline. An empty frame is no progress.
+async fn receive(body: Body, file: &mut tokio::fs::File, digest: &str) -> Result<(), Failure> {
+    const IDLE: Duration = Duration::from_secs(30);
+    let mut until = Instant::now() + IDLE;
+    let mut stream = body.into_data_stream();
+    let mut remaining = MAX_COPY_BYTES;
+    let mut hash = Sha256::new();
+    while let Some(chunk) = timeout_at(until, stream.next()).await.map_err(|_| {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout",
+            "COPY upload made no progress for 30 seconds".into(),
+        )
+    })? {
+        let chunk = chunk.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                format!("reading COPY upload: {e}"),
+            )
+        })?;
+        if chunk.is_empty() {
+            continue;
+        }
+        remaining = remaining.checked_sub(chunk.len()).ok_or_else(|| {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "COPY exceeds 512 MiB, split the source into smaller COPY steps".into(),
+            )
+        })?;
+        hash.update(&chunk);
+        file.write_all(&chunk).await.map_err(internal)?;
+        until = Instant::now() + IDLE;
+    }
+    if format!("sha256:{:x}", hash.finalize()) != digest {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "COPY digest does not match the upload".into(),
+        ));
+    }
+    file.flush().await.map_err(internal)
 }

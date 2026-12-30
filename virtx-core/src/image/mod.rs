@@ -24,6 +24,10 @@ pub use recipe::{CopyContent, Recipe, Step};
 
 /// Largest uncompressed tar accepted for one COPY.
 /// cbindgen:ignore
-pub const MAX_COPY_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_COPY_BYTES: usize = 512 * 1024 * 1024;
+
+/// Largest number of entries in one COPY, including its root.
+/// cbindgen:ignore
+pub const MAX_COPY_ENTRIES: usize = 250_000;
 pub use registry_auth::RegistryAuth;
 pub use store::*;

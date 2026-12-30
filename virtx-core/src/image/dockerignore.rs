@@ -6,17 +6,18 @@ use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-#[derive(Debug, PartialEq)]
+/// Ordered so the stricter of two selections wins for a symlink and its target.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Selection {
     Include,
-    Exclude,
     CheckChildren,
+    Exclude,
 }
 
 pub(super) struct Ignore {
     pub(super) root: PathBuf,
     patterns: GlobSet,
-    exceptions: Vec<bool>,
+    exceptions: Vec<Option<GlobSet>>,
 }
 
 impl Ignore {
@@ -77,21 +78,51 @@ impl Ignore {
             if parts.is_empty() {
                 continue;
             }
-            let pattern = parts.join("/");
-            patterns.add(
-                GlobBuilder::new(&pattern)
+            let glob = |pattern: &str| {
+                // Docker treats braces literally, including template names such as {{name}}.
+                let mut escaped = String::new();
+                let mut quoted = false;
+                for c in pattern.chars() {
+                    if !quoted && matches!(c, '{' | '}') {
+                        escaped.push('\\');
+                    }
+                    escaped.push(c);
+                    quoted = !quoted && c == '\\';
+                }
+                GlobBuilder::new(&escaped)
                     .literal_separator(true)
                     .backslash_escape(true)
                     .build()
-                    .map_err(|e| invalid(e.to_string()))?,
-            );
-            exceptions.push(exception);
+                    .map_err(|e| invalid(e.to_string()))
+            };
+            patterns.add(glob(&parts.join("/"))?);
+            exceptions.push(if exception {
+                // A directory can lead to a match only if it matches a parent
+                // of the exception. A ** can span any number of directories.
+                let mut parents = GlobSetBuilder::new();
+                for end in 1..=parts.len() {
+                    if parts[end - 1] == "**" {
+                        parents.add(glob(&parts[..end].join("/"))?);
+                        break;
+                    }
+                    if end < parts.len() {
+                        parents.add(glob(&parts[..end].join("/"))?);
+                    }
+                }
+                Some(parents.build().map_err(io::Error::other)?)
+            } else {
+                None
+            });
         }
         Ok(Self {
             root: root.to_owned(),
             patterns: patterns.build().map_err(io::Error::other)?,
             exceptions,
         })
+    }
+
+    pub(super) fn filtered(&self) -> bool {
+        !self.exceptions.is_empty()
     }
 
     /// The last match on the path or any parent wins. An excluded directory
@@ -109,9 +140,13 @@ impl Ignore {
         else {
             return Include;
         };
-        if self.exceptions[last] {
+        if self.exceptions[last].is_some() {
             Include
-        } else if self.exceptions[last + 1..].contains(&true) {
+        } else if self.exceptions[last + 1..]
+            .iter()
+            .flatten()
+            .any(|parents| parents.is_match(relative))
+        {
             CheckChildren
         } else {
             Exclude
@@ -125,6 +160,30 @@ mod tests {
     use Selection::*;
 
     #[test]
+    fn braces_are_literal_and_exceptions_only_reopen_their_ancestors() {
+        let rules = Ignore::parse(
+            Path::new("ctx"),
+            "{{cookiecutter.slug}}/.env\npgdata\ncache\n!README.md\n!cache/*/keep\n",
+        )
+        .unwrap();
+        for (name, expected) in [
+            ("{{cookiecutter.slug}}/.env", Exclude),
+            ("cookiecutter.slug/.env", Include),
+            ("pgdata", Exclude),
+            ("cache", CheckChildren),
+            ("cache/a", CheckChildren),
+            ("cache/a/keep", Include),
+            ("cache/a/other", Exclude),
+        ] {
+            assert_eq!(
+                rules.select(&Path::new("ctx").join(name)),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn the_last_matching_rule_on_the_path_or_its_parents_wins() {
         let rules = Ignore::parse(Path::new("ctx"), "\u{feff}# comment\r\n.\n /tmp/ \n*.log\n**/*.key\nsrc/./a?/x[0-9]\n!tmp/keep/\ntmp/keep/private").unwrap();
         for (name, expected) in [
@@ -132,11 +191,11 @@ mod tests {
             ("tmp/keep/data", Include),
             ("tmp/keep/private/x", Exclude),
             ("src/tmp/x", Include),
-            ("a.log", CheckChildren),
+            ("a.log", Exclude),
             ("src/a.log", Include),
-            ("key.key", CheckChildren),
-            ("src/lib/key.key", CheckChildren),
-            ("src/ab/x2", CheckChildren),
+            ("key.key", Exclude),
+            ("src/lib/key.key", Exclude),
+            ("src/ab/x2", Exclude),
             ("src/ab/xZ", Include),
             ("file", Include),
         ] {

@@ -4,17 +4,20 @@
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
 use std::fs;
-use std::io;
+use std::io::{self, Seek as _};
 use std::path::Path;
+use std::sync::Arc;
 
 use http::{Request, StatusCode};
+use http_body::Frame;
+use http_body_util::{BodyExt as _, StreamBody};
 use http_over_x::full;
 use sha2::{Digest as _, Sha256};
 use tar::{Builder, EntryType, Header};
+use tokio::io::AsyncReadExt as _;
 
 use super::dockerignore::{Ignore, Selection};
-use crate::{Client, CopyContent, Error, MAX_COPY_BYTES, Recipe, Step};
-use std::sync::Arc;
+use crate::{Client, CopyContent, Error, MAX_COPY_BYTES, MAX_COPY_ENTRIES, Recipe, Step};
 
 pub(crate) async fn upload(
     client: &Client,
@@ -26,7 +29,7 @@ pub(crate) async fn upload(
         let Step::Copy { from, to } = step else {
             continue;
         };
-        let source = std::mem::take(from);
+        let source = std::path::absolute(&*from).map_err(|e| Error::Client(e.to_string()))?;
         if rules.is_none()
             && let Some((root, file)) = context
         {
@@ -35,39 +38,61 @@ pub(crate) async fn upload(
             ));
         }
         let ignore = rules.clone();
-        let (digest, bytes) = tokio::task::spawn_blocking(move || {
-            let bytes = pack(Path::new(&source), ignore.as_deref())
-                .map_err(|e| Error::Client(format!("COPY {source}: {e}")))?;
-            Ok::<_, Error>((format!("sha256:{:x}", Sha256::digest(&bytes)), bytes))
+        let (digest, file, filtered) = tokio::task::spawn_blocking(move || {
+            let (mut file, filtered) = archive(&source, ignore.as_deref())
+                .map_err(|e| Error::Client(format!("COPY {}: {e}", source.display())))?;
+            let mut hash = Sha256::new();
+            let failure = |e| Error::Client(format!("reading COPY archive: {e}"));
+            io::copy(&mut file, &mut hash).map_err(failure)?;
+            file.rewind().map_err(failure)?;
+            Ok::<_, Error>((format!("sha256:{:x}", hash.finalize()), file, filtered))
         })
         .await
         .map_err(|e| Error::Client(e.to_string()))??;
         let path = format!("/images/contexts/{digest}");
-        let mut status = client
+        let mut response = client
             .send(
                 Request::head(&path)
                     .body(full(bytes::Bytes::new()))
-                    .expect("a digest is a valid path"),
+                    .unwrap(),
             )
-            .await?
-            .status();
-        if status == StatusCode::NOT_FOUND {
-            status = client
+            .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            let chunks = async_stream::try_stream! {
+                let mut file = tokio::fs::File::from_std(file);
+                let mut buffer = vec![0; 64 * 1024];
+                loop {
+                    let n = file.read(&mut buffer).await?;
+                    if n == 0 { break; }
+                    yield Frame::data(bytes::Bytes::copy_from_slice(&buffer[..n]));
+                }
+            };
+            response = client
                 .send(
                     Request::put(&path)
                         .header(http::header::CONTENT_TYPE, "application/x-tar")
-                        .body(full(bytes))
-                        .expect("a digest is a valid path"),
+                        .body(StreamBody::new(chunks).boxed())
+                        .unwrap(),
                 )
-                .await?
-                .status();
+                .await?;
+            // Only a local stdio server can read a path. Never bypass the
+            // client's exclusions by asking an older server to copy unfiltered.
+            if response.status() == StatusCode::NOT_FOUND && !client.wire().reconnects() {
+                if filtered {
+                    return Err(Error::Client(
+                        "COPY with .dockerignore needs a newer virtx-stdio".into(),
+                    ));
+                }
+                *from = std::path::absolute(&*from)
+                    .map_err(|e| Error::Client(e.to_string()))?
+                    .to_str()
+                    .ok_or_else(|| Error::Client("COPY path is not UTF-8".into()))?
+                    .to_owned();
+                continue;
+            }
         }
-        if !status.is_success() {
-            return Err(Error::Status(
-                status.as_u16(),
-                format!("uploading COPY {digest}: {status}"),
-                Default::default(),
-            ));
+        if !response.status().is_success() {
+            return Err(http_over_x::refused(response).await.into());
         }
         *step = Step::Uploaded {
             copy: CopyContent {
@@ -79,8 +104,32 @@ pub(crate) async fn upload(
     Ok(recipe)
 }
 
-fn pack(source: &Path, context: Option<&Ignore>) -> io::Result<Vec<u8>> {
-    let mut tar = Builder::new(Vec::new());
+fn archive(source: &Path, context: Option<&Ignore>) -> io::Result<(fs::File, bool)> {
+    let mut tar = Builder::new(tempfile::tempfile()?);
+    // A trailing slash makes symlink_metadata follow a directory link on Unix.
+    let normalized = source.components().collect::<std::path::PathBuf>();
+    let source = normalized.as_path();
+    let original = source;
+    let resolved;
+    // Only the selected source is followed. Links below a copied directory
+    // are entries in the image. Reopen the target under the same context.
+    let source = if fs::symlink_metadata(source)?.is_symlink() {
+        resolved = match context {
+            Some(rules) => {
+                let root = rules.root.canonicalize()?;
+                let target = source.canonicalize()?;
+                rules.root.join(
+                    target
+                        .strip_prefix(root)
+                        .map_err(|_| io::Error::other("outside the build context"))?,
+                )
+            }
+            None => source.canonicalize()?,
+        };
+        resolved.as_path()
+    } else {
+        source
+    };
     let local;
     let ignore = match context {
         Some(ignore) => ignore,
@@ -116,26 +165,52 @@ fn pack(source: &Path, context: Option<&Ignore>) -> io::Result<Vec<u8>> {
     let root = if parent.symlink_metadata(leaf)?.is_dir() {
         Path::new(".")
     } else {
-        Path::new(leaf)
+        Path::new(original.file_name().unwrap_or(leaf))
     };
-    if !append(&mut tar, &parent, source, root, ignore)? {
+    // A rule can name the link or its target. Neither spelling may restore
+    // something that the other would leave out.
+    let beside;
+    let alias = if source == original {
+        None
+    } else if let Some(rules) = context {
+        Some((rules, original))
+    } else if root != Path::new(".") {
+        beside = Ignore::read(original.parent().unwrap_or(Path::new(".")), None)?;
+        Some((&beside, original))
+    } else {
+        None
+    };
+    if !append(&mut tar, &parent, source, root, ignore, alias, &mut 0)? {
         return Err(io::Error::other("source excluded by .dockerignore"));
     }
-    let bytes = tar.into_inner()?;
-    if bytes.len() > MAX_COPY_BYTES {
-        return Err(io::Error::other("COPY exceeds 128 MiB"));
+    let mut file = tar.into_inner()?;
+    if file.stream_position()? > MAX_COPY_BYTES as u64 {
+        return Err(too_large());
     }
-    Ok(bytes)
+    file.rewind()?;
+    Ok((
+        file,
+        ignore.filtered() || alias.is_some_and(|(rules, _)| rules.filtered()),
+    ))
+}
+
+fn too_large() -> io::Error {
+    io::Error::other("COPY exceeds 512 MiB, split the source into smaller COPY steps")
 }
 
 fn append(
-    tar: &mut Builder<Vec<u8>>,
+    tar: &mut Builder<fs::File>,
     parent: &Dir,
     file: &Path,
     name: &Path,
     ignore: &Ignore,
+    alias: Option<(&Ignore, &Path)>,
+    entries: &mut usize,
 ) -> io::Result<bool> {
-    let selection = ignore.select(file);
+    let mut selection = ignore.select(file);
+    if let Some((rules, path)) = alias {
+        selection = selection.max(rules.select(path));
+    }
     if selection == Selection::Exclude {
         return Ok(false);
     }
@@ -152,6 +227,13 @@ fn append(
     if name.components().count() > 257 {
         return Err(io::Error::other("COPY path too deep"));
     }
+    let before = *entries;
+    *entries += 1;
+    if *entries > MAX_COPY_ENTRIES {
+        return Err(io::Error::other(
+            "COPY exceeds 250,000 entries, split the source into smaller COPY steps",
+        ));
+    }
     let mut header = Header::new_gnu();
     #[cfg(unix)]
     {
@@ -165,23 +247,34 @@ fn append(
     header.set_mtime(0);
     header.set_size(0);
     let size = if meta.is_file() { meta.len() } else { 0 };
-    if size > MAX_COPY_BYTES as u64 || tar.get_ref().len() + size as usize + 1536 > MAX_COPY_BYTES {
-        return Err(io::Error::other("COPY exceeds 128 MiB"));
+    let start = tar.get_mut().stream_position()?;
+    if size > MAX_COPY_BYTES as u64 || start + size + 1536 > MAX_COPY_BYTES as u64 {
+        return Err(too_large());
     }
     if meta.is_dir() {
-        let start = tar.get_ref().len();
         header.set_entry_type(EntryType::Directory);
         tar.append_data(&mut header, name, io::empty())?;
         let mut included = selection == Selection::Include;
         let dir = parent.open_dir_nofollow(leaf)?;
-        let mut entries = dir.entries()?.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
+        let mut children = dir.entries()?.collect::<io::Result<Vec<_>>>()?;
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
             let child = file.join(entry.file_name());
-            included |= append(tar, &dir, &child, &name.join(entry.file_name()), ignore)?;
+            let alias = alias.map(|(rules, path)| (rules, path.join(entry.file_name())));
+            included |= append(
+                tar,
+                &dir,
+                &child,
+                &name.join(entry.file_name()),
+                ignore,
+                alias.as_ref().map(|(rules, path)| (*rules, path.as_path())),
+                entries,
+            )?;
         }
         if !included {
-            tar.get_mut().truncate(start);
+            *entries = before;
+            tar.get_mut().set_len(start)?;
+            tar.get_mut().seek(io::SeekFrom::Start(start))?;
             return Ok(false);
         }
     } else if meta.is_file() {
@@ -211,6 +304,102 @@ fn append(
 mod tests {
     use super::*;
     use std::fs::File;
+    use std::io::Read as _;
+
+    fn pack(source: &Path, context: Option<&Ignore>) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        archive(source, context)?.0.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_follows_its_source_but_keeps_links_below_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ctx");
+        let target = root.join("cellar");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("tool"), "content").unwrap();
+        symlink("tool", target.join("nested")).unwrap();
+        symlink("cellar/tool", root.join("alias")).unwrap();
+        symlink("cellar", root.join("current")).unwrap();
+        symlink("..", root.join("outside")).unwrap();
+        let rules = Ignore::read(&root, None).unwrap();
+        assert_eq!(
+            pack(&root.join("current/"), Some(&rules)).unwrap(),
+            pack(&target, Some(&rules)).unwrap()
+        );
+        let bytes = pack(&root.join("alias"), Some(&rules)).unwrap();
+        let mut tar = tar::Archive::new(bytes.as_slice());
+        let mut entry = tar.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.path_bytes(), &b"alias"[..]);
+        assert!(entry.header().entry_type().is_file());
+        let mut text = String::new();
+        entry.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "content");
+        assert_eq!(
+            pack(&root.join("current"), Some(&rules)).unwrap(),
+            pack(&target, Some(&rules)).unwrap()
+        );
+        assert!(pack(&root.join("outside"), Some(&rules)).is_err());
+        fs::write(root.join(".dockerignore"), "cellar/tool").unwrap();
+        let rules = Ignore::read(&root, None).unwrap();
+        assert!(pack(&root.join("alias"), Some(&rules)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exclusion_on_either_name_of_a_linked_directory_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("cellar");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join(".env"), "PRIVATE").unwrap();
+        fs::write(target.join("keep"), "PUBLIC").unwrap();
+        let link = root.join("current");
+        std::os::unix::fs::symlink("cellar", &link).unwrap();
+        for pattern in ["current/.env", "cellar/.env", "current\n!current/keep"] {
+            fs::write(root.join(".dockerignore"), pattern).unwrap();
+            let rules = Ignore::read(root, None).unwrap();
+            let tar = pack(&link, Some(&rules)).unwrap();
+            assert!(!tar.windows(7).any(|w| w == b"PRIVATE"), "{pattern}");
+            assert!(tar.windows(6).any(|w| w == b"PUBLIC"), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn copy_limits_are_checked_before_reading_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("large");
+        File::create(&file)
+            .unwrap()
+            .set_len(MAX_COPY_BYTES as u64)
+            .unwrap();
+        let rules = Ignore::read(root, None).unwrap();
+        assert!(
+            archive(&file, Some(&rules))
+                .unwrap_err()
+                .to_string()
+                .contains("512 MiB")
+        );
+        let parent = Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap();
+        let mut tar = Builder::new(tempfile::tempfile().unwrap());
+        let mut entries = MAX_COPY_ENTRIES;
+        let error = append(
+            &mut tar,
+            &parent,
+            &file,
+            Path::new("large"),
+            &rules,
+            None,
+            &mut entries,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("250,000 entries"));
+        assert_eq!(tar.get_mut().stream_position().unwrap(), 0);
+    }
 
     #[cfg(unix)]
     #[test]

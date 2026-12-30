@@ -562,6 +562,45 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_failed_copy_upload_tells_the_client_why() {
+        let server = Server::spawn("copy-failure").await;
+        let file = server.home.join("tool");
+        std::fs::write(&file, "tool").unwrap();
+        std::fs::remove_dir_all(server.home.join("images/context")).unwrap();
+        let recipe = Recipe::new("scratch").step(Step::copy(file.to_str().unwrap(), "/bin/"));
+        let error = server
+            .client
+            .build_image(recipe, "failed:1")
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), Some(500), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("could not store the COPY context"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_build_accepts_an_absolute_path_from_a_local_client() {
+        let server = Server::spawn("copy-absolute").await;
+        let file = server.home.join("tool");
+        std::fs::write(&file, "tool").unwrap();
+        let body = serde_json::json!({
+            "reference": "copied:1",
+            "recipe": {"v": 1, "base": "scratch", "steps": [
+                {"copy": {"from": file, "to": "/bin/"}}
+            ]}
+        });
+        let request = http::Request::post("/images/jobs/build/")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let Ok(response) = server.app.clone().oneshot(request).await;
+        assert!(response.status().is_success(), "{response:?}");
+    }
+
     /// An older client can send a path directly. A relative path must never be
     /// resolved against the server's working directory.
     #[tokio::test]

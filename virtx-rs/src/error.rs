@@ -2,6 +2,51 @@ use std::fmt;
 
 use virtx_core::Source;
 
+/// The text of a server refusal. Read its separate response body with [`Error::body`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub(crate) text: String,
+    pub(crate) body: Option<String>,
+}
+
+impl From<String> for StatusMessage {
+    fn from(text: String) -> Self {
+        Self { text, body: None }
+    }
+}
+
+impl From<&str> for StatusMessage {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl From<StatusMessage> for String {
+    fn from(message: StatusMessage) -> Self {
+        message.text
+    }
+}
+
+impl std::ops::Deref for StatusMessage {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl fmt::Display for StatusMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.text, f)
+    }
+}
+
+impl fmt::Debug for StatusMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.text, f)
+    }
+}
+
 /// Why a call, or opening a client, failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -9,13 +54,13 @@ pub enum Error {
     Library(String),
     /// The server refused the request with this HTTP status, as the protocol lists them: `404` for
     /// what does not exist, `409` for what is in use or has ended, and the like; with the
-    /// protocol's code where the server answered one (`not_found`, `in_use`), and the message;
+    /// protocol's code where the server answered one (`not_found`, `in_use`), the message,
     /// and `written`, how many bytes of a write to a job's stdin went in, where its process
     /// closed the stdin under it part-way.
     Status {
         status: u16,
         code: Option<String>,
-        message: String,
+        message: StatusMessage,
         written: Option<u64>,
     },
     /// The library answered with an error that is not the server refusing the request: where
@@ -55,6 +100,15 @@ impl Error {
         }
     }
 
+    /// The response body the library kept separately from the message, such as
+    /// a proxy's HTML error page. A protocol error has no separate body.
+    pub fn body(&self) -> Option<&str> {
+        match self {
+            Error::Status { message, .. } => message.body.as_deref(),
+            _ => None,
+        }
+    }
+
     /// How many bytes of a write to a job's stdin went in before its process closed the stdin
     /// under it: that `409`, `ended`, alone has it.
     pub fn written(&self) -> Option<u64> {
@@ -68,8 +122,8 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Status { message, .. } => f.write_str(message),
             Error::Library(message)
-            | Error::Status { message, .. }
             | Error::Call(_, message)
             | Error::Json(message)
             | Error::Argument(message) => f.write_str(message),
@@ -92,7 +146,7 @@ mod tests {
         }
     }
 
-    /// One of each variant that is not [`Error::Status`].
+    /// One of each error other than a server refusal.
     fn not_refusals() -> [Error; 4] {
         [
             Error::Library("library".into()),
@@ -140,6 +194,7 @@ mod tests {
         assert_eq!(error.status(), Some(409));
         assert_eq!(error.code(), Some("ended"));
         assert_eq!(error.written(), Some(7));
+        assert_eq!(error.body(), None);
     }
 
     #[test]
@@ -156,6 +211,7 @@ mod tests {
             assert_eq!(error.status(), None, "{error:?}");
             assert_eq!(error.code(), None, "{error:?}");
             assert_eq!(error.written(), None, "{error:?}");
+            assert_eq!(error.body(), None, "{error:?}");
         }
     }
 

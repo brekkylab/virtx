@@ -41,7 +41,7 @@ mod volume;
 pub use app_client::AppClient;
 pub use call::{Call, Events};
 pub use client::{Client, Opening, ensure_virtx};
-pub use error::Error;
+pub use error::{Error, StatusMessage};
 pub use files::Files;
 pub use image::ImageJob;
 pub use job::{JobEnd, JobLog, StartedJob};

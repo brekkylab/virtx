@@ -198,9 +198,6 @@ pub(crate) unsafe fn take<T: DeserializeOwned>(
     unsafe { take_with(api, status, out, &json) }
 }
 
-/// What the library wrote for `status`, read with `decode` or as the error's message, and
-/// freed.
-///
 /// What the library writes with `VIRTX_ERROR`.
 #[derive(serde::Deserialize)]
 struct Failure {
@@ -211,8 +208,12 @@ struct Failure {
     code: Option<String>,
     #[serde(default)]
     written: Option<u64>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
+/// What the library wrote for `status`, read with `decode` or as an error, and freed.
+///
 /// # Safety
 ///
 /// As `take`.
@@ -232,13 +233,17 @@ unsafe fn take_with<T>(
                 Ok(Failure {
                     message,
                     status: Some(status),
+                    body,
                     code,
                     written,
                     ..
                 }) => Error::Status {
                     status,
                     code,
-                    message,
+                    message: crate::StatusMessage {
+                        text: message,
+                        body,
+                    },
                     written,
                 },
                 Ok(Failure {

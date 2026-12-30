@@ -8,7 +8,6 @@ use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use http_over_x::webdav::{Entry, Filesystem, Meta};
-use sha2::{Sha256, digest::Output};
 
 use crate::machine::Machine;
 use crate::machine::wire::{IoFailure, IoMeta, IoReq, IoResp, MAX_DATA};
@@ -27,6 +26,16 @@ pub(super) struct Files {
 }
 
 impl Files {
+    /// A volume file must have the same tag through either path, including on read-only mounts.
+    fn in_volume(&self, path: &str) -> bool {
+        self.mounts.iter().any(|(mount, _)| {
+            path == mount
+                || path
+                    .strip_prefix(mount)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     /// Ask `request` of the guest, with `data` to write, off the runtime's threads.
     async fn io(&self, request: IoReq, data: Vec<u8>) -> io::Result<(IoResp, Vec<u8>)> {
         let machine = Arc::clone(&self.machine);
@@ -49,10 +58,9 @@ impl Files {
 impl Filesystem for Files {
     async fn stat(&self, path: &str) -> io::Result<Meta> {
         let path = at(path);
-        // A mounted volume uses its own validator, including the second check in stat_latest.
-        let tag = mounted(&self.mounts, &path).is_none();
-        match self.io(IoReq::Stat { path, tag }, Vec::new()).await? {
-            (IoResp::Meta(meta), _) => Ok(described(&meta)),
+        let volume = self.in_volume(&path);
+        match self.io(IoReq::Stat { path }, Vec::new()).await? {
+            (IoResp::Meta(meta), _) => Ok(described(&meta, volume)),
             _ => Err(io::Error::other(
                 "the agent answered a stat with no metadata",
             )),
@@ -61,27 +69,18 @@ impl Filesystem for Files {
 
     async fn read_dir(&self, path: &str) -> io::Result<Vec<Entry>> {
         let path = at(path);
-        // Ask about a child: the directory itself may be the mount point.
-        let tag = mounted(&self.mounts, &format!("{path}/.")).is_none();
-        let request = IoReq::ReadDir { path, tag };
-        let (answer, data) = self.io(request, Vec::new()).await?;
-        let entries = match answer {
-            IoResp::Entries(entries) => entries,
-            IoResp::Tagged(mut entries) => {
-                attach_digests(&mut entries, &data)?;
-                entries
-            }
-            _ => {
-                return Err(io::Error::other(
-                    "the agent answered a listing with no entries",
-                ));
-            }
+        let volume = self.in_volume(&path);
+        let request = IoReq::ReadDir { path };
+        let IoResp::Entries(entries) = self.io(request, Vec::new()).await?.0 else {
+            return Err(io::Error::other(
+                "the agent answered a listing with no entries",
+            ));
         };
         Ok(entries
             .into_iter()
             .map(|(name, meta)| Entry {
                 name,
-                meta: described(&meta),
+                meta: described(&meta, volume),
             })
             .collect())
     }
@@ -198,29 +197,18 @@ fn at(path: &str) -> String {
     format!("/{path}")
 }
 
-/// The frame following a tagged listing has exactly one digest per file, skipping directories.
-fn attach_digests(entries: &mut [(String, IoMeta)], mut data: &[u8]) -> io::Result<()> {
-    for (_, meta) in entries {
-        if !meta.is_dir {
-            let (digest, rest) = data.split_first_chunk().ok_or(io::ErrorKind::InvalidData)?;
-            meta.digest = Some(*digest);
-            data = rest;
-        }
-    }
-    if !data.is_empty() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(())
-}
-
-fn described(meta: &IoMeta) -> Meta {
+fn described(meta: &IoMeta, volume: bool) -> Meta {
+    // A guest command can restore mtime after an in-place write. The inode
+    // distinguishes replacements and ctime changes even when mtime is restored.
+    let etag = meta
+        .version
+        .filter(|_| !volume)
+        .map(|(ino, secs, nanos)| format!("\"{:x}-{ino:x}-{secs:x}-{nanos:x}\"", meta.len));
     Meta {
         is_dir: meta.is_dir,
         size: meta.len,
         modified: meta.modified.map(|since| UNIX_EPOCH + since),
-        etag: meta
-            .digest
-            .map(|bytes| format!("\"{:x}\"", Output::<Sha256>::from(bytes))),
+        etag,
     }
 }
 
@@ -241,29 +229,6 @@ fn failed(failure: IoFailure) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_listing_takes_one_digest_per_file_and_none_for_a_directory() {
-        let entry = |name: &str, is_dir| {
-            (
-                name.to_owned(),
-                IoMeta {
-                    is_dir,
-                    len: 0,
-                    modified: None,
-                    digest: None,
-                },
-            )
-        };
-        let mut entries = [entry("a", false), entry("dir", true), entry("b", false)];
-        let data = [[1; 32], [2; 32]].concat();
-        attach_digests(&mut entries, &data).unwrap();
-        assert_eq!(entries[0].1.digest, Some([1; 32]));
-        assert_eq!(entries[1].1.digest, None);
-        assert_eq!(entries[2].1.digest, Some([2; 32]));
-        assert!(attach_digests(&mut entries, &data[..63]).is_err());
-        assert!(attach_digests(&mut entries, &[0; 65]).is_err());
-    }
 
     #[test]
     fn a_path_is_in_the_deepest_mount_it_is_under() {

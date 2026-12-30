@@ -24,7 +24,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{
-    DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
 };
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
@@ -32,8 +32,6 @@ use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
-
-use sha2::{Digest as _, Sha256};
 
 mod legacy_volume;
 
@@ -1669,8 +1667,8 @@ fn files(mut port: File) -> io::Result<()> {
         };
         let mut read = Vec::new();
         let answer = file_io(request, &data, &mut read).unwrap_or_else(IoResp::Failed);
-        if matches!(answer, IoResp::Entries(_) | IoResp::Tagged(_)) {
-            send_listing(&mut port, &answer, &read)?;
+        if matches!(answer, IoResp::Entries(_)) {
+            send_listing(&mut port, &answer)?;
             continue;
         }
         wire::send(&mut port, &answer)?;
@@ -1681,36 +1679,31 @@ fn files(mut port: File) -> io::Result<()> {
     Ok(())
 }
 
-/// A listing can outgrow one frame. Send a refusal in its place so the next
-/// request still starts on a frame boundary.
-fn send_listing(port: &mut impl io::Write, answer: &IoResp, digests: &[u8]) -> io::Result<()> {
+/// Refuse a listing that outgrows a frame before writing any of it, so the
+/// next request still starts on a frame boundary.
+fn send_listing(port: &mut impl io::Write, answer: &IoResp) -> io::Result<()> {
     let bytes = serde_json::to_vec(answer).map_err(io::Error::other)?;
     if bytes.len() > wire::MAX_FRAME {
         let failure = IoFailure::Other("directory listing too large".into());
         wire::send(port, &IoResp::Failed(failure))
     } else {
-        wire::send_data(port, &bytes)?;
-        if matches!(answer, IoResp::Tagged(_)) {
-            wire::send_data(port, digests)?;
-        }
-        Ok(())
+        wire::send_data(port, &bytes)
     }
 }
 
 /// Do `request`, with `data` to write, and put what it read in `read`.
 fn file_io(request: IoReq, data: &[u8], read: &mut Vec<u8>) -> Result<IoResp, IoFailure> {
     match request {
-        IoReq::Stat { path, tag } => {
-            let path = shown(&path)?;
-            let meta = fs::symlink_metadata(&path).map_err(failed)?;
-            described(&path, meta, tag, None).map(IoResp::Meta)
+        IoReq::Stat { path } => {
+            let meta = fs::symlink_metadata(shown(&path)?).map_err(failed)?;
+            described(&meta)
+                .map(IoResp::Meta)
+                .ok_or(IoFailure::NotFound)
         }
-        IoReq::ReadDir { path, tag } => {
+        IoReq::ReadDir { path } => {
             let path = shown(&path)?;
             let at_root = path == Path::new("/");
             let mut entries = Vec::new();
-            // Hash hard links once per listing. No tag survives into another request.
-            let mut links = HashMap::new();
             for entry in fs::read_dir(&path).map_err(failed)? {
                 let entry = entry.map_err(failed)?;
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -1720,26 +1713,11 @@ fn file_io(request: IoReq, data: &[u8], read: &mut Vec<u8>) -> Result<IoResp, Io
                     continue;
                 }
                 // Not followed: a link is left out, whatever it points at.
-                if let Ok(meta) = entry.metadata() {
-                    match described(&entry.path(), meta, tag, Some(&mut links)) {
-                        Ok(mut meta) => {
-                            // Keep the listing within its original frame budget. Each
-                            // 32-byte digest costs less than its entry in the first frame.
-                            if let Some(digest) = meta.digest.take() {
-                                read.extend_from_slice(&digest);
-                            }
-                            entries.push((name, meta));
-                        }
-                        Err(IoFailure::NotFound) => continue,
-                        Err(e) => return Err(e),
-                    }
+                if let Some(meta) = entry.metadata().ok().as_ref().and_then(described) {
+                    entries.push((name, meta));
                 }
             }
-            Ok(if read.is_empty() {
-                IoResp::Entries(entries)
-            } else {
-                IoResp::Tagged(entries)
-            })
+            Ok(IoResp::Entries(entries))
         }
         IoReq::Read { path, offset, len } => {
             let mut file = open_file(
@@ -1783,8 +1761,7 @@ fn file_io(request: IoReq, data: &[u8], read: &mut Vec<u8>) -> Result<IoResp, Io
         }
         IoReq::Rename { from, to, keep } => {
             let (from, to) = (below_root(&from)?, below_root(&to)?);
-            let meta = fs::symlink_metadata(&from).map_err(failed)?;
-            if !meta.is_file() && !meta.is_dir() {
+            if described(&fs::symlink_metadata(&from).map_err(failed)?).is_none() {
                 return Err(IoFailure::NotFound);
             }
             if keep
@@ -1886,79 +1863,22 @@ fn open_file(
 }
 
 /// What `meta` is, if it is a file or a directory.
-fn described(
-    path: &Path,
-    mut meta: fs::Metadata,
-    tag: bool,
-    links: Option<&mut HashMap<(u64, u64), IoMeta>>,
-) -> Result<IoMeta, IoFailure> {
-    if !meta.is_file() && !meta.is_dir() {
-        return Err(IoFailure::NotFound);
+fn described(meta: &fs::Metadata) -> Option<IoMeta> {
+    let kind = meta.file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return None;
     }
-    let mut save = None;
-    // Two writes of the same length can share a guest clock tick, even in place.
-    // Read at most the observed length so a writer appending cannot keep us here.
-    let digest = if tag && meta.is_file() {
-        let file = open_file(path, File::options().read(true), IoFailure::NotFound)?;
-        meta = file.metadata().map_err(failed)?;
-        if let Some(links) = links.filter(|_| meta.nlink() > 1) {
-            match links.entry((meta.dev(), meta.ino())) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    return Ok(entry.get().clone());
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => save = Some(entry),
-            }
-        }
-        Some(content_tag(&file, meta.len()).map_err(failed)?)
-    } else {
-        None
-    };
-    let description = IoMeta {
-        digest,
-        is_dir: meta.is_dir(),
-        len: if meta.is_dir() { 0 } else { meta.len() },
+    Some(IoMeta {
+        version: kind
+            .is_file()
+            .then(|| (meta.ino(), meta.ctime(), meta.ctime_nsec())),
+        is_dir: kind.is_dir(),
+        len: if kind.is_dir() { 0 } else { meta.len() },
         modified: meta
             .modified()
             .ok()
             .and_then(|at| at.duration_since(UNIX_EPOCH).ok()),
-    };
-    if let Some(entry) = save {
-        entry.insert(description.clone());
-    }
-    Ok(description)
-}
-
-/// Hash the length and each nonzero block with its offset. A hole and the same
-/// bytes written as zeros agree, even when the filesystem reports no holes.
-fn content_tag(file: &File, len: u64) -> io::Result<[u8; 32]> {
-    const BLOCK: u64 = 64 * 1024;
-    let mut digest = Sha256::new();
-    digest.update(len.to_be_bytes());
-    let mut buffer = vec![0; len.min(BLOCK) as usize];
-    let mut at = 0;
-    while at < len {
-        let chunk = &mut buffer[..(len - at).min(BLOCK) as usize];
-        file.read_exact_at(chunk, at)?;
-        if chunk.iter().any(|&byte| byte != 0) {
-            digest.update(at.to_be_bytes());
-            digest.update(chunk);
-        } else if at + BLOCK < len {
-            // SAFETY: this file is open, and read_exact_at ignores the seek position.
-            let data = unsafe { libc::lseek(file.as_raw_fd(), (at + BLOCK) as _, libc::SEEK_DATA) };
-            if data >= 0 {
-                at = data as u64 / BLOCK * BLOCK;
-                continue;
-            }
-            let e = io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(libc::ENXIO) => break,
-                Some(libc::EINVAL) => {}
-                _ => return Err(e),
-            }
-        }
-        at += BLOCK;
-    }
-    Ok(digest.finalize().into())
+    })
 }
 
 /// What failing with `e` is told as. A link at the end of a path, which `O_NOFOLLOW` will not
@@ -1994,69 +1914,23 @@ mod tests {
     }
 
     #[test]
-    fn a_files_tag_depends_on_the_bytes_and_their_positions_not_the_holes() {
-        let dir = scratch("tags");
-        let path = dir.join("file");
-        let file = File::create_new(&path).unwrap();
-        let len = 4 * 65536 + 1;
-        file.set_len(len).unwrap();
-        let tag = || content_tag(&file, len).unwrap();
-        let holes = tag();
-        file.write_all_at(b"x", len - 1).unwrap();
-        let last = tag();
-        assert_ne!(holes, last);
-        file.write_all_at(&vec![0; len as usize], 0).unwrap();
-        assert_eq!(tag(), holes);
-        file.write_all_at(b"x", 65536).unwrap();
-        let first = tag();
-        file.write_all_at(b"\0", 65536).unwrap();
-        file.write_all_at(b"x", 2 * 65536).unwrap();
-        assert_ne!(tag(), first);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn hard_links_share_one_description_only_within_a_listing() {
-        let dir = scratch("links");
-        let a = dir.join("a");
-        let b = dir.join("b");
-        fs::write(&a, "one").unwrap();
-        fs::hard_link(&a, &b).unwrap();
-        let describe = |path: &Path, links: &mut HashMap<_, _>| {
-            described(path, path.metadata().unwrap(), true, Some(links)).unwrap()
-        };
-        let mut links = HashMap::new();
-        let first = describe(&a, &mut links);
-        fs::write(&b, "longer").unwrap();
-        assert_eq!(describe(&b, &mut links), first);
-        assert_ne!(describe(&b, &mut HashMap::new()).digest, first.digest);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn an_oversized_listing_leaves_the_next_reply_readable() {
-        for tagged in [false, true] {
-            let mut port = Vec::new();
-            let meta = IoMeta {
-                is_dir: false,
-                len: 0,
-                modified: None,
-                digest: None,
-            };
-            let entries = vec![("a".repeat(wire::MAX_FRAME), meta)];
-            if tagged {
-                send_listing(&mut port, &IoResp::Tagged(entries), &[0; 32]).unwrap();
-            } else {
-                send_listing(&mut port, &IoResp::Entries(entries), &[]).unwrap();
-            }
-            wire::send(&mut port, &IoResp::Done).unwrap();
-            let mut input = port.as_slice();
-            assert!(matches!(
-                wire::recv(&mut input).unwrap(),
-                Some(IoResp::Failed(_))
-            ));
-            assert_eq!(wire::recv(&mut input).unwrap(), Some(IoResp::Done));
-        }
+        let mut port = Vec::new();
+        let meta = IoMeta {
+            is_dir: false,
+            len: 0,
+            modified: None,
+            version: Some((1, 2, 3)),
+        };
+        let entries = vec![("a".repeat(wire::MAX_FRAME), meta)];
+        send_listing(&mut port, &IoResp::Entries(entries)).unwrap();
+        wire::send(&mut port, &IoResp::Done).unwrap();
+        let mut input = port.as_slice();
+        assert!(matches!(
+            wire::recv(&mut input).unwrap(),
+            Some(IoResp::Failed(_))
+        ));
+        assert_eq!(wire::recv(&mut input).unwrap(), Some(IoResp::Done));
     }
 
     #[test]

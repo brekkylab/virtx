@@ -14,8 +14,7 @@
 //!
 //! Each message is one frame: its length as four big-endian bytes, then the message as JSON.
 //! The bytes of a file go as a frame of their own ([`send_data`]) after the message they belong
-//! to: a [`Write`](IoReq::Write), and a [`Data`](IoResp::Data). A [`Tagged`](IoResp::Tagged)
-//! listing likewise has its file digests in the next frame.
+//! to: a [`Write`](IoReq::Write), and a [`Data`](IoResp::Data).
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -302,17 +301,9 @@ pub enum Taken {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IoReq {
     /// What `path` is: [`IoResp::Meta`].
-    Stat {
-        path: String,
-        #[serde(default)]
-        tag: bool,
-    },
-    /// The entries of the directory `path`, each by its name: [`IoResp::Entries`] or [`IoResp::Tagged`].
-    ReadDir {
-        path: String,
-        #[serde(default)]
-        tag: bool,
-    },
+    Stat { path: String },
+    /// The entries of the directory `path`, each by its name: [`IoResp::Entries`].
+    ReadDir { path: String },
     /// Up to `len` bytes of `path` from `offset`, and never more than [`MAX_DATA`]:
     /// [`IoResp::Data`].
     Read { path: String, offset: u64, len: u64 },
@@ -340,8 +331,6 @@ pub enum IoReq {
 pub enum IoResp {
     Meta(IoMeta),
     Entries(Vec<(String, IoMeta)>),
-    /// Like Entries, with one SHA-256 digest per regular file, in order, in the next frame.
-    Tagged(Vec<(String, IoMeta)>),
     /// What was read, in the frame that follows.
     Data,
     Done,
@@ -357,9 +346,9 @@ pub struct IoMeta {
     pub len: u64,
     /// When it was last modified, since the Unix epoch.
     pub modified: Option<Duration>,
-    /// A regular file's content tag when requested.
+    /// A regular file's inode, change time in seconds and nanoseconds within that second.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub digest: Option<[u8; 32]>,
+    pub version: Option<(u64, i64, i64)>,
 }
 
 /// Why the guest did not do what it was asked.

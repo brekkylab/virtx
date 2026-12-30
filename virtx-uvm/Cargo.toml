@@ -32,6 +32,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt",
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
 tokio-util = { version = "0.7", features = ["io"] }
@@ -78,11 +79,11 @@ krun_init = { path = "../3rdparty/libkrun/init/init-blob", package = "krun-init-
 # downloads. Its TLS is the OS's own where there is one, and rustls on Linux, where a dynamic
 # OpenSSL's soname is the distribution's.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-oci-client = { version = "0.18", default-features = false, features = ["native-tls"] }
+oci-client = { version = "0.20", default-features = false, features = ["native-tls"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"] }
+oci-client = { version = "0.20", default-features = false, features = ["rustls-tls"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 # The host's resolvers, which Windows keeps per adapter rather than in a file.

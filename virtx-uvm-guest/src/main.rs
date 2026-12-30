@@ -688,28 +688,7 @@ fn root(asked: &wire::MachineInfo, out: &Out) -> io::Result<()> {
             }
             wire::Mount::Disk { at, volume, .. } => {
                 let (dir, made) = disks.next().expect("one opened for each");
-                let mounted = volume_dir(at, out, made.then_some(*volume)).and_then(|target| {
-                    // A new one takes the mode and owner of what it is mounted over, so one
-                    // over `/tmp` is as writable as `/tmp` was.
-                    if made {
-                        let over = target.metadata()?;
-                        std::os::unix::fs::fchown(&dir, Some(over.uid()), Some(over.gid()))?;
-                        dir.set_permissions(fs::Permissions::from_mode(over.mode() & 0o7777))?;
-                    }
-                    let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
-                    let path = format!("/proc/self/fd/{}", target.as_raw_fd());
-                    mount(Some(&source), &path, None, libc::MS_BIND, None)
-                });
-                let said = |e: io::Error| format!("an anonymous volume at {at}: {e}");
-                match mounted {
-                    Ok(()) => {}
-                    // The boot that makes it is its sandbox's first, which refuses a sandbox
-                    // one of whose volumes cannot be where it was asked.
-                    Err(e) if made => return Err(io::Error::new(e.kind(), said(e))),
-                    // A job has since put something in the way: booted without it, which
-                    // leaves a sandbox whose jobs can clear the way for its next boot.
-                    Err(e) => warn(format!("{}; booting without it", said(e))),
-                }
+                mount_disk(at, *volume, dir, made, asked.reopening, out)?;
             }
         }
     }
@@ -726,6 +705,40 @@ fn root(asked: &wire::MachineInfo, out: &Out) -> io::Result<()> {
         .and_then(|()| std::env::set_current_dir(&asked.workdir))
     {
         warn(format!("standing in {}: {e}; in / instead", asked.workdir));
+    }
+    Ok(())
+}
+
+/// Mount an anonymous volume from its already-open directory. Only a new directory
+/// inherits the ownership and mode of its target.
+fn mount_disk(
+    at: &str,
+    volume: usize,
+    dir: File,
+    made: bool,
+    reopening: bool,
+    out: &Out,
+) -> io::Result<()> {
+    let mounted = volume_dir(at, out, (!reopening).then_some(volume)).and_then(|target| {
+        // A new one takes the mode and owner of what it is mounted over, so one
+        // over `/tmp` is as writable as `/tmp` was.
+        if made {
+            let over = target.metadata()?;
+            std::os::unix::fs::fchown(&dir, Some(over.uid()), Some(over.gid()))?;
+            dir.set_permissions(fs::Permissions::from_mode(over.mode() & 0o7777))?;
+        }
+        let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let path = format!("/proc/self/fd/{}", target.as_raw_fd());
+        mount(Some(&source), &path, None, libc::MS_BIND, None)
+    });
+    let said = |e: io::Error| format!("an anonymous volume at {at}: {e}");
+    match mounted {
+        Ok(()) => {}
+        // A retry of a new sandbox's first boot still requires all its volumes.
+        Err(e) if !reopening => return Err(io::Error::new(e.kind(), said(e))),
+        // A job has since put something in the way: booted without it, which
+        // leaves a sandbox whose jobs can clear the way for its next boot.
+        Err(e) => warn(format!("{}; booting without it", said(e))),
     }
     Ok(())
 }
@@ -1727,6 +1740,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_first_boot_retry_refuses_an_anonymous_volume_blocked_by_a_file() {
+        let dir = scratch("retry-mount");
+        let at = dir.join("file");
+        fs::write(&at, b"not a mount directory").unwrap();
+        let at = at.to_str().unwrap();
+        let out = Arc::new(Mutex::new(File::create(dir.join("control")).unwrap()));
+        let source = || File::open(&dir).unwrap();
+        let failed = mount_disk(at, 0, source(), false, false, &out).unwrap_err();
+        assert!(failed.to_string().contains(at));
+        mount_disk(at, 0, source(), false, true, &out).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

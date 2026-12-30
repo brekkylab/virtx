@@ -763,6 +763,10 @@ mod tests {
         };
         for (volumes, why) in [
             (vec![anonymous("/scratch", true)], "read-only"),
+            (vec![at("/proc")], "/proc, /sys or /dev"),
+            (vec![at("/sys")], "/proc, /sys or /dev"),
+            (vec![at("/dev")], "/proc, /sys or /dev"),
+            (vec![at("//dev//shm/").readonly()], "/proc, /sys or /dev"),
             (vec![anonymous("/proc", false)], "/proc, /sys or /dev"),
             (
                 vec![anonymous("/sys/fs/cgroup", false)],

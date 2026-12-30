@@ -610,8 +610,7 @@ impl<'de> Deserialize<'de> for PortSpec {
 /// one. Read past a member it does not know, as [`unknown_member`](crate::unknown_member) says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeMount {
-    /// Where it appears to processes: absolute. An anonymous volume's is refused at or under
-    /// `/proc`, `/sys` and `/dev`.
+    /// An absolute path in the sandbox, outside `/proc`, `/sys` and `/dev`.
     pub path: String,
 
     /// Which volume, by name. Without one it is an anonymous volume: a directory of the

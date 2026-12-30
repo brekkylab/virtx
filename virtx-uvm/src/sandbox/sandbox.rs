@@ -312,20 +312,17 @@ impl Sandbox {
         }
         let mut at = BTreeSet::<String>::new();
         for volume in &args.volumes {
-            let anonymous = volume.volume.is_none();
             let why = match crate::mount_point(&volume.path) {
                 Err(why) => why,
-                Ok(_) if anonymous && volume.readonly => {
+                Ok(_) if volume.volume.is_none() && volume.readonly => {
                     "it starts empty, and read-only nothing could write to it"
                 }
-                // Where the agent mounts the kernel's own filesystems, which are no place of
-                // the sandbox's disk.
+                // A volume here would hide the guest's own filesystems.
                 Ok(path)
-                    if anonymous
-                        && ["/proc", "/sys", "/dev"].iter().any(|kernel| {
-                            path.strip_prefix(kernel)
-                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                        }) =>
+                    if ["/proc", "/sys", "/dev"].iter().any(|kernel| {
+                        path.strip_prefix(kernel)
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    }) =>
                 {
                     "none is at or under /proc, /sys or /dev"
                 }

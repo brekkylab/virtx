@@ -736,7 +736,7 @@ fn exchange(
         .and_then(|answer| answer.ok_or_else(|| io::ErrorKind::UnexpectedEof.into()))
         .map_err(|e| Error::io("reading the guest's answer", e))?;
     let read = match answer {
-        IoResp::Data => {
+        IoResp::Data | IoResp::Tagged(_) => {
             wire::recv_data(ioout).map_err(|e| Error::io("reading the guest's answer", e))?
         }
         _ => Vec::new(),

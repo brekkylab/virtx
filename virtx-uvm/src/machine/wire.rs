@@ -14,7 +14,8 @@
 //!
 //! Each message is one frame: its length as four big-endian bytes, then the message as JSON.
 //! The bytes of a file go as a frame of their own ([`send_data`]) after the message they belong
-//! to: a [`Write`](IoReq::Write), and a [`Data`](IoResp::Data).
+//! to: a [`Write`](IoReq::Write), and a [`Data`](IoResp::Data). A [`Tagged`](IoResp::Tagged)
+//! listing likewise has its file digests in the next frame.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -301,9 +302,17 @@ pub enum Taken {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IoReq {
     /// What `path` is: [`IoResp::Meta`].
-    Stat { path: String, tag: bool },
-    /// The entries of the directory `path`, each by its name: [`IoResp::Entries`].
-    ReadDir { path: String, tag: bool },
+    Stat {
+        path: String,
+        #[serde(default)]
+        tag: bool,
+    },
+    /// The entries of the directory `path`, each by its name: [`IoResp::Entries`] or [`IoResp::Tagged`].
+    ReadDir {
+        path: String,
+        #[serde(default)]
+        tag: bool,
+    },
     /// Up to `len` bytes of `path` from `offset`, and never more than [`MAX_DATA`]:
     /// [`IoResp::Data`].
     Read { path: String, offset: u64, len: u64 },
@@ -331,6 +340,8 @@ pub enum IoReq {
 pub enum IoResp {
     Meta(IoMeta),
     Entries(Vec<(String, IoMeta)>),
+    /// Like Entries, with one SHA-256 digest per regular file, in order, in the next frame.
+    Tagged(Vec<(String, IoMeta)>),
     /// What was read, in the frame that follows.
     Data,
     Done,
@@ -348,7 +359,7 @@ pub struct IoMeta {
     pub modified: Option<Duration>,
     /// A regular file's content tag when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub etag: Option<String>,
+    pub digest: Option<[u8; 32]>,
 }
 
 /// Why the guest did not do what it was asked.

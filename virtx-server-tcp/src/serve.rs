@@ -75,6 +75,8 @@ pub fn projects(access: &Arc<Access>) -> axum::Router {
 pub fn router(access: Arc<Access>, own: axum::Router) -> axum::Router {
     let registry = format!("{}/v2", access::REGISTRY_PATH);
     let cors = cors(access.origins());
+    let cors =
+        axum::middleware::from_fn(move |request, next| with_cors(cors.clone(), request, next));
     let reading = Arc::clone(&access);
     let images = move |request: axum::extract::Request| {
         let access = Arc::clone(&reading);
@@ -246,6 +248,43 @@ async fn interrupted() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// A browser's preflight needs no token. A WebDAV OPTIONS goes through the
+/// project check and asks the same handler for Allow as a refused PATCH.
+async fn with_cors(
+    cors: CorsLayer,
+    mut request: axum::extract::Request,
+    next: Next,
+) -> Result<axum::response::Response, std::convert::Infallible> {
+    use tower::{Layer as _, ServiceExt as _};
+
+    let headers = request.headers();
+    let mut path = request.uri().path().split('/').skip(1);
+    if request.method() != Method::OPTIONS
+        || (headers.contains_key(header::ORIGIN)
+            && headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD))
+        || !matches!(path.next(), Some("volumes" | "sandboxes"))
+        || path.nth(1) != Some("files")
+    {
+        return cors.layer(next).oneshot(request).await;
+    }
+
+    // CorsLayer treats every OPTIONS as a preflight. Let it add the ordinary
+    // response headers, restoring OPTIONS before the request reaches the app.
+    *request.method_mut() = Method::GET;
+    let options = next.map_request(|mut request: axum::extract::Request| {
+        *request.method_mut() = Method::OPTIONS;
+        request
+    });
+    let mut response = cors.layer(options).oneshot(request).await?;
+    // dav-server also advertises locking and partial writes.
+    if response.status().is_success() {
+        response
+            .headers_mut()
+            .insert("dav", HeaderValue::from_static("1"));
+    }
+    Ok(response)
+}
+
 /// What a browser at one of the config's `origins` may do here: every method the endpoints
 /// take, with the headers they read and the ones a client reads back. A preflight is answered
 /// here, before any check, as a browser sends it without the token; the request it clears is
@@ -292,6 +331,7 @@ fn cors(origins: &[String]) -> CorsLayer {
         ])
         .expose_headers([
             header::ETAG,
+            header::ALLOW,
             header::CONTENT_RANGE,
             header::LOCATION,
             HeaderName::from_static("dav"),
@@ -731,6 +771,48 @@ mod tests {
         );
     }
 
+    /// WebDAV clients ask what they can do at a path before mounting it.
+    #[tokio::test]
+    async fn options_on_files_names_the_class_and_the_methods_at_that_path() {
+        let served = Served::spawn("options").await;
+        served.connect().create_volume(Some("data")).await.unwrap();
+        let client = reqwest::Client::new();
+        let root = format!("{}volumes/data/files", served.url);
+        for (suffix, method) in [("", "PROPFIND"), ("/", "PROPFIND"), ("/new", "MKCOL")] {
+            let path = format!("{root}{suffix}");
+            let options = client
+                .request(Method::OPTIONS, &path)
+                .header("virtx-project", "demo")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(options.status(), StatusCode::OK);
+            assert_eq!(options.headers()["dav"], "1");
+            let allow = &options.headers()["allow"];
+            assert!(
+                allow
+                    .to_str()
+                    .unwrap()
+                    .split(',')
+                    .any(|m| m.trim() == method)
+            );
+            let refused = client
+                .patch(&path)
+                .header("virtx-project", "demo")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(refused.headers()["allow"], allow);
+        }
+
+        // A sandbox that does not exist cannot answer a probe.
+        let (status, _) = served
+            .send("OPTIONS", "sandboxes/missing/files/tmp/", Some("demo"), "")
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn a_browser_is_let_in_from_the_config_s_origins_alone() {
         let served = Served::spawn("origins").await;
@@ -775,6 +857,7 @@ mod tests {
             header("access-control-allow-origin").as_deref(),
             Some("https://allowed.example")
         );
+        assert!(cleared.headers().get("dav").is_none());
         let methods = header("access-control-allow-methods").unwrap();
         assert!(
             methods.contains("PROPFIND") && methods.contains("MKCOL") && methods.contains("PATCH"),
@@ -797,6 +880,30 @@ mod tests {
 
         // The request it clears carries the origin's answer too.
         served.connect().create_volume(Some("data")).await.unwrap();
+        let probe = reqwest::Client::new()
+            .request(Method::OPTIONS, &files)
+            .header("virtx-project", "demo")
+            .header("origin", "https://allowed.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe.headers()["dav"], "1");
+        assert_eq!(
+            probe.headers()["access-control-allow-origin"],
+            "https://allowed.example"
+        );
+
+        let exposed = probe.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap();
+        for name in ["allow", "dav"] {
+            assert!(
+                exposed
+                    .split(',')
+                    .any(|h| h.trim().eq_ignore_ascii_case(name))
+            );
+        }
+
         let listed = reqwest::Client::new()
             .request(Method::from_bytes(b"PROPFIND").unwrap(), &files)
             .header("virtx-project", "demo")

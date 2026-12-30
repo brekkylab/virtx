@@ -16,6 +16,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -40,6 +41,9 @@ const HALF_CLOSE: &str = "virtx.tcp.half-close";
 /// How much of a port's TCP one message carries at most.
 const CHUNK: usize = 64 << 10;
 
+/// How long to wait for a stalled peer when closing a port.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
+
 /// The WebSocket a request to a port, in the sandbox or on local, opens; or what it
 /// is answered otherwise: `426` unless it opens a WebSocket, and refused
 /// [`Invalid`](SandboxError::Invalid) unless of the subprotocol.
@@ -62,7 +66,7 @@ fn tcp_websocket(
 
 /// `/sandboxes/{id}/ports/{port}` of `sandbox`, a WebSocket carrying a TCP
 /// connection to the port in its machine: closed at once, saying why, when the port is not
-/// reached, such as while no machine runs. Refused as [`tcp_websocket`] says, and
+/// reached, such as while no machine runs. Refused as `tcp_websocket` says, and
 /// [`NotFound`](SandboxError::NotFound) for a port the sandbox was not made with.
 pub fn port(
     sandbox: &Arc<Sandbox>,
@@ -112,7 +116,7 @@ fn close_reason(said: &str) -> String {
 /// taken by this client while it is open, and the next connection a process makes to it carried
 /// in it. The connection is said with an empty binary message; the client answers it with
 /// another once it has reached what the port is, and the process's `connect` succeeds then, or
-/// closes the WebSocket, which refuses it. Refused as [`tcp_websocket`] says, and
+/// closes the WebSocket, which refuses it. Refused as `tcp_websocket` says, and
 /// [`NotFound`](SandboxError::NotFound) for a port the sandbox was not made with: before the port
 /// is taken, so a request refused takes no connection.
 pub fn client_port(
@@ -178,44 +182,63 @@ async fn take_client_port(mut socket: WebSocket, sandbox: Arc<Sandbox>, taker: C
     carry(socket, reached, true).await;
 }
 
-/// Without half-close, EOF closes the WebSocket. Otherwise carry both directions: what is read
-/// from `reached` as binary messages, and its end as an empty one; the binary messages to it, and
-/// an empty one as the client's end, `reached`'s writing shut. Ended at once by a failure, or a
-/// close.
-async fn carry(mut socket: WebSocket, mut reached: TcpStream, halves: bool) {
+/// A blocked write in either direction must leave the other direction free to read.
+/// With half-close an empty message ends just that direction. Otherwise TCP EOF ends both.
+async fn carry(socket: WebSocket, mut reached: TcpStream, halves: bool) {
+    let (mut sink, mut messages) = socket.split();
     let (mut from, mut to) = reached.split();
-    let mut buffer = vec![0u8; CHUNK];
-    let (mut read_all, mut written_all) = (false, false);
-    while !(read_all && written_all) {
-        tokio::select! {
-            read = from.read(&mut buffer), if !read_all => match read {
-                Ok(0) if !halves => break,
-                Ok(n) => {
-                    read_all = n == 0;
-                    let message = Message::Binary(Bytes::copy_from_slice(&buffer[..n]));
-                    if socket.send(message).await.is_err() {
+    {
+        let send = async {
+            let mut buffer = vec![0u8; CHUNK];
+            loop {
+                let n = from.read(&mut buffer).await.map_err(|_| ())?;
+                if n == 0 && !halves {
+                    return Ok(());
+                }
+                let message = Message::Binary(Bytes::copy_from_slice(&buffer[..n]));
+                sink.send(message).await.map_err(|_| ())?;
+                if n == 0 {
+                    return Ok(());
+                }
+            }
+        };
+        tokio::pin!(send);
+        let mut pending = Bytes::new();
+        let (mut read_all, mut written_all) = (false, false);
+        while !(read_all && written_all) {
+            tokio::select! {
+                sent = &mut send, if !read_all => match sent {
+                    Ok(()) if !halves => {
+                        // EOF ends both directions, after the message already being written.
+                        let _ = tokio::time::timeout(CLOSE_WAIT, to.write_all(&pending)).await;
+                        break;
+                    }
+                    Ok(()) => read_all = true,
+                    Err(()) => break,
+                },
+                written = to.write_buf(&mut pending), if !pending.is_empty() => {
+                    if matches!(written, Ok(0) | Err(_)) {
                         break;
                     }
                 }
-                Err(_) => break,
-            },
-            received = socket.recv() => match received {
-                Some(Ok(Message::Binary(bytes))) if !written_all => {
-                    if halves && bytes.is_empty() {
-                        written_all = true;
-                        if to.shutdown().await.is_err() {
-                            break;
+                received = messages.next(), if pending.is_empty() => match received {
+                    Some(Ok(Message::Binary(bytes))) if !written_all => {
+                        if halves && bytes.is_empty() {
+                            written_all = true;
+                            if to.shutdown().await.is_err() {
+                                break;
+                            }
+                        } else {
+                            pending = bytes;
                         }
-                    } else if to.write_all(&bytes).await.is_err() {
-                        break;
                     }
-                }
-                // Answered by the socket itself.
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                // Text is no TCP's, and anything else is the end.
-                _ => break,
-            },
+                    // Answered by the socket itself.
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    _ => break,
+                },
+            }
         }
     }
-    let _ = socket.send(Message::Close(None)).await;
+    drop(reached);
+    let _ = tokio::time::timeout(CLOSE_WAIT, sink.send(Message::Close(None))).await;
 }

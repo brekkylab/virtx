@@ -33,6 +33,15 @@ impl FsTree {
     }
 }
 
+impl FsTree<super::Mapped> {
+    pub(crate) fn write_layer(&self, out: &mut File) -> Result<()> {
+        let (len, _) = write(self, &mut *out)?;
+        // A seek alone does not extend a layer ending in a hole.
+        out.set_len(len)
+            .map_err(|e| Error::io("sizing an EROFS layer", e))
+    }
+}
+
 impl FsTree<Span> {
     /// The tree in the EROFS image at `path` -- a layer, as [`FsTree::to_erofs`] writes one
     /// -- read for its metadata only: each file a [`Span`] of the image, the bytes left
@@ -84,7 +93,7 @@ impl FsTree<Span> {
     /// image nothing points into any more -- every file of it replaced or deleted above --
     /// is not among them.
     pub fn to_erofs_meta(&self, out: impl Write + Seek) -> Result<Vec<Arc<Path>>> {
-        write(self, out)
+        Ok(write(self, out)?.1)
     }
 }
 

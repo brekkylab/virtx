@@ -27,9 +27,9 @@
 //!
 //! # Volumes
 //!
-//! A [`MachineVolume`] of a volume kept on this host is one share for the volume's own files, and
-//! one more for each source in it, at its path under the volume's. They go on
-//! after both disks, since a share takes no name from the order, and the agent mounts each by
+//! A [`MachineVolume`](super::MachineVolume) of a volume kept on this host is one share for the
+//! volume's own files, and one more for each source in it, at its path under the volume's. They go
+//! on after both disks, since a share takes no name from the order, and the agent mounts each by
 //! its tag once the overlay is the root -- in the order given, so a store's lands over the
 //! directory the volume's own share holds for it. A store is served from this process,
 //! read-only.
@@ -89,8 +89,8 @@ use sha2::{Digest as _, Sha256};
 
 #[cfg(feature = "gpu")]
 use super::gpu;
-use super::wire::GuestNetwork;
 use super::wire::{self, CtrlReq, CtrlResp, IO_PORT_NAME, PORT_NAME};
+use super::wire::{GuestNetwork, MOUNT_TAG};
 use super::{Error, MachineConfig, Result, STOP_TIMEOUT, net, snapshot};
 use crate::volume::{Remote, Served};
 
@@ -109,10 +109,6 @@ const UPPER_FSTYPE: &str = "ext4";
 /// The directories the init and the agent need on the boot root before they can mount
 /// anything, since a filesystem with nothing in it has nowhere to mount over.
 const ROOT_DIRS: [&str; 6] = ["dev", "proc", "sys", "newroot", "lower", "upper"];
-
-/// What each share is attached under, with its place in the list after it. A tag is only a
-/// name the two ends agree on, and one nothing else uses is all this needs.
-const MOUNT_TAG: &str = "mnt";
 
 /// What an anonymous volume is named by where a volume is, having no name of its own.
 const ANONYMOUS: &str = "(anonymous)";
@@ -150,6 +146,8 @@ pub(super) const CONSOLE_TARGET: &str = "init_or_kernel";
 #[derive(Serialize, Deserialize)]
 pub(super) struct BootArgs {
     pub config: MachineConfig,
+    #[serde(default)]
+    pub reopening: bool,
     /// What names this host and the program it runs in its snapshots ([`snapshot::host`]).
     #[serde(default)]
     pub snapshot_host: Option<String>,
@@ -212,6 +210,7 @@ static CTRLOUT: OnceLock<Mutex<File>> = OnceLock::new();
 pub(super) fn boot(
     machine: MachineConfig,
     snapshot_host: Option<String>,
+    reopening: bool,
     ctrlin: File,
     io: (File, File),
 ) -> Result<Infallible> {
@@ -228,6 +227,7 @@ pub(super) fn boot(
         upper_device: UPPER_DEVICE.to_owned(),
         upper_fstype: UPPER_FSTYPE.to_owned(),
         mounts: Vec::new(),
+        reopening,
         network: (machine.spec.network
             || !machine.ports.is_empty()
             || machine.client_ports.is_some())

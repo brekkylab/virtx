@@ -150,11 +150,12 @@ static NO_META: Meta = Meta {
 };
 
 /// Where an inode's bytes come from.
-enum Content<'a> {
+pub(super) enum Content<'a> {
     /// Nothing at all: a fifo, a device, an empty file.
     Empty,
     /// A file's contents, or a symlink's target too long to keep in the inode.
     Bytes(&'a [u8]),
+    Mapped(&'a super::Mapped),
     /// A directory's entries, packed into blocks.
     Dir(Vec<u8>),
     /// A symlink's target, short enough to sit where the inode would map its blocks.
@@ -162,6 +163,22 @@ enum Content<'a> {
     /// The journal's superblock, in the first of the journal's blocks; the rest are its
     /// log, zeros until the guest writes it.
     Journal(Vec<u8>),
+}
+
+pub(super) trait Data {
+    fn content(&self) -> (u64, Content<'_>);
+}
+
+impl Data for Vec<u8> {
+    fn content(&self) -> (u64, Content<'_>) {
+        (self.len() as u64, Content::Bytes(self))
+    }
+}
+
+impl Data for super::Mapped {
+    fn content(&self) -> (u64, Content<'_>) {
+        (self.len, Content::Mapped(self))
+    }
 }
 
 /// One inode, and where everything of it goes.
@@ -224,7 +241,7 @@ pub(super) struct Plan<'a> {
 
 impl<'a> Plan<'a> {
     /// Lay `tree` out on an image of `size` bytes.
-    pub(super) fn new(tree: &'a FsTree, size: u64) -> Result<Plan<'a>> {
+    pub(super) fn new(tree: &'a FsTree<impl Data>, size: u64) -> Result<Plan<'a>> {
         // A group needs room for its own bitmaps and inode table and a block besides. A
         // last group without that much is left off, as `mke2fs` leaves it.
         let mut blocks = size / BLOCK;
@@ -255,7 +272,8 @@ impl<'a> Plan<'a> {
                 + ITABLE_BLOCKS
         };
         let mut next = first_free(0);
-        let mut take = |mut count: u64| -> Result<Vec<(u64, u64)>> {
+        let take = |cursor: &mut u64, mut count: u64| -> Result<Vec<(u64, u64)>> {
+            let mut next = *cursor;
             let mut runs = Vec::new();
             while count > 0 {
                 if next >= blocks {
@@ -271,6 +289,7 @@ impl<'a> Plan<'a> {
                 next += len;
                 count -= len;
             }
+            *cursor = next;
             Ok(runs)
         };
 
@@ -300,7 +319,9 @@ impl<'a> Plan<'a> {
             let bytes: &[u8] = match &node.content {
                 Content::Bytes(bytes) => bytes,
                 Content::Dir(bytes) => bytes,
-                Content::Empty | Content::Inline(_) | Content::Journal(_) => &[],
+                Content::Empty | Content::Mapped(_) | Content::Inline(_) | Content::Journal(_) => {
+                    &[]
+                }
             };
             // The stretches of blocks that hold something, as `(logical, count)`. Only a
             // file has holes: a directory or a symlink is read whole, block by block. The
@@ -309,6 +330,16 @@ impl<'a> Plan<'a> {
                 Content::Journal(_) => vec![(0, node.size / BLOCK)],
                 _ => Vec::new(),
             };
+            if let Content::Mapped(file) = node.content {
+                for &(start, _, len) in &file.runs {
+                    let first = start / BLOCK;
+                    let end = (start + len).div_ceil(BLOCK);
+                    match held.last_mut() {
+                        Some((at, count)) if *at + *count >= first => *count = end - *at,
+                        _ => held.push((first, end - first)),
+                    }
+                }
+            }
             for (index, block) in bytes.chunks(BLOCK as usize).enumerate() {
                 let index = index as u64;
                 let hole = node.mode & 0o170000 == S_IFREG && block.iter().all(|byte| *byte == 0);
@@ -318,16 +349,24 @@ impl<'a> Plan<'a> {
                     _ => held.push((index, 1)),
                 }
             }
-            // A file that is more holes than one level of extents can map between is
-            // written whole instead.
-            if held.len() > LEAF_EXTENTS {
-                held = vec![(0, bytes.len().div_ceil(BLOCK as usize) as u64)];
-            }
-            node.runs.clear();
-            for (mut logical, count) in held {
-                for (first, len) in take(count)? {
-                    node.runs.push((logical, first, len));
-                    logical += len;
+            // A group boundary may split a run. Only fall back to a whole file if
+            // the actual extents do not fit in the inode's four leaves.
+            let whole = [(0, node.size.div_ceil(BLOCK))];
+            for ranges in [held.as_slice(), &whole] {
+                let mut cursor = next;
+                node.runs.clear();
+                for &(mut logical, count) in ranges {
+                    for (first, len) in take(&mut cursor, count)? {
+                        node.runs.push((logical, first, len));
+                        logical += len;
+                    }
+                    if node.runs.len() > INODE_EXTENTS * LEAF_EXTENTS {
+                        break;
+                    }
+                }
+                if node.runs.len() <= INODE_EXTENTS * LEAF_EXTENTS {
+                    next = cursor;
+                    break;
                 }
             }
             if node.runs.len() > INODE_EXTENTS {
@@ -338,7 +377,7 @@ impl<'a> Plan<'a> {
                         node.ino
                     )));
                 }
-                node.leaves = take(leaves as u64)?
+                node.leaves = take(&mut next, leaves as u64)?
                     .into_iter()
                     .flat_map(|(first, count)| first..first + count)
                     .collect();
@@ -350,7 +389,7 @@ impl<'a> Plan<'a> {
                 xattrs.insert(OPAQUE.to_vec(), b"y".to_vec());
             }
             if let Some(block) = encode_xattrs(&xattrs, node.ino)? {
-                node.xattrs = Some((take(1)?[0].0, block));
+                node.xattrs = Some((take(&mut next, 1)?[0].0, block));
             }
         }
 
@@ -480,9 +519,13 @@ impl<'a> Plan<'a> {
             let bytes: &[u8] = match &node.content {
                 Content::Bytes(bytes) => bytes,
                 Content::Dir(bytes) | Content::Journal(bytes) => bytes,
-                Content::Empty | Content::Inline(_) => &[],
+                Content::Empty | Content::Mapped(_) | Content::Inline(_) => &[],
             };
             for (logical, first, count) in &node.runs {
+                if let Content::Mapped(file) = node.content {
+                    file.copy(out, first * BLOCK, logical * BLOCK, count * BLOCK)?;
+                    continue;
+                }
                 let start = (logical * BLOCK) as usize;
                 let len = (count * BLOCK) as usize;
                 let here = bytes
@@ -602,7 +645,7 @@ fn journal_superblock(blocks: u32) -> Vec<u8> {
 /// Every inode the tree has, numbered, with its directory entries packed: the root as
 /// inode 2 and the rest from 11 in the order the tree walks them. A hard link is one more
 /// name for an inode already numbered.
-fn place(tree: &FsTree) -> Result<Vec<Node<'_>>> {
+fn place<D: Data>(tree: &FsTree<D>) -> Result<Vec<Node<'_>>> {
     let walked = tree.walk();
     // Made unless the tree has something by that name already, whatever it is.
     let has_lost_found = walked.iter().any(|(path, ..)| path == b"lost+found");
@@ -621,7 +664,7 @@ fn place(tree: &FsTree) -> Result<Vec<Node<'_>>> {
     let mut at: HashMap<u32, usize> = HashMap::new();
 
     for (path, id, entry) in &walked {
-        let (path, entry): (&[u8], &Entry) = (path, *entry);
+        let (path, entry): (&[u8], &Entry<D>) = (path, *entry);
         let (parent, name) = match path.iter().rposition(|byte| *byte == b'/') {
             Some(slash) => (&path[..slash], &path[slash + 1..]),
             None => (&b""[..], path),
@@ -668,17 +711,10 @@ fn place(tree: &FsTree) -> Result<Vec<Node<'_>>> {
 
         let blank = (0, 0);
         let (mode, meta, size, rdev, content) = match entry {
-            Entry::File { meta, data } => (
-                S_IFREG | meta.mode,
-                meta,
-                data.len() as u64,
-                blank,
-                if data.is_empty() {
-                    Content::Empty
-                } else {
-                    Content::Bytes(data)
-                },
-            ),
+            Entry::File { meta, data } => {
+                let (size, content) = data.content();
+                (S_IFREG | meta.mode, meta, size, blank, content)
+            }
             // Packed below, once every entry in it is known.
             Entry::Directory { meta, .. } => (S_IFDIR | meta.mode, meta, 0, blank, Content::Empty),
             Entry::Symlink { meta, target } => (

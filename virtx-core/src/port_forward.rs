@@ -537,9 +537,8 @@ enum End {
     Failed(String),
 }
 
-/// With half-close, an empty binary message ends one direction. For a sandbox port, the first binary
-/// message, even an immediate FIN, says it was reached. A target on local was reached
-/// before the connection was accepted.
+/// With half-close, an empty binary message ends one direction. A sandbox port is reached
+/// on its first binary message, even an immediate FIN; a local target before it is accepted.
 async fn carry(
     mut tcp: TcpStream,
     socket: WebSocket,
@@ -548,57 +547,80 @@ async fn carry(
 ) -> Result<(), ForwardError> {
     let (mut sink, mut messages) = socket.split();
     let (mut from, mut to) = tcp.split();
-    let mut buffer = vec![0u8; CHUNK];
-    let (mut read_all, mut written_all) = (false, false);
-    let end = loop {
-        if read_all && written_all {
-            break End::Client;
-        }
-        tokio::select! {
-            read = from.read(&mut buffer), if !read_all => match read {
-                Ok(0) if !halves => break End::Client,
-                Err(_) => break End::Client,
-                Ok(n) => {
-                    read_all = n == 0;
-                    let message = Message::Binary(Bytes::copy_from_slice(&buffer[..n]));
-                    if let Err(e) = sink.send(message).await {
-                        if waiting.is_none() {
-                            break End::Client;
-                        }
-                        // Closed where the server's close is read soon after.
+    let end = {
+        let send = async {
+            let mut buffer = vec![0u8; CHUNK];
+            loop {
+                let n = from.read(&mut buffer).await.map_err(|_| End::Client)?;
+                if n == 0 && !halves {
+                    return Ok(());
+                }
+                let message = Message::Binary(Bytes::copy_from_slice(&buffer[..n]));
+                sink.send(message)
+                    .await
+                    .map_err(|e| End::Failed(e.to_string()))?;
+                if n == 0 {
+                    return Ok(());
+                }
+            }
+        };
+        tokio::pin!(send);
+        // Keep a partial write across polls of the other direction, at most one message.
+        let mut pending = Bytes::new();
+        let (mut read_all, mut written_all) = (false, false);
+        loop {
+            if read_all && written_all {
+                break End::Client;
+            }
+            tokio::select! {
+                sent = &mut send, if !read_all => match sent {
+                    Ok(()) if !halves => {
+                        // EOF ends both directions, after the message already being written.
+                        let _ = tokio::time::timeout(CLOSE_WAIT, to.write_all(&pending)).await;
+                        break End::Client;
+                    }
+                    Ok(()) => read_all = true,
+                    Err(End::Failed(why)) if waiting.is_some() => {
+                        // The server's close can follow the failed send.
                         let closing = tokio::time::timeout(Duration::from_secs(1), messages.next());
                         break match closing.await {
                             Ok(Some(Ok(Message::Close(close)))) => {
                                 End::Closed(close.map(|close| close.reason).filter(|r| !r.is_empty()))
                             }
                             Ok(None) => End::Closed(None),
-                            _ => End::Failed(e.to_string()),
+                            _ => End::Failed(why),
                         };
                     }
-                }
-            },
-            received = messages.next() => match received {
-                Some(Ok(Message::Binary(bytes))) if !written_all => {
-                    if let Some(failures) = waiting.take() {
-                        failures.reached();
-                    }
-                    if halves && bytes.is_empty() {
-                        written_all = true;
-                        if to.shutdown().await.is_err() {
-                            break End::Client;
-                        }
-                    } else if to.write_all(&bytes).await.is_err() {
+                    Err(end) => break end,
+                },
+                written = to.write_buf(&mut pending), if !pending.is_empty() => {
+                    if matches!(written, Ok(0) | Err(_)) {
                         break End::Client;
                     }
                 }
-                Some(Ok(Message::Binary(_))) => break End::Client,
-                Some(Ok(Message::Close(close))) => {
-                    break End::Closed(close.map(|close| close.reason).filter(|r| !r.is_empty()));
-                }
-                Some(Ok(Message::Text(_))) => break End::Failed("it sent text, which no TCP is".into()),
-                Some(Err(e)) => break End::Failed(e.to_string()),
-                None => break End::Closed(None),
-            },
+                received = messages.next(), if pending.is_empty() => match received {
+                    Some(Ok(Message::Binary(bytes))) if !written_all => {
+                        if let Some(failures) = waiting.take() {
+                            failures.reached();
+                        }
+                        if halves && bytes.is_empty() {
+                            written_all = true;
+                            if to.shutdown().await.is_err() {
+                                break End::Client;
+                            }
+                        } else {
+                            pending = bytes;
+                        }
+                    }
+                    Some(Ok(Message::Binary(_))) => break End::Client,
+                    Some(Ok(Message::Close(close))) => {
+                        break End::Closed(close.map(|close| close.reason).filter(|r| !r.is_empty()));
+                    }
+                    Some(Ok(Message::Text(_))) => break End::Failed("it sent text, which no TCP is".into()),
+                    Some(Err(e)) => break End::Failed(e.to_string()),
+                    None => break End::Closed(None),
+                },
+            }
         }
     };
     drop(tcp);
@@ -730,8 +752,8 @@ async fn reach_target(mut socket: WebSocket, target: String, failures: Arc<Failu
 /// The server's close comes after all it has read, and what comes before it is the server's
 /// alone; a server that sends none in [`CLOSE_WAIT`] is not waited for.
 async fn close(mut sink: SplitSink<WebSocket, Message>, mut messages: SplitStream<WebSocket>) {
-    let _ = sink.send(Message::Close(None)).await;
     let closed = async {
+        let _ = sink.send(Message::Close(None)).await;
         while let Some(Ok(message)) = messages.next().await {
             if let Message::Close(_) = message {
                 break;

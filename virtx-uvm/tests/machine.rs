@@ -3492,6 +3492,38 @@ async fn a_machine_that_did_not_start_tells_why_without_this_host_s_paths(home: 
     );
 }
 
+async fn a_sandbox_sees_a_file_replaced_through_the_volume_it_mounts(home: Home) {
+    home.volumes.create("data").unwrap();
+    let args = SandboxCreateArgs {
+        volumes: vec![VolumeMount {
+            volume: Some("data".into()),
+            path: "/data".into(),
+            readonly: false,
+        }],
+        ..small()
+    };
+    let sandbox = home.sandbox(&args, None).await;
+    let files = Files::new(home.volumes.clone());
+    let put = async |body: &'static str| {
+        let request = Request::put("/volumes/data/files/f")
+            .body(Body::from(body))
+            .unwrap();
+        files.volume("data", request).await.status()
+    };
+    assert_eq!(put("first").await, StatusCode::CREATED);
+    let read = ["cat", "/data/f"];
+    assert_eq!(
+        run(&sandbox, &read, None).await.unwrap(),
+        (vec!["first".into()], 0)
+    );
+    assert_eq!(put("other").await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        run(&sandbox, &read, None).await.unwrap(),
+        (vec!["other".into()], 0)
+    );
+    close(sandbox).await;
+}
+
 async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Home) {
     home.volumes.create("data").unwrap();
     let mounting = |readonly| SandboxCreateArgs {
@@ -4721,6 +4753,7 @@ fn main() -> ExitCode {
         a_sandbox_is_made_under_an_id_given_it,
         a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_runs,
         a_machine_that_did_not_start_tells_why_without_this_host_s_paths,
+        a_sandbox_sees_a_file_replaced_through_the_volume_it_mounts,
         a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go,
         a_sandbox_mounting_many_volumes_reaches_each,
         a_parked_sandbox_holds_its_volume_against_removal,

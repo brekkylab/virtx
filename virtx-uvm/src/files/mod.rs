@@ -11,8 +11,8 @@
 //! mounts writable too, after the sandbox and in the order of their directories, so one
 //! through a mount and one through the volume's own files are held against each other; and
 //! a `PUT` to a path in such a mount is checked against the volume's own files on this host as
-//! it lands, not as the guest sees them: the guest may hold what it saw there for a few seconds
-//! after a change made outside it.
+//! it lands, not as the guest sees them: the guest may cache attributes for a few seconds
+//! after a change in place outside it.
 //!
 //! Where a volume is kept beyond this machine ([`Files::backed_by`]), it is brought up to what is
 //! kept before a request is answered from it, and held there while a request writes it.

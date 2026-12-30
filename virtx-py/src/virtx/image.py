@@ -86,9 +86,7 @@ class Recipe:
         return self
 
     def copy(self, source: str, destination: str) -> Recipe:
-        """The file or directory at ``source``, an absolute path on the server's machine, at
-        ``destination`` in the image: built only by a server on this machine, as
-        ``Client.spawn`` starts one."""
+        """Upload the file or directory at ``source`` on this machine to ``destination`` in the image."""
         self.steps.append({"copy": {"from": source, "to": destination}})
         return self
 

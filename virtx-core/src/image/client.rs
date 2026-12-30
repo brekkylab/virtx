@@ -36,12 +36,42 @@ pub(crate) async fn push(client: &Client, args: &ImagePushArgs) -> Result<ImageJ
         .await?)
 }
 
-/// Start a build as `args` says.
-pub(crate) async fn build(client: &Client, args: &ImageBuildArgs) -> Result<ImageJob, Error> {
-    Ok(client
-        .wire()
-        .post("/images/jobs/build/", client.headers(), args)
-        .await?)
+/// Upload local COPY sources before starting the build.
+pub(crate) async fn build(
+    client: &Client,
+    recipe: super::Recipe,
+    reference: String,
+    _context: Option<(&std::path::Path, Option<&std::path::Path>)>,
+) -> Result<ImageJob, Error> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let original = recipe
+        .steps
+        .iter()
+        .any(|step| matches!(step, super::Step::Copy { .. }))
+        .then(|| recipe.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    let recipe = super::context::upload(client, recipe, _context).await?;
+    let args = ImageBuildArgs { recipe, reference };
+    let start = || {
+        client
+            .wire()
+            .post("/images/jobs/build/", client.headers(), &args)
+    };
+    let result = start().await;
+    // A long upload can outlive the first source's prune grace. Only retry
+    // before a job was accepted and only with the same content.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(http_over_x::Error::Status(400, message, _)) = &result
+        && message == "invalid: missing COPY context"
+        && let Some(original) = original
+    {
+        let renewed = super::context::upload(client, original, _context).await?;
+        if renewed != args.recipe {
+            return Err(Error::Client("a COPY source changed during upload".into()));
+        }
+        return Ok(start().await?);
+    }
+    Ok(result?)
 }
 
 /// The image job `id`.

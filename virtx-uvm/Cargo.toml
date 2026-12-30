@@ -11,6 +11,7 @@ rust-version.workspace = true
 gpu = ["krun/gpu-virglrenderer"]
 
 [dependencies]
+tempfile = "3"
 oci-spec = { version = "0.10", default-features = false, features = ["image", "distribution"] }
 serde = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -110,8 +111,7 @@ windows-sys = { version = "0.61.2", features = [
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 # The remote stores' tests: directories to read local files from, and a runtime with threads
 # for the mock servers they answer from.
-tempfile = "3"
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
 # The tests that boot machines: its own `main`, which becomes the machine when spawned to be one.
 [[test]]

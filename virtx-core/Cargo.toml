@@ -54,6 +54,11 @@ base64 = { version = "0.22", optional = true }
 # What a client does on its own host, which a browser has none of: a server spawned, files, ports
 # and a runtime of its own.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Match COPY sources against the client build context before reading file contents.
+globset = { version = "0.4", default-features = false, optional = true }
+tempfile = { version = "3", optional = true }
+cap-std = { version = "3", optional = true }
+cap-fs-ext = { version = "3", optional = true }
 # The server's release archive, fetched when this host has none, and signing in from the
 # `virtx` command. The same reqwest 0.13 and rustls the `virtx` crate uses.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
@@ -100,6 +105,10 @@ client = [
     "dep:async-stream",
     "dep:tokio",
     "dep:tar",
+    "dep:globset",
+    "dep:tempfile",
+    "dep:cap-std",
+    "dep:cap-fs-ext",
     "dep:flate2",
     "dep:sha2",
 ]

@@ -54,7 +54,7 @@ pub fn build_image(&self, recipe: Recipe, reference: impl Into<String>) -> Start
 
 A base and the steps over it, each returning the recipe so they chain: `run` a command through `sh -c`, set an `env` variable for later steps and the image, set the `workdir`, or `copy` a file or directory of your machine into the image.
 In Rust, `Recipe::new(base).step(..)` takes a `Step::run`, `Step::env`, `Step::workdir` or `Step::copy`, or a plain string as a `run` step, and `Recipe::from_dockerfile(text)` reads a Dockerfile.
-`copy`'s source is an absolute path on the server's machine, so only a server a client spawns on its own machine builds it; a server over HTTP refuses it `400`.
+Python, Node and Rust read `copy`'s source on the client and upload its contents to the project's server, including over HTTP. A relative path starts in the client's working directory. Each source must fit in a 512 MiB tar with at most 250,000 entries including the root. Split larger sources across steps. A symlink named as the source is followed. Links inside a directory remain links. For each `copy`, the client reads `.dockerignore` in the source directory or, for a single file, its parent directory. Excluded files stay on the client.
 
 <Tabs syncKey="lang">
 <TabItem label="Python" icon="seti:python">

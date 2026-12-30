@@ -359,6 +359,10 @@ pub fn router() -> Router {
         .route("/images/jobs/", get(image_job_list))
         .route("/images/jobs/pull/", post(image_pull))
         .route("/images/jobs/push/", post(image_push))
+        .route(
+            "/images/contexts/{digest}",
+            axum::routing::head(copy_context).put(copy_context),
+        )
         .route("/images/jobs/build/", post(image_build))
         .route(
             "/images/jobs/{id}",
@@ -653,6 +657,18 @@ async fn image_push(Extension(home): Extension<Arc<Home>>, Whole(request): Whole
     )
 }
 
+async fn copy_context(
+    Extension(home): Extension<Arc<Home>>,
+    axum::extract::Path(digest): axum::extract::Path<String>,
+    request: Request,
+) -> Result<StatusCode, Refused> {
+    let (parts, body) = request.into_parts();
+    home.images
+        .copy_context(parts.method, digest, body)
+        .await
+        .map_err(|(status, code, message)| refused(status, code, message))
+}
+
 async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whole) -> Answer {
     let args: ImageBuildArgs = body(&request)?;
     let reference = reference(&args.reference)?;
@@ -671,12 +687,14 @@ async fn image_build(Extension(home): Extension<Arc<Home>>, Whole(request): Whol
     }
     let (images, vm) = (home.images.clone(), home.vm.clone());
     let recipe = args.recipe;
+    let contexts = images.hold_contexts(&recipe.steps).await.map_err(invalid)?;
     image_job(
         &home,
         ImageJobKind::Build,
         args.reference,
         Some(reference),
         move |mut report| async move {
+            let _contexts = contexts;
             let (mut image, mut layers, _base) = base(&images, &recipe.base, &mut report).await?;
             let steps = recipe.steps.len();
             for (index, step) in recipe.steps.iter().enumerate() {

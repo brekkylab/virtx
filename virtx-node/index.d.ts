@@ -92,7 +92,7 @@ export class Recipe {
   env(key: string, value: string): this
   /** Where later steps run, and the built image's working directory. */
   workdir(directory: string): this
-  /** The file or directory at `source`, an absolute path on the server's machine, at `destination` in the image: built only by a server on this machine, as `Client.spawn` starts one. */
+  /** Upload the file or directory at `source` on this machine to `destination` in the image. */
   copy(source: string, destination: string): this
   toJSON(): { v: 1; base: string; steps: Step[] }
 }

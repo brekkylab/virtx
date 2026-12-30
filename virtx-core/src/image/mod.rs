@@ -5,6 +5,10 @@
 #[cfg(feature = "client")]
 pub(crate) mod client;
 mod content;
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+mod context;
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+mod dockerignore;
 mod image_name;
 #[cfg(feature = "client")]
 pub(crate) mod oci;
@@ -16,6 +20,14 @@ pub use content::*;
 pub use image_name::ImageName;
 #[cfg(feature = "client")]
 pub(crate) use image_name::is_digest;
-pub use recipe::{Recipe, Step};
+pub use recipe::{CopyContent, Recipe, Step};
+
+/// Largest uncompressed tar accepted for one COPY.
+/// cbindgen:ignore
+pub const MAX_COPY_BYTES: usize = 512 * 1024 * 1024;
+
+/// Largest number of entries in one COPY, including its root.
+/// cbindgen:ignore
+pub const MAX_COPY_ENTRIES: usize = 250_000;
 pub use registry_auth::RegistryAuth;
 pub use store::*;

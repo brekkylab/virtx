@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! <root>/
+//!   context/sha256/<hex>.tar   one COPY upload, held for the duration of each build using it
 //!   layer/sha256/<hex>.erofs   one per layer, named by this file's digest
 //!   rootfs/sha256/<hex>.erofs  one per list of layers, named by the list's digest: them merged
 //!                 <hex>.vmdk   ... and the disk of that image and the layers it points into
@@ -48,6 +49,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::iter;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -58,6 +60,8 @@ use oci_spec::image::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+
+mod context;
 
 use super::vmdk;
 use crate::fstree::{self, FsTree};
@@ -162,12 +166,14 @@ pub struct Pruned {
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    uploads: Arc<tokio::sync::Semaphore>,
 }
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Result<Store> {
         let root = root.into();
         for dir in [
+            root.join("context").join("sha256"),
             root.join("layer").join("sha256"),
             root.join("rootfs").join("sha256"),
             root.join("image").join("sha256"),
@@ -177,17 +183,20 @@ impl Store {
             fs::create_dir_all(&dir)
                 .map_err(|e| Error::io(format!("making {}", dir.display()), e))?;
         }
-        Ok(Store { root })
+        Ok(Store {
+            root,
+            uploads: Arc::new(tokio::sync::Semaphore::new(2)),
+        })
     }
 
     /// The store at `root`, where one is, making nothing: none where none is. For reading one
     /// that may be on its way out, such as another project's, without making it again.
     pub fn open(root: impl Into<PathBuf>) -> Option<Store> {
         let root = root.into();
-        root.join("image")
-            .join("sha256")
-            .is_dir()
-            .then_some(Store { root })
+        root.join("image").join("sha256").is_dir().then_some(Store {
+            root,
+            uploads: Arc::new(tokio::sync::Semaphore::new(2)),
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -755,11 +764,15 @@ impl Store {
 
         // Each shelf's files that are not needed go once they are old -- but an origin
         // whose layer or image is gone is dead whatever its age.
-        for shelf in ["layer", "rootfs", "image", "origin", "tag"] {
+        for shelf in ["context", "layer", "rootfs", "image", "origin", "tag"] {
             let dir = match shelf {
                 "tag" => self.root.join(shelf),
                 _ => self.root.join(shelf).join("sha256"),
             };
+            // Store::open can also see a project created before its first context upload.
+            if shelf == "context" && !dir.exists() {
+                continue;
+            }
             for entry in fs::read_dir(&dir)
                 .map_err(|e| Error::io(format!("reading {}", dir.display()), e))?
             {
@@ -769,6 +782,20 @@ impl Store {
                 let stem = path.file_stem().unwrap_or_default();
                 let extension = path.extension().unwrap_or_default();
                 let needed = match shelf {
+                    "context" if extension == "tar" || extension == "part" => {
+                        let file = match File::open(&path) {
+                            Ok(file) => file,
+                            // An upload can be cancelled while we walk the directory.
+                            Err(e)
+                                if extension == "part" && e.kind() == io::ErrorKind::NotFound =>
+                            {
+                                continue;
+                            }
+                            Err(e) => return Err(Error::io("opening a COPY context", e)),
+                        };
+                        crate::lock::held(file)
+                            .map_err(|e| Error::io("checking a COPY context", e))?
+                    }
                     "layer" => extension == "erofs" && layers.contains(&*stem.to_string_lossy()),
                     "rootfs" => {
                         (extension == "erofs" || extension == "vmdk") && rootfs.contains(stem)
@@ -1394,6 +1421,104 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(self.0.root());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_copy_uploads_release_their_project_s_slots() {
+        use axum::{
+            body::Body,
+            http::{Method, StatusCode},
+        };
+        let here = Scratch::new("stalled-copy");
+        let other = Scratch::new("other-copy");
+        let digest = format!("sha256:{:x}", Sha256::digest(b"content"));
+        let mut uploads = Vec::new();
+        for _ in 0..2 {
+            let store = here.0.clone();
+            let digest = digest.clone();
+            uploads.push(tokio::spawn(async move {
+                let body =
+                    Body::from_stream(futures_util::stream::pending::<io::Result<Vec<u8>>>());
+                store.copy_context(Method::PUT, digest, body).await
+            }));
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(here.0.uploads.available_permits(), 0);
+        assert_eq!(other.0.uploads.available_permits(), 2);
+        for upload in uploads {
+            assert_eq!(
+                upload.await.unwrap().unwrap_err().0,
+                StatusCode::REQUEST_TIMEOUT
+            );
+        }
+        assert_eq!(here.0.uploads.available_permits(), 2);
+        assert_eq!(
+            fs::read_dir(here.0.root.join("context/sha256"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_contexts_are_checked_per_project_and_held_until_the_build_ends() {
+        use axum::{
+            body::Body,
+            http::{Method, StatusCode},
+        };
+        use virtx_core::{CopyContent, Step};
+        let here = Scratch::new("copy-here");
+        let other = Scratch::new("copy-other");
+        let store = &here.0;
+        let digest = format!("sha256:{:x}", Sha256::digest(b"content"));
+        let step = Step::Uploaded {
+            copy: CopyContent {
+                digest: digest.clone(),
+                to: "/app".into(),
+            },
+        };
+        let steps = [step];
+        assert!(store.hold_contexts(&steps).await.is_err());
+        assert_eq!(
+            store
+                .copy_context(Method::PUT, digest.clone(), Body::from("wrong"))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            store
+                .copy_context(Method::HEAD, digest.clone(), Body::empty())
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND
+        );
+        for expected in [StatusCode::CREATED, StatusCode::NO_CONTENT] {
+            assert_eq!(
+                store
+                    .copy_context(Method::PUT, digest.clone(), Body::from("content"))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(other.0.hold_contexts(&steps).await.is_err());
+        let held = store.hold_contexts(&steps).await.unwrap();
+        let concurrent = store.hold_contexts(&steps).await.unwrap();
+        drop(held);
+        store.prune(Duration::ZERO).unwrap();
+        assert_eq!(
+            store
+                .copy_context(Method::HEAD, digest.clone(), Body::empty())
+                .await
+                .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        drop(concurrent);
+        store.prune(Duration::ZERO).unwrap();
+        assert!(store.hold_contexts(&steps).await.is_err());
+        assert!(store.context_path("sha256:../image").is_none());
     }
 
     /// Two configs alike but for the order their labels' maps hold them in are one image.

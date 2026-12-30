@@ -9,14 +9,15 @@ pub enum Error {
     Library(String),
     /// The server refused the request with this HTTP status, as the protocol lists them: `404` for
     /// what does not exist, `409` for what is in use or has ended, and the like; with the
-    /// protocol's code where the server answered one (`not_found`, `in_use`), and the message;
-    /// and `written`, how many bytes of a write to a job's stdin went in, where its process
-    /// closed the stdin under it part-way.
+    /// protocol's code where the server answered one (`not_found`, `in_use`), the message,
+    /// an optional response body, and `written`, how many bytes of a write to a job's stdin went
+    /// in where its process closed the stdin under it part-way.
     Status {
         status: u16,
         code: Option<String>,
         message: String,
         written: Option<u64>,
+        body: Option<String>,
     },
     /// The library answered with an error that is not the server refusing the request: where
     /// it failed, and why.
@@ -55,6 +56,15 @@ impl Error {
         }
     }
 
+    /// The response body the library kept separately from the message, such as
+    /// a proxy's HTML error page. A protocol error has no separate body.
+    pub fn body(&self) -> Option<&str> {
+        match self {
+            Error::Status { body, .. } => body.as_deref(),
+            _ => None,
+        }
+    }
+
     /// How many bytes of a write to a job's stdin went in before its process closed the stdin
     /// under it: that `409`, `ended`, alone has it.
     pub fn written(&self) -> Option<u64> {
@@ -89,10 +99,11 @@ mod tests {
             code: code.map(String::from),
             message: "the job has ended".into(),
             written,
+            body: None,
         }
     }
 
-    /// One of each variant that is not [`Error::Status`].
+    /// One of each error other than a server refusal.
     fn not_refusals() -> [Error; 4] {
         [
             Error::Library("library".into()),
@@ -140,6 +151,7 @@ mod tests {
         assert_eq!(error.status(), Some(409));
         assert_eq!(error.code(), Some("ended"));
         assert_eq!(error.written(), Some(7));
+        assert_eq!(error.body(), None);
     }
 
     #[test]
@@ -156,6 +168,7 @@ mod tests {
             assert_eq!(error.status(), None, "{error:?}");
             assert_eq!(error.code(), None, "{error:?}");
             assert_eq!(error.written(), None, "{error:?}");
+            assert_eq!(error.body(), None, "{error:?}");
         }
     }
 

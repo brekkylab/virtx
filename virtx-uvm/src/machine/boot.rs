@@ -61,7 +61,7 @@
 //! and mounted at [`ABIN_DIR`] and [`ALIB_DIR`]. `/abin` goes in front of the guest's `PATH`;
 //! `/alib` is the libraries a GPU sandbox's programs load. A machine with no `abin`, or a host
 //! with no `alib/`, boots without it rather than refusing to.
-//! Both are mounted before the volumes, so a volume asked for at either lands over it.
+//! Both are mounted before the volumes. The guest refuses a volume over an existing mount.
 //!
 //! # The host
 //!
@@ -679,14 +679,14 @@ pub(super) fn boot(
                 if !matches!(message, CtrlResp::Memory { .. }) {
                     *heard.lock().unwrap() = Some(Instant::now());
                 }
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if let Some(dir) = &restored {
+                    snapshot::observe_restore(dir, &message);
+                }
                 let _ = match message {
                     CtrlResp::Ready(_) => {
                         if let Some(disk) = &booting {
                             disk.booted();
-                        }
-                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                        if let Some(dir) = &restored {
-                            snapshot::restore_ready(dir);
                         }
                         if let Some((window, for_samples)) = sampling.take() {
                             let ask = move || {

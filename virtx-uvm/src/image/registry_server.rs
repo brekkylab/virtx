@@ -75,7 +75,7 @@ impl std::fmt::Debug for Kept {
     }
 }
 
-/// What keeps a tag from being taken away: called with the removal of a manifest's `DELETE`,
+/// What keeps a tag from being taken away: called for a manifest's `DELETE` or a prune,
 /// which it runs with why each tag is kept, if it is, holding still meanwhile what keeps them,
 /// so that none comes to be kept between its asking and the tags' removal.
 pub type KeptTags =
@@ -166,6 +166,19 @@ impl RegistryServer {
     /// taking nothing away. Said once: `false`, and nothing changed, where it was said before.
     pub fn keeping(&self, kept: KeptTags) -> bool {
         self.kept.set(Kept(kept)).is_ok()
+    }
+
+    /// Prune the images and unused generated tags, leaving tags the embedder keeps (such as a
+    /// package's image). Blocking work, as deleting an image is.
+    pub fn prune(&self, grace: Duration) -> store::Result<store::Pruned> {
+        let Some(kept) = self.kept.get() else {
+            return self.store.prune(grace);
+        };
+        let mut pruned = None;
+        (kept.0)(&mut |why| {
+            pruned = Some(self.store.prune_keeping(grace, |tag| why(tag).is_some()));
+        });
+        pruned.expect("what keeps tags runs their removal")
     }
 
     /// This registry, naming this host's paths as `host_paths` says.
@@ -1678,6 +1691,38 @@ mod tests {
         let (status, _, _) = send(server, Method::DELETE, &by_digest, b"").await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(store.get_image(&image).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_prune_leaves_a_generated_tag_a_package_names() {
+        let scratch = Scratch::new("prune-package");
+        let (store, server) = (&scratch.0, &scratch.1);
+        let packages = crate::PackageStore::new(store.root()).unwrap();
+        assert!(server.keeping(packages.kept_tags()));
+
+        let (status, old) = push(server, "app", Some("latest"), &erofs(b"old")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let hold = store.hold_image(&old).unwrap();
+        let (status, _) = push(server, "app", Some("latest"), &erofs(b"new")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let name = format!("app:sha256-{}", &old.digest()[..12]);
+        let tag = name.parse().unwrap();
+        packages
+            .steady()
+            .put(
+                "app",
+                virtx_core::PackagePutArgs::new(virtx_core::SandboxCreateArgs::new(name.as_str())),
+                &[],
+                || "p1".into(),
+            )
+            .unwrap();
+
+        drop(hold);
+        assert!(server.prune(Duration::ZERO).unwrap().images.is_empty());
+        assert_eq!(store.get_tag(&tag).unwrap(), Some(old.clone()));
+        assert!(packages.remove("app").unwrap());
+        assert_eq!(server.prune(Duration::ZERO).unwrap().images, [old]);
+        assert_eq!(store.get_tag(&tag).unwrap(), None);
     }
 
     /// A tag its embedder keeps is not taken away, by its untagging or by its image's digest,

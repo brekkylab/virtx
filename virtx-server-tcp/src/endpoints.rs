@@ -1500,7 +1500,7 @@ async fn image_job_events(
 /// or build in flight is putting together.
 async fn image_prune(Extension(home): Extension<Arc<Home>>) -> Answer {
     let pruned = tokio::task::spawn_blocking(move || {
-        let pruned = home.images.prune(PRUNE_GRACE);
+        let pruned = home.registry.prune(PRUNE_GRACE);
         // A snapshot of an image pruned is restored from no more.
         Sandbox::sweep_snapshots(&home.root, &home.vm);
         pruned

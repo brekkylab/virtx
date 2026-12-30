@@ -685,10 +685,19 @@ impl Store {
     }
 
     /// Drop the generated tags of images nothing holds, then what nothing needs and is older
-    /// than `grace`: each image no tag names, each layer and root filesystem no image left stacks, each origin
-    /// whose layer or image is gone, and what a write that stopped part-way left. `grace`
-    /// spares what a pull or a build is still putting together. Blocking work.
+    /// than `grace`: each image no tag names, each layer and root filesystem no image left stacks,
+    /// each origin whose layer or image is gone, and what a write that stopped part-way left.
+    /// `grace` spares what a pull or a build is still putting together. Blocking work.
     pub fn prune(&self, grace: Duration) -> Result<Pruned> {
+        self.prune_keeping(grace, |_| false)
+    }
+
+    /// Prune, leaving generated tags the registry says something still names.
+    pub(crate) fn prune_keeping(
+        &self,
+        grace: Duration,
+        kept: impl Fn(&Reference) -> bool,
+    ) -> Result<Pruned> {
         let _change = self.change()?;
         let mut pruned = Pruned::default();
         let old = |path: &Path| {
@@ -699,7 +708,7 @@ impl Store {
 
         let mut tagged = HashSet::new();
         for (tag, record) in self.tag_records()? {
-            if record.generated && !self.image_held(&record.image)? {
+            if record.generated && !kept(&tag) && !self.image_held(&record.image)? {
                 let len = fs::metadata(self.tag_path(&tag)).map_or(0, |metadata| metadata.len());
                 if self.remove_tag_file(&tag)? {
                     pruned.reclaimed += len;
@@ -1816,7 +1825,10 @@ mod tests {
         store.insert_tag(&latest, &new).unwrap();
         age(&store.shelf("image", &old, "json"), 2 * grace);
         drop(hold);
-        assert_eq!(reopened.prune(grace).unwrap().images, [old.clone()]);
+        assert_eq!(
+            reopened.prune(grace).unwrap().images.as_slice(),
+            std::slice::from_ref(&old)
+        );
         assert_eq!(reopened.get_tag(&kept).unwrap(), None);
         assert!(reopened.get_image(&old).unwrap().is_none());
     }

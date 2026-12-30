@@ -763,6 +763,10 @@ mod tests {
         };
         for (volumes, why) in [
             (vec![anonymous("/scratch", true)], "read-only"),
+            (vec![at("/proc")], "/proc, /sys or /dev"),
+            (vec![at("/sys")], "/proc, /sys or /dev"),
+            (vec![at("/dev")], "/proc, /sys or /dev"),
+            (vec![at("//dev//shm/").readonly()], "/proc, /sys or /dev"),
             (vec![anonymous("/proc", false)], "/proc, /sys or /dev"),
             (
                 vec![anonymous("/sys/fs/cgroup", false)],
@@ -785,7 +789,7 @@ mod tests {
             ),
         ] {
             let spelled: Vec<_> = volumes.iter().map(|v| v.path.clone()).collect();
-            let mut args = here();
+            let mut args = SandboxCreateArgs::new("nothing:here");
             args.volumes = volumes;
             match server.client.create_sandbox(&args).await {
                 Err(Error::Status(400, body, _)) => assert!(body.contains(why), "{body}"),

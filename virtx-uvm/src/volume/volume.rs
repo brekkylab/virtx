@@ -130,6 +130,16 @@ impl Store {
         Ok(names)
     }
 
+    /// Every volume here, opened one at a time, in no set order. One removed after its name is
+    /// read is left out.
+    pub fn volumes(&self) -> Result<impl Iterator<Item = Result<Volume>>> {
+        let names = self.list()?.into_iter();
+        Ok(names.filter_map(|name| match self.open(&name) {
+            Err(Error::Unknown(_)) => None,
+            opened => Some(opened),
+        }))
+    }
+
     /// Make an empty volume named `name`.
     pub fn create(&self, name: &str) -> Result<Volume> {
         let dir = self.dir(name)?;
@@ -909,6 +919,24 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(self.0.root());
         }
+    }
+
+    #[test]
+    fn a_volume_removed_while_they_are_read_is_left_out() {
+        let scratch = Scratch::new("volumes");
+        let store = &scratch.0;
+        for name in ["gone", "kept"] {
+            store.create(name).unwrap();
+        }
+
+        let volumes = store.volumes().unwrap();
+        store.remove("gone").unwrap();
+        let names: Vec<_> = volumes.map(|v| v.unwrap().name().to_owned()).collect();
+        assert_eq!(names, ["kept"]);
+
+        fs::write(store.root().join("volume/kept/mounts.json"), "{").unwrap();
+        let volumes: Vec<_> = store.volumes().unwrap().collect();
+        assert!(matches!(volumes[..], [Err(Error::Io { .. })]));
     }
 
     #[tokio::test]

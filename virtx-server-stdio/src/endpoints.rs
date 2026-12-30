@@ -38,8 +38,8 @@ use virtx_uvm::backend::Backing;
 use virtx_uvm::{
     DEFAULT_MEMORY_MIB, DEFAULT_VCPUS, Digest, Files, HostPaths, ImageConfiguration, ImageHold,
     ImageStore, ImageStoreError, LOG_LIMIT, MachineError, MachineSpec, Os, Project, ProjectError,
-    Reference, RegistryClient, RegistryServer, Sandbox, SandboxError, VolumeError, VolumeStore,
-    based_on, build_step, park_after, signal_number,
+    Reference, RegistryClient, RegistryServer, Sandbox, SandboxError, Volume, VolumeError,
+    VolumeStore, based_on, build_step, park_after, signal_number,
 };
 use virtx_uvm::{PackageStore, ProjectId};
 
@@ -829,17 +829,17 @@ async fn image_prune(Extension(home): Extension<Arc<Home>>) -> Answer {
     }))
 }
 
-fn volume(home: &Home, name: String) -> Result<VolumeListOutputItem, Refused> {
-    Ok(VolumeListOutputItem {
-        size: home.volumes.open(&name)?.size(),
-        name,
-    })
+fn volume(volume: &Volume) -> VolumeListOutputItem {
+    VolumeListOutputItem {
+        name: volume.name().to_owned(),
+        size: volume.size(),
+    }
 }
 
 async fn volume_list(Extension(home): Extension<Arc<Home>>) -> Answer {
     let mut listed = Vec::new();
-    for name in home.volumes.list()? {
-        listed.push(volume(&home, name)?);
+    for opened in home.volumes.volumes()? {
+        listed.push(volume(&opened?));
     }
     Ok(json(&listed))
 }
@@ -850,14 +850,17 @@ async fn volume_create(Extension(home): Extension<Arc<Home>>, Whole(request): Wh
         .name
         .unwrap_or_else(|| pick(|name| home.volumes.open(name).is_ok()));
     let name = home.volumes.create(&name)?.name().to_owned();
-    Ok(created(format!("/volumes/{name}"), &volume(&home, name)?))
+    Ok(created(
+        format!("/volumes/{name}"),
+        &volume(&home.volumes.open(&name)?),
+    ))
 }
 
 async fn volume_get(
     Extension(home): Extension<Arc<Home>>,
     Segments(name): Segments<String>,
 ) -> Answer {
-    Ok(json(&volume(&home, name)?))
+    Ok(json(&volume(&home.volumes.open(&name)?)))
 }
 
 async fn volume_remove(

@@ -570,7 +570,6 @@ impl RegistryServer {
         if let Some(tag) = tag {
             match self.backing.tag(&self.store, &tag, &digest).await {
                 Ok(()) => {}
-                Err(TagError::Store(store::Error::InUse(image, _))) => return Err(in_use(&image)),
                 Err(TagError::Store(e)) => return Err(e.into()),
                 Err(TagError::Kept(e)) => {
                     eprintln!("keeping {tag} beyond this machine: {e:#}");
@@ -652,7 +651,8 @@ impl RegistryServer {
                             tokio::task::spawn_blocking(move || {
                                 for (tag, image) in back {
                                     if image.is_some()
-                                        && let Err(e) = store.restore_tag(&tag, image.as_ref())
+                                        && let Err(e) =
+                                            store.restore_tag_record(&tag, image.as_ref(), None)
                                     {
                                         eprintln!("putting {tag} back here: {e}");
                                     }
@@ -1112,7 +1112,7 @@ struct Taken {
     /// Whether it named something here.
     here: bool,
     /// Each tag taken away, with the image it named here: none for a tag not here.
-    tags: Vec<(Reference, Option<Digest>)>,
+    tags: Vec<(Reference, Option<store::TagFile>)>,
     /// The image a digest named, to be removed once its tags are removed where they are kept,
     /// unless a tag names it still or something holds it by then.
     image: Option<Digest>,
@@ -1160,7 +1160,7 @@ fn delete_here(
         if let Some(refused) = keeps(&tag) {
             return Err(refused);
         }
-        return match store.remove_tag(&tag) {
+        return match store.remove_tag_record(&tag) {
             Ok(image) => Ok(Taken {
                 here: image.is_some(),
                 tags: vec![(tag, image)],
@@ -1203,14 +1203,14 @@ fn delete_here(
     let taken = match tags_here.is_empty() {
         // Named by no tag: removed now, as there is none to remove anywhere else first.
         true => store.remove_image(&digest).map(|_| Vec::new()),
-        false => store.remove_tags_of(&digest, |tag| repository(tag) == here && held(tag)),
+        false => store.remove_tag_records_of(&digest, |tag| repository(tag) == here && held(tag)),
     };
     match taken {
         Ok(tags) => Ok(Taken {
             here: true,
             image: (!tags.is_empty()).then(|| digest.clone()),
             tags: (tags.into_iter())
-                .map(|tag| (tag, Some(digest.clone())))
+                .map(|(tag, record)| (tag, Some(record)))
                 .collect(),
         }),
         Err(store::Error::InUse(image, _)) => Err(in_use(&image)),
@@ -1658,10 +1658,21 @@ mod tests {
         assert_eq!(body["errors"][0]["code"], "DENIED", "{body}");
         assert_eq!(store.tags().unwrap().len(), 1, "its last tag kept");
 
-        let (status, _) = push(server, "alpine", Some("3.21"), &erofs(b"replacement")).await;
-        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, new) = push(server, "alpine", Some("3.21"), &erofs(b"replacement")).await;
+        assert_eq!(status, StatusCode::CREATED);
         let tag = "alpine:3.21".parse().unwrap();
-        assert_eq!(store.get_tag(&tag).unwrap().as_ref(), Some(&image));
+        assert_eq!(store.get_tag(&tag).unwrap(), Some(new));
+        let kept = format!("sha256-{}", &image.digest()[..12]);
+        let (status, _, body) = send(server, Method::GET, "/images/v2/alpine/tags/list", b"").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["tags"],
+            json!(["3.21", kept])
+        );
+        let path = format!("/images/v2/alpine/manifests/{kept}");
+        let (status, _, body) = send(server, Method::GET, &path, b"").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, store.get_image_manifest(&image).unwrap().unwrap().0);
 
         drop(hold);
         let (status, _, _) = send(server, Method::DELETE, &by_digest, b"").await;
@@ -1823,6 +1834,7 @@ mod tests {
         tagged: std::sync::Mutex<Vec<(String, Digest)>>,
         untagged: std::sync::Mutex<Vec<String>>,
         kept: std::sync::Mutex<HashMap<String, Digest>>,
+        listed: Vec<Reference>,
         failing: bool,
         taking: bool,
         moving: Option<Reference>,
@@ -1886,7 +1898,9 @@ mod tests {
             Box::pin(async {
                 anyhow::ensure!(!self.failing, "the backend is down");
                 let untagged = format!("untagged@sha256:{}", "0".repeat(64));
-                Ok(vec!["kept:v1".parse().unwrap(), untagged.parse().unwrap()])
+                let mut tags = vec!["kept:v1".parse().unwrap(), untagged.parse().unwrap()];
+                tags.extend(self.listed.iter().cloned());
+                Ok(tags)
             })
         }
 
@@ -1903,10 +1917,7 @@ mod tests {
                 if let Some(other) = &self.moving {
                     let here = Store::open(self.here.as_ref().unwrap().root()).unwrap();
                     here.prune(Duration::ZERO).unwrap();
-                    assert!(matches!(
-                        here.insert_tag(other, &kept_image(&here)),
-                        Err(store::Error::InUse(..))
-                    ));
+                    here.insert_tag(other, &kept_image(&here))?;
                 }
                 anyhow::ensure!(!self.failing, "the backend is down");
                 let told = (tag.to_string(), image.clone());
@@ -2097,7 +2108,7 @@ mod tests {
 
     /// An alias the backend is about to refuse cannot stand in for the last tag.
     #[tokio::test]
-    async fn a_tag_awaiting_its_backend_cannot_replace_a_held_images_last_name() {
+    async fn a_tag_awaiting_its_backend_cannot_keep_a_held_image_named() {
         let scratch = Scratch::new("backed-push-alias");
         let (store, server) = (&scratch.0, &scratch.1);
         let layer = erofs(b"one");
@@ -2114,7 +2125,46 @@ mod tests {
         let (status, alias) = push(server, "app", Some("alias"), &layer).await;
         assert_eq!(alias, image);
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(store.tags().unwrap(), [(original, image)]);
+        let generated: Reference = format!("app:sha256-{}", &image.digest()[..12])
+            .parse()
+            .unwrap();
+        assert_eq!(store.get_tag(&generated).unwrap(), Some(image));
+        assert_eq!(store.get_tag(&"app:alias".parse().unwrap()).unwrap(), None);
+        assert_eq!(store.get_tag(&original).unwrap(), Some(kept_image(store)));
+    }
+
+    #[tokio::test]
+    async fn a_generated_tag_does_not_take_a_name_kept_elsewhere() {
+        let scratch = Scratch::new("backed-retention");
+        let (store, server) = (&scratch.0, &scratch.1);
+        let (status, image) = push(server, "app", Some("latest"), &erofs(b"one")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let hold = store.hold_image(&image).unwrap();
+        let taken: Reference = format!("app:sha256-{}", &image.digest()[..12])
+            .parse()
+            .unwrap();
+        let kept: Reference = format!("app:sha256-{}", &image.digest()[..13])
+            .parse()
+            .unwrap();
+        let elsewhere = Arc::new(Elsewhere {
+            listed: vec![taken.clone()],
+            ..Elsewhere::over(store)
+        });
+        assert!(server.backing().set(elsewhere.clone()));
+
+        let (status, new) = push(server, "app", Some("latest"), &erofs(b"two")).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(store.get_tag(&taken).unwrap(), None);
+        assert_eq!(store.get_tag(&kept).unwrap(), Some(image.clone()));
+        assert_eq!(
+            *elsewhere.tagged.lock().unwrap(),
+            [(String::from("docker.io/library/app:latest"), new)]
+        );
+
+        drop(hold);
+        assert_eq!(store.prune(Duration::ZERO).unwrap().images, [image]);
+        assert_eq!(store.get_tag(&kept).unwrap(), None);
+        assert!(elsewhere.untagged.lock().unwrap().is_empty());
     }
 
     /// A push of a tag whose `DELETE` is under way where the tag is kept waits for it, so that

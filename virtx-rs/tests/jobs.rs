@@ -273,6 +273,59 @@ fn an_image_build_is_a_job_with_a_log() {
     client.remove_image(&reference).wait().unwrap();
 }
 
+/// Rebuilding a tag a sandbox uses moves it, and old and new sandboxes each run their image.
+#[test]
+fn rebuilding_a_tag_a_sandbox_uses_keeps_the_old_image_named() {
+    for client in [common::client(), common::tcp_client()] {
+        common::alpine(&client);
+        let name = common::unique("held-rebuild");
+        let latest = format!("{name}:latest");
+        let recipe = Recipe::new(ALPINE).step(Step::run("echo old > /version"));
+        let old = client
+            .build_image(recipe.clone(), &latest)
+            .complete(false)
+            .wait()
+            .unwrap();
+        let sandbox = client
+            .create_sandbox(&SandboxCreateArgs::new(latest.as_str()))
+            .wait()
+            .unwrap();
+
+        client
+            .build_image(recipe, &latest)
+            .complete(false)
+            .wait()
+            .unwrap();
+        let new = client
+            .build_image(
+                Recipe::new(ALPINE).step(Step::run("echo new > /version")),
+                &latest,
+            )
+            .complete(false)
+            .wait()
+            .unwrap();
+        assert_ne!(old, new);
+        assert_eq!(common::tagged(&client, &latest), Some(new));
+        let kept = format!(
+            "{name}:sha256-{}",
+            &old.strip_prefix("sha256:").unwrap()[..12]
+        );
+        assert_eq!(common::tagged(&client, &kept), Some(old));
+        assert_eq!(common::run(&sandbox, &["cat", "/version"]).0, ["old"]);
+        let again = client
+            .create_sandbox(&SandboxCreateArgs::new(latest.as_str()))
+            .wait()
+            .unwrap();
+        assert_eq!(common::run(&again, &["cat", "/version"]).0, ["new"]);
+
+        sandbox.remove().wait().unwrap();
+        again.remove().wait().unwrap();
+        client.prune_image().wait().unwrap();
+        assert_eq!(common::tagged(&client, &kept), None);
+        client.remove_image(&latest).wait().unwrap();
+    }
+}
+
 #[test]
 fn a_started_job_is_read_as_its_log() {
     let client = common::client();

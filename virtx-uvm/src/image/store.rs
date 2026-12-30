@@ -11,7 +11,7 @@
 //!   image/sha256/<hex>.json    one per image: its OCI manifest and its config, named by the
 //!                              manifest's digest
 //!                <hex>.lock    ... and what holds it for a machine, shared, or takes it away
-//!   tag/<hex>.json             one per reference: which image it names
+//!   tag/<hex>.json             one per reference: which image it names and whether generated
 //!       <hex>.lock             ... held while a backend may still refuse it
 //!   origin/sha256/<hex>.json   one per registry blob or manifest, named by its digest: which layer
 //!                              or image it became
@@ -108,10 +108,19 @@ struct ImageFile {
     config: String,
 }
 
-#[derive(Serialize, Deserialize)]
-struct TagFile {
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct TagFile {
     reference: String,
     image: Digest,
+    #[serde(default)]
+    generated: bool,
+}
+
+/// What to put back when a backend refuses a tag.
+pub(crate) struct TagChange {
+    pub(crate) previous: Option<TagFile>,
+    pub(crate) pending: Option<Locked>,
+    pub(crate) generated: Option<Reference>,
 }
 
 /// A blob is told from a manifest by its fields: `layer` for the one, `image` for the other.
@@ -579,17 +588,28 @@ impl Store {
         image: &Digest,
         picked: impl Fn(&Reference) -> bool,
     ) -> Result<Vec<Reference>> {
+        Ok(self
+            .remove_tag_records_of(image, picked)?
+            .into_iter()
+            .map(|(tag, _)| tag)
+            .collect())
+    }
+
+    pub(crate) fn remove_tag_records_of(
+        &self,
+        image: &Digest,
+        picked: impl Fn(&Reference) -> bool,
+    ) -> Result<Vec<(Reference, TagFile)>> {
         let _change = self.change()?;
         let (picked, kept): (Vec<_>, Vec<_>) = self
-            .tags()?
+            .tag_records()?
             .into_iter()
-            .filter(|(_, named)| named == image)
-            .map(|(tag, _)| tag)
-            .partition(|tag| picked(tag));
+            .filter(|(_, record)| &record.image == image)
+            .partition(|(tag, _)| picked(tag));
         if !picked.is_empty() && self.image_held(image)? {
-            self.check_names(image, kept.iter())?;
+            self.check_names(image, kept.iter().map(|(tag, _)| tag))?;
         }
-        for tag in &picked {
+        for (tag, _) in &picked {
             self.remove_tag_file(tag)?;
         }
         Ok(picked)
@@ -643,6 +663,8 @@ impl Store {
     /// Hold `image` for a machine, for as long as the answer lives: a prune leaves it, and
     /// removing it is refused. Waits while it is being taken away, and is then refused.
     pub fn hold_image(&self, image: &Digest) -> Result<ImageHold> {
+        // A new hold cannot start between a tag's or a prune's check and write.
+        let _change = self.change()?;
         let path = self.shelf("image", image, "json");
         if !path.is_file() {
             return Err(Error::Missing(image.clone()));
@@ -662,8 +684,8 @@ impl Store {
         Ok(Locked::new(held))
     }
 
-    /// Delete what nothing here needs and is older than `grace`: each image no tag names and
-    /// nothing holds, then each layer and root filesystem no image left stacks, each origin
+    /// Drop the generated tags of images nothing holds, then what nothing needs and is older
+    /// than `grace`: each image no tag names, each layer and root filesystem no image left stacks, each origin
     /// whose layer or image is gone, and what a write that stopped part-way left. `grace`
     /// spares what a pull or a build is still putting together. Blocking work.
     pub fn prune(&self, grace: Duration) -> Result<Pruned> {
@@ -675,7 +697,17 @@ impl Store {
                 .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= grace))
         };
 
-        let tagged: HashSet<Digest> = self.tags()?.into_iter().map(|(_, image)| image).collect();
+        let mut tagged = HashSet::new();
+        for (tag, record) in self.tag_records()? {
+            if record.generated && !self.image_held(&record.image)? {
+                let len = fs::metadata(self.tag_path(&tag)).map_or(0, |metadata| metadata.len());
+                if self.remove_tag_file(&tag)? {
+                    pruned.reclaimed += len;
+                }
+            } else {
+                tagged.insert(record.image);
+            }
+        }
         let mut kept = Vec::new();
         for image in self.images()? {
             let path = self.shelf("image", &image, "json");
@@ -770,43 +802,104 @@ impl Store {
         Ok(images)
     }
 
-    /// Have `reference` name `image`, unless that would take the last tag off a held image.
+    /// Have `reference` name `image`, retaining a generated tag for a held image left without
+    /// a visible tag.
     pub fn insert_tag(&self, reference: &Reference, image: &Digest) -> Result<()> {
-        self.change_tag(reference, image, false).map(drop)
+        self.change_tag(reference, image, false, None).map(drop)
     }
 
     /// Keep the previous value for rollback. Until the backend accepts a new name,
-    /// another change cannot rely on it to keep a held image named.
+    /// another change cannot rely on it to keep a held image named. If a generated tag is
+    /// needed with a backend, `None` asks the caller for the names kept there before writing.
     pub(crate) fn change_tag(
         &self,
         reference: &Reference,
         image: &Digest,
         backed: bool,
-    ) -> Result<(Option<Digest>, Option<Locked>)> {
+        reserved: Option<&[Reference]>,
+    ) -> Result<Option<TagChange>> {
         let _change = self.change()?;
         if !self.shelf("image", image, "json").is_file() {
             return Err(Error::Missing(image.clone()));
         }
-        let previous = self.get_tag(reference)?;
-        if previous.as_ref() == Some(image) {
-            return Ok((previous, None));
+        let previous = self.tag_record(reference)?;
+        if previous
+            .as_ref()
+            .is_some_and(|old| &old.image == image && !old.generated)
+        {
+            return Ok(Some(TagChange {
+                previous,
+                pending: None,
+                generated: None,
+            }));
         }
-        if let Some(old) = &previous {
-            self.check_untag(reference, old)?;
-        }
+        let retain = if let Some(old) = &previous
+            && &old.image != image
+            && reference.digest().is_none()
+            && self.image_held(&old.image)?
+            && !self.has_other_name(reference, &old.image)?
+        {
+            if backed && reserved.is_none() {
+                return Ok(None);
+            }
+            Some(&old.image)
+        } else {
+            None
+        };
         let pending = backed
             .then(|| Self::hold(self.tag_path(reference).with_extension("lock")))
             .transpose()?;
-        self.write_tag(reference, image)?;
-        Ok((previous, pending))
+        let generated = if let Some(old) = retain {
+            // File the old image's new name first: a write interrupted here also keeps it named.
+            Some(self.retain_tag(reference, old, reserved.unwrap_or_default())?)
+        } else {
+            None
+        };
+        if let Err(e) = self.write_tag(reference, image, false) {
+            if let Some(kept) = &generated {
+                let _ = self.remove_tag_file(kept);
+            }
+            return Err(e);
+        }
+        Ok(Some(TagChange {
+            previous,
+            pending,
+            generated,
+        }))
+    }
+
+    /// File an unused tag in the repository of the one being moved. Never replace another tag,
+    /// including one the backend lists that is not here yet.
+    fn retain_tag(
+        &self,
+        from: &Reference,
+        image: &Digest,
+        reserved: &[Reference],
+    ) -> Result<Reference> {
+        let hex = image.digest();
+        let repo = format!("{}/{}", from.registry(), from.repository());
+        let names = (12..=hex.len())
+            .map(|len| format!("{repo}:sha256-{}", &hex[..len]))
+            .chain((1..).map(|n| format!("{repo}:sha256-{hex}-{n}")));
+        for name in names {
+            let tag = name
+                .parse::<Reference>()
+                .map_err(|e| Error::io("naming a held image", io::Error::other(e)))?;
+            if !reserved.contains(&tag) && self.tag_record(&tag)?.is_none() {
+                self.write_tag(&tag, image, true)?;
+                return Ok(tag);
+            }
+        }
+        unreachable!("the store has finitely many tags")
     }
 
     /// Write a tag under the store's change lock, including when undoing a failed change.
-    fn write_tag(&self, reference: &Reference, image: &Digest) -> Result<()> {
+    fn write_tag(&self, reference: &Reference, image: &Digest, generated: bool) -> Result<()> {
         let path = self.tag_path(reference);
         let bytes = serde_json::to_vec(&TagFile {
             reference: reference.to_string(),
             image: image.clone(),
+            generated,
         })
         .map_err(|e| Error::io("serializing a tag", e.into()))?;
         write_atomically(&path, |file| {
@@ -815,45 +908,62 @@ impl Store {
         })
     }
 
+    fn tag_record(&self, reference: &Reference) -> Result<Option<TagFile>> {
+        read_filed(&self.tag_path(reference))
+    }
+
     pub fn get_tag(&self, reference: &Reference) -> Result<Option<Digest>> {
-        Ok(read_filed::<TagFile>(&self.tag_path(reference))?.map(|read| read.image))
+        Ok(self.tag_record(reference)?.map(|read| read.image))
     }
 
     /// Take `reference` away, and say what it named. The last tag naming an image something
     /// holds is refused [`Error::InUse`], and kept.
     pub fn remove_tag(&self, reference: &Reference) -> Result<Option<Digest>> {
-        let _change = self.change()?;
-        let Some(image) = self.get_tag(reference)? else {
-            return Ok(None);
-        };
-        self.check_untag(reference, &image)?;
-        Ok(self.remove_tag_file(reference)?.then_some(image))
+        Ok(self
+            .remove_tag_record(reference)?
+            .map(|record| record.image))
     }
 
-    fn check_untag(&self, reference: &Reference, image: &Digest) -> Result<()> {
-        if !self.image_held(image)? {
-            return Ok(());
+    pub(crate) fn remove_tag_record(&self, reference: &Reference) -> Result<Option<TagFile>> {
+        let _change = self.change()?;
+        let Some(record) = self.tag_record(reference)? else {
+            return Ok(None);
+        };
+        if self.image_held(&record.image)? && !self.has_other_name(reference, &record.image)? {
+            return Err(Error::InUse(record.image, "a machine".into()));
         }
+        Ok(self.remove_tag_file(reference)?.then_some(record))
+    }
+
+    fn has_other_name(&self, reference: &Reference, image: &Digest) -> Result<bool> {
         let tags = self.tags()?;
         let kept = tags
             .iter()
             .filter_map(|(other, named)| (named == image && other != reference).then_some(other));
-        self.check_names(image, kept)
+        self.has_name(kept)
     }
 
     /// A digest reference is not listed as a tag, and a tag awaiting its backend
     /// can disappear on rollback.
+    fn has_name<'a>(&self, kept: impl Iterator<Item = &'a Reference>) -> Result<bool> {
+        for tag in kept {
+            if tag.digest().is_none() && !Self::held(self.tag_path(tag).with_extension("lock"))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn check_names<'a>(
         &self,
         image: &Digest,
         kept: impl Iterator<Item = &'a Reference>,
     ) -> Result<()> {
-        for tag in kept {
-            if tag.digest().is_none() && !Self::held(self.tag_path(tag).with_extension("lock"))? {
-                return Ok(());
-            }
+        if self.has_name(kept)? {
+            Ok(())
+        } else {
+            Err(Error::InUse(image.clone(), "a machine".into()))
         }
-        Err(Error::InUse(image.clone(), "a machine".into()))
     }
 
     /// Put `reference` back as it was before a change being undone: naming `image`, or no image
@@ -861,11 +971,35 @@ impl Store {
     /// it takes away the last tag of an image something holds: what it puts back is a state the
     /// store was in, the hold taken since on an image no tag named.
     pub fn restore_tag(&self, reference: &Reference, image: Option<&Digest>) -> Result<()> {
+        let record = image.map(|image| TagFile {
+            reference: reference.to_string(),
+            image: image.clone(),
+            generated: false,
+        });
+        self.restore_tag_record(reference, record.as_ref(), None)
+    }
+
+    /// Restore the previous ownership too, and remove the automatic tag a refused move made,
+    /// unless it has since become someone's own tag.
+    pub(crate) fn restore_tag_record(
+        &self,
+        reference: &Reference,
+        record: Option<&TagFile>,
+        generated: Option<&Reference>,
+    ) -> Result<()> {
         let _change = self.change()?;
-        if let Some(image) = image
-            && self.shelf("image", image, "json").is_file()
+        if let Some(record) = record
+            && self.shelf("image", &record.image, "json").is_file()
         {
-            return self.write_tag(reference, image);
+            self.write_tag(reference, &record.image, record.generated)?;
+            if let Some(kept) = generated
+                && self
+                    .tag_record(kept)?
+                    .is_some_and(|entry| entry.generated && entry.image == record.image)
+            {
+                self.remove_tag_file(kept)?;
+            }
+            return Ok(());
         }
         self.remove_tag_file(reference).map(drop)
     }
@@ -886,6 +1020,14 @@ impl Store {
 
     /// Every tag here and the image it names, ordered by reference.
     pub fn tags(&self) -> Result<Vec<(Reference, Digest)>> {
+        Ok(self
+            .tag_records()?
+            .into_iter()
+            .map(|(tag, record)| (tag, record.image))
+            .collect())
+    }
+
+    fn tag_records(&self) -> Result<Vec<(Reference, TagFile)>> {
         let dir = self.root.join("tag");
         let mut tags = Vec::new();
         for entry in
@@ -906,7 +1048,7 @@ impl Store {
                     io::Error::new(io::ErrorKind::InvalidData, e),
                 )
             })?;
-            tags.push((reference, read.image));
+            tags.push((reference, read));
         }
         tags.sort_by_key(|(reference, _)| reference.to_string());
         Ok(tags)
@@ -1602,36 +1744,205 @@ mod tests {
         let old = store.insert_image(&config("old"), &[]).unwrap();
         let new = store.insert_image(&config("new"), &[]).unwrap();
         let latest = reference("app:latest");
-        let pinned = reference("other:v1");
+        let kept = reference(&format!("app:sha256-{}", &old.digest()[..12]));
+        let by_digest = reference(&format!("other@{old}"));
         store.insert_tag(&latest, &old).unwrap();
+        store.insert_tag(&by_digest, &old).unwrap();
         let hold = store.hold_image(&old).unwrap();
 
         store.insert_tag(&latest, &old).unwrap();
+        assert_eq!(store.get_tag(&kept).unwrap(), None, "same image");
+        store
+            .insert_tag(&reference("docker.io/library/app:latest"), &new)
+            .unwrap();
+        assert_eq!(store.get_tag(&latest).unwrap(), Some(new));
+        assert_eq!(store.get_tag(&kept).unwrap(), Some(old.clone()));
         assert!(matches!(
-            store.insert_tag(&reference("docker.io/library/app:latest"), &new),
-            Err(Error::InUse(image, _)) if image == old
-        ));
-        assert_eq!(store.get_tag(&latest).unwrap().as_ref(), Some(&old));
-
-        let by_digest = reference(&format!("other@{old}"));
-        store.insert_tag(&by_digest, &old).unwrap();
-        assert!(matches!(
-            store.insert_tag(&latest, &new),
+            store.remove_tags_of(&old, |tag| tag == &kept),
             Err(Error::InUse(..))
         ));
 
-        assert!(matches!(
-            store.remove_tags_of(&old, |tag| tag == &latest),
-            Err(Error::InUse(..))
-        ));
-
-        store.insert_tag(&pinned, &old).unwrap();
-        store.insert_tag(&latest, &new).unwrap();
-        assert_eq!(store.get_tag(&latest).unwrap().as_ref(), Some(&new));
-        assert_eq!(store.get_tag(&pinned).unwrap().as_ref(), Some(&old));
         drop(hold);
-        store.insert_tag(&pinned, &new).unwrap();
-        assert_eq!(store.get_tag(&pinned).unwrap(), Some(new));
+        store.prune(Duration::ZERO).unwrap();
+        assert_eq!(store.get_tag(&kept).unwrap(), None);
+        assert_eq!(store.get_tag(&by_digest).unwrap(), Some(old));
+    }
+
+    #[test]
+    fn another_visible_tag_needs_no_generated_name() {
+        let scratch = Scratch::new("move-named");
+        let store = &scratch.0;
+        let old = store.insert_image(&config("old"), &[]).unwrap();
+        let new = store.insert_image(&config("new"), &[]).unwrap();
+        let latest = reference("app:latest");
+        let pinned = reference("other:v1");
+        store.insert_tag(&latest, &old).unwrap();
+        store.insert_tag(&pinned, &old).unwrap();
+        let _hold = store.hold_image(&old).unwrap();
+        store.insert_tag(&latest, &new).unwrap();
+        assert_eq!(store.tags().unwrap(), [(latest, new), (pinned, old)]);
+    }
+
+    #[test]
+    fn a_generated_name_survives_a_hold_and_obeys_the_image_prune_grace() {
+        let scratch = Scratch::new("move-prune");
+        let store = &scratch.0;
+        let old = store.insert_image(&config("old"), &[]).unwrap();
+        let new = store.insert_image(&config("new"), &[]).unwrap();
+        let latest = reference("app:latest");
+        let kept = reference(&format!("app:sha256-{}", &old.digest()[..12]));
+        let grace = Duration::from_secs(3600);
+        store.insert_tag(&latest, &old).unwrap();
+        let a = store.hold_image(&old).unwrap();
+        let b = store.hold_image(&old).unwrap();
+        store.insert_tag(&latest, &new).unwrap();
+
+        drop(a);
+        // A separate reopened store reads the same on-disk ownership marker.
+        let reopened = Store::open(store.root()).unwrap();
+        assert!(reopened.prune(Duration::ZERO).unwrap().images.is_empty());
+        assert_eq!(reopened.get_tag(&kept).unwrap(), Some(old.clone()));
+        drop(b);
+        assert!(
+            reopened.prune(grace).unwrap().images.is_empty(),
+            "young image"
+        );
+        assert_eq!(reopened.get_tag(&kept).unwrap(), None);
+        assert!(reopened.get_image(&old).unwrap().is_some());
+
+        // Move a last tag once more, this time on an image old enough to be pruned.
+        store.insert_tag(&latest, &old).unwrap();
+        let hold = store.hold_image(&old).unwrap();
+        store.insert_tag(&latest, &new).unwrap();
+        age(&store.shelf("image", &old, "json"), 2 * grace);
+        drop(hold);
+        assert_eq!(reopened.prune(grace).unwrap().images, [old.clone()]);
+        assert_eq!(reopened.get_tag(&kept).unwrap(), None);
+        assert!(reopened.get_image(&old).unwrap().is_none());
+    }
+
+    #[test]
+    fn generated_names_do_not_replace_or_prune_user_tags() {
+        let scratch = Scratch::new("move-collision");
+        let store = &scratch.0;
+        let old = store.insert_image(&config("old"), &[]).unwrap();
+        let new = store.insert_image(&config("new"), &[]).unwrap();
+        let latest = reference("app:latest");
+        let taken = reference(&format!("app:sha256-{}", &old.digest()[..12]));
+        let also_taken = reference(&format!("app:sha256-{}", &old.digest()[..13]));
+        let kept = reference(&format!("app:sha256-{}", &old.digest()[..14]));
+        store.insert_tag(&taken, &new).unwrap();
+        store.insert_tag(&also_taken, &new).unwrap();
+        store.insert_tag(&latest, &old).unwrap();
+        let hold = store.hold_image(&old).unwrap();
+        store.insert_tag(&latest, &new).unwrap();
+        assert_eq!(store.get_tag(&taken).unwrap(), Some(new.clone()));
+        assert_eq!(store.get_tag(&also_taken).unwrap(), Some(new));
+        assert_eq!(store.get_tag(&kept).unwrap(), Some(old.clone()));
+
+        // Explicitly setting the generated tag makes it a user tag, even to the same digest.
+        store.insert_tag(&kept, &old).unwrap();
+        drop(hold);
+        assert!(store.prune(Duration::ZERO).unwrap().images.is_empty());
+        assert_eq!(store.get_tag(&kept).unwrap(), Some(old));
+    }
+
+    #[test]
+    fn a_generated_name_can_move_without_taking_the_last_name() {
+        let scratch = Scratch::new("move-generated");
+        let store = &scratch.0;
+        let old = store.insert_image(&config("old"), &[]).unwrap();
+        let new = store.insert_image(&config("new"), &[]).unwrap();
+        let latest = reference("app:latest");
+        let first = reference(&format!("app:sha256-{}", &old.digest()[..12]));
+        let next = reference(&format!("app:sha256-{}", &old.digest()[..13]));
+        store.insert_tag(&latest, &old).unwrap();
+        let hold = store.hold_image(&old).unwrap();
+        store.insert_tag(&latest, &new).unwrap();
+        store.insert_tag(&first, &new).unwrap();
+        assert_eq!(store.get_tag(&first).unwrap(), Some(new.clone()));
+        assert_eq!(store.get_tag(&next).unwrap(), Some(old));
+        drop(hold);
+        store.prune(Duration::ZERO).unwrap();
+        assert_eq!(store.get_tag(&first).unwrap(), Some(new));
+        assert_eq!(store.get_tag(&next).unwrap(), None);
+    }
+
+    #[test]
+    fn a_refused_move_or_retag_restores_the_previous_ownership() {
+        let scratch = Scratch::new("move-rollback");
+        let store = &scratch.0;
+        let old = store.insert_image(&config("old"), &[]).unwrap();
+        let new = store.insert_image(&config("new"), &[]).unwrap();
+        let latest = reference("app:latest");
+        let kept = reference(&format!("app:sha256-{}", &old.digest()[..12]));
+        store.insert_tag(&latest, &old).unwrap();
+        let hold = store.hold_image(&old).unwrap();
+
+        let moved = store
+            .change_tag(&latest, &new, true, Some(&[]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.get_tag(&kept).unwrap(), Some(old.clone()));
+        store
+            .restore_tag_record(&latest, moved.previous.as_ref(), moved.generated.as_ref())
+            .unwrap();
+        drop(moved);
+        assert_eq!(store.get_tag(&latest).unwrap(), Some(old.clone()));
+        assert_eq!(store.get_tag(&kept).unwrap(), None);
+
+        store.insert_tag(&latest, &new).unwrap();
+        let retagged = store
+            .change_tag(&kept, &old, true, Some(&[]))
+            .unwrap()
+            .unwrap();
+        store
+            .restore_tag_record(
+                &kept,
+                retagged.previous.as_ref(),
+                retagged.generated.as_ref(),
+            )
+            .unwrap();
+        drop(retagged);
+
+        drop(hold);
+        // A refused deletion must also put the generated marker back.
+        let removed = store.remove_tag_record(&kept).unwrap();
+        store
+            .restore_tag_record(&kept, removed.as_ref(), None)
+            .unwrap();
+        assert_eq!(store.prune(Duration::ZERO).unwrap().images, [old]);
+        assert_eq!(store.get_tag(&kept).unwrap(), None);
+    }
+
+    #[test]
+    fn concurrent_moves_leave_one_generated_name() {
+        let scratch = Scratch::new("move-concurrently");
+        let store = &scratch.0;
+        let old = store.insert_image(&config("old"), &[]).unwrap();
+        let new = store.insert_image(&config("new"), &[]).unwrap();
+        let kept = reference(&format!("app:sha256-{}", &old.digest()[..12]));
+        let tags: Vec<_> = (0..8).map(|n| reference(&format!("app:v{n}"))).collect();
+        for tag in &tags {
+            store.insert_tag(tag, &old).unwrap();
+        }
+        let _hold = store.hold_image(&old).unwrap();
+        let barrier = std::sync::Barrier::new(tags.len());
+        std::thread::scope(|scope| {
+            for tag in &tags {
+                let (barrier, new) = (&barrier, &new);
+                scope.spawn(move || {
+                    let other = Store::open(store.root()).unwrap();
+                    barrier.wait();
+                    other.insert_tag(tag, new).unwrap();
+                });
+            }
+        });
+        assert_eq!(store.tags().unwrap().len(), tags.len() + 1);
+        assert_eq!(store.get_tag(&kept).unwrap(), Some(old));
+        for tag in &tags {
+            assert_eq!(store.get_tag(tag).unwrap().as_ref(), Some(&new));
+        }
     }
 
     #[cfg(unix)]

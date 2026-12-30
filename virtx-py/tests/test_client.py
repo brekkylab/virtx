@@ -182,6 +182,15 @@ def test_a_project_no_header_carries_is_refused(client: Client) -> None:
         Client.connect(fixture("VIRTX_TEST_URL"), project="bad\nname")
 
 
+def test_a_quota_names_its_limit_and_how_long_to_wait() -> None:
+    failure = {"source": "server", "status": 429, "code": "quota", "message": "denied"}
+    err = VirtxError._from_failure({**failure, "reason": "requests", "retry_after": 0})
+    assert (err.reason, err.retry_after) == ("requests", 0)
+    old = VirtxError._from_failure(failure)
+    assert old.reason is None
+    assert old.retry_after is None
+
+
 def test_virtx_error_keeps_body() -> None:
     err = VirtxError("something failed")
     assert str(err) == "something failed"

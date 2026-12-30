@@ -420,6 +420,7 @@ fn cors(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("overwrite"),
         ])
         .expose_headers([
+            header::RETRY_AFTER,
             header::ETAG,
             header::ALLOW,
             header::CONTENT_RANGE,
@@ -917,6 +918,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_keeps_the_reason_and_delay_when_out_of_requests() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let served = Served::spawn_over("quota", async |home| {
+            let store = ProjectStore::new(home);
+            let access = Arc::new(Access::new(
+                Vec::new(),
+                Arc::new(Tester),
+                Arc::new(TcpMembership::new(home)),
+                store.clone(),
+                Arc::new(store),
+            ));
+            let first = Arc::new(AtomicBool::new(true));
+            let limit = axum::middleware::from_fn(move |request, next: axum::middleware::Next| {
+                let allowed = first.swap(false, Ordering::Relaxed);
+                async move {
+                    use axum::response::IntoResponse as _;
+                    if allowed {
+                        return next.run(request).await;
+                    }
+                    let error = json!({"code": "quota", "reason": "requests", "message": "busy"});
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(http::header::RETRY_AFTER, "60")],
+                        json!({"error": error}).to_string(),
+                    )
+                        .into_response()
+                }
+            });
+            super::router(Arc::clone(&access), super::projects(&access)).layer(limit)
+        })
+        .await;
+        let client = served.connect();
+        client.list_project().await.unwrap();
+        let error = client.list_project().await.unwrap_err();
+        assert_eq!(error.status(), Some(429));
+        assert_eq!(error.code(), Some("quota"));
+        assert_eq!(error.reason(), Some("requests"));
+        assert_eq!(error.retry_after(), Some(60));
+    }
+
+    #[tokio::test]
     async fn a_browser_is_let_in_from_the_config_s_origins_alone() {
         let served = Served::spawn("origins").await;
         let from = async |origin| {
@@ -999,7 +1042,7 @@ mod tests {
         let exposed = probe.headers()["access-control-expose-headers"]
             .to_str()
             .unwrap();
-        for name in ["allow", "dav"] {
+        for name in ["allow", "dav", "retry-after"] {
             assert!(
                 exposed
                     .split(',')

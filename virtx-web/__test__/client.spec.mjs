@@ -23,6 +23,18 @@ before(async () => {
   await init(fs.readFileSync(new URL('../pkg/virtx_web_bg.wasm', import.meta.url)))
 })
 
+test('a quota names its limit and how long to wait', () => {
+  const failure = { source: 'server', status: 429, code: 'quota', message: 'denied' }
+  const error = VirtxError._fromFailure({ ...failure, reason: 'requests', retry_after: 0 })
+  assert.equal(error.reason, 'requests')
+  assert.equal(error.retryAfter, 0)
+  const other = VirtxError._fromFailure(failure)
+  assert.equal(other.reason, null)
+  assert.equal(other.retryAfter, null)
+  const large = { ...failure, retry_after: Number.MAX_SAFE_INTEGER + 1 }
+  assert.equal(VirtxError._fromFailure(large).retryAfter, null)
+})
+
 test('a refusal is a VirtxError with the server status and code', async () => {
   const client = fixture()
   try {

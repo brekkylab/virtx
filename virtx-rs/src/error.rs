@@ -10,13 +10,16 @@ pub enum Error {
     /// The server refused the request with this HTTP status, as the protocol lists them: `404` for
     /// what does not exist, `409` for what is in use or has ended, and the like; with the
     /// protocol's code where the server answered one (`not_found`, `in_use`), the message,
-    /// an optional response body, and `written`, how many bytes of a write to a job's stdin went
+    /// an optional response body, optional `reason` and `retry_after` (seconds), and
+    /// `written`, how many bytes of a write to a job's stdin went
     /// in where its process closed the stdin under it part-way.
     Status {
         status: u16,
         code: Option<String>,
         message: String,
         written: Option<u64>,
+        reason: Option<Box<str>>,
+        retry_after: Option<u64>,
         body: Option<String>,
     },
     /// The library answered with an error that is not the server refusing the request: where
@@ -52,6 +55,22 @@ impl Error {
     pub fn code(&self) -> Option<&str> {
         match self {
             Error::Status { code, .. } => code.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The server's reason for this code, such as the quota that was exceeded.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Error::Status { reason, .. } => reason.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Seconds the final response asks the caller to wait before retrying.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Error::Status { retry_after, .. } => *retry_after,
             _ => None,
         }
     }
@@ -99,6 +118,8 @@ mod tests {
             code: code.map(String::from),
             message: "the job has ended".into(),
             written,
+            reason: None,
+            retry_after: None,
             body: None,
         }
     }
@@ -168,6 +189,8 @@ mod tests {
             assert_eq!(error.status(), None, "{error:?}");
             assert_eq!(error.code(), None, "{error:?}");
             assert_eq!(error.written(), None, "{error:?}");
+            assert_eq!(error.reason(), None);
+            assert_eq!(error.retry_after(), None);
             assert_eq!(error.body(), None, "{error:?}");
         }
     }

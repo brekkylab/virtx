@@ -12,7 +12,7 @@ fn package(package: &str) -> String {
 
 /// Every package in the project.
 pub(crate) async fn list(client: &Client) -> Result<Vec<Package>, Error> {
-    Ok(client.wire().get("/packages/", client.headers()).await?)
+    client.get("/packages/").await
 }
 
 /// Keep `args` as the package `name`, made or replaced in whole.
@@ -21,23 +21,19 @@ pub(crate) async fn put(
     name: &str,
     args: &PackagePutArgs,
 ) -> Result<Package, Error> {
-    Ok(client
-        .wire()
-        .put(&package(name), client.headers(), args)
-        .await?)
+    client.json(http::Method::PUT, &package(name), args).await
 }
 
 /// The package `name` names.
 pub(crate) async fn get(client: &Client, name: &str) -> Result<Package, Error> {
-    Ok(client.wire().get(&package(name), client.headers()).await?)
+    client.get(&package(name)).await
 }
 
 /// Remove the package `name` names, leaving the sandboxes made of it.
 pub(crate) async fn remove(client: &Client, name: &str) -> Result<(), Error> {
-    Ok(client
-        .wire()
-        .delete(&package(name), client.headers())
-        .await?)
+    client
+        .empty(http::Method::DELETE, &package(name), None::<&()>)
+        .await
 }
 
 /// Make a sandbox of the package `name` names, as `args` says.
@@ -47,13 +43,13 @@ pub(crate) async fn create_sandbox(
     args: &PackageSandboxCreateArgs,
 ) -> Result<Sandbox, Error> {
     let path = format!("{}/sandboxes/", package(name));
-    Ok(client.wire().post(&path, client.headers(), args).await?)
+    client.json(http::Method::POST, &path, args).await
 }
 
 /// The sandboxes made of the package `name` names that the client made.
 pub(crate) async fn list_sandbox(client: &Client, name: &str) -> Result<Vec<Sandbox>, Error> {
     let path = format!("{}/sandboxes/", package(name));
-    Ok(client.wire().get(&path, client.headers()).await?)
+    client.get(&path).await
 }
 
 #[cfg(test)]

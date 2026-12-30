@@ -117,7 +117,7 @@ impl Client {
         Ok(self.wire.send(request).await?)
     }
 
-    /// The client the requests go by, for what it speaks itself: JSON, a log, a WebSocket.
+    /// The client the requests go by, for a log or a WebSocket.
     pub(crate) fn wire(&self) -> &http_over_x::Client {
         &self.wire
     }

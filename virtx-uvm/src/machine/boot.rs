@@ -61,7 +61,7 @@
 //! and mounted at [`ABIN_DIR`] and [`ALIB_DIR`]. `/abin` goes in front of the guest's `PATH`;
 //! `/alib` is the libraries a GPU sandbox's programs load. A machine with no `abin`, or a host
 //! with no `alib/`, boots without it rather than refusing to.
-//! Both are mounted before the volumes, so a volume asked for at either lands over it.
+//! Both are mounted before the volumes. The guest refuses a volume over an existing mount.
 //!
 //! # The host
 //!
@@ -266,6 +266,7 @@ pub(super) fn boot(
         upper_fstype: UPPER_FSTYPE.to_owned(),
         mounts: Vec::new(),
         reopening,
+        legacy_mount_paths: machine.legacy_mount_paths && reopening,
         network: (machine.spec.network
             || !machine.ports.is_empty()
             || machine.client_ports.is_some())
@@ -284,6 +285,7 @@ pub(super) fn boot(
     for (dir, at, tag) in [(&abin, ABIN_DIR, ABIN_TAG), (&alib, ALIB_DIR, ALIB_TAG)] {
         let Some(dir) = dir else { continue };
         info.mounts.push(wire::Mount::Share {
+            volume: None,
             tag: tag.to_owned(),
             at: at.to_owned(),
         });
@@ -322,6 +324,7 @@ pub(super) fn boot(
                 return refused("an anonymous volume is not read-only");
             }
             info.mounts.push(wire::Mount::Disk {
+                volume: i,
                 dir: format!("{:x}", Sha256::digest(&at)),
                 at,
             });
@@ -335,6 +338,7 @@ pub(super) fn boot(
         let files = volume.files();
         let shared = format!("volume {} at {at}", volume.name());
         info.mounts.push(wire::Mount::Share {
+            volume: Some(i),
             tag: tag.clone(),
             at: at.clone(),
         });
@@ -366,6 +370,7 @@ pub(super) fn boot(
                 })?;
             let tag = format!("{MOUNT_TAG}{}", shares.len());
             info.mounts.push(wire::Mount::Share {
+                volume: Some(i),
                 tag: tag.clone(),
                 at: format!("{at}/{}", mount.path),
             });
@@ -718,14 +723,14 @@ pub(super) fn boot(
                 if !matches!(message, CtrlResp::Memory { .. }) {
                     guest.lock().unwrap().heard(&message, Instant::now());
                 }
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if let Some(dir) = &restored {
+                    snapshot::observe_restore(dir, &message);
+                }
                 let _ = match message {
                     CtrlResp::Ready(_) => {
                         if let Some(disk) = &booting {
                             disk.booted();
-                        }
-                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                        if let Some(dir) = &restored {
-                            snapshot::restore_ready(dir);
                         }
                         if let Some((window, for_samples)) = sampling.take() {
                             let ask = move || {

@@ -550,6 +550,7 @@ impl Sandbox {
             match kept {
                 true => sandbox.keep(Record {
                     args,
+                    strict_mount_paths: true,
                     tag: record_made.tag,
                     created_at: Some(record_made.created_at),
                     exited: false,
@@ -650,6 +651,9 @@ impl Sandbox {
             upper: upper.path.clone(),
             spec: machine_spec(args),
             volumes,
+            legacy_mount_paths: record
+                .as_ref()
+                .is_some_and(|record| !record.strict_mount_paths),
             abin: abin.as_ref().map(|abin| abin.dir.clone()),
             ports: on(PortSide::Sandbox).map(|spec| spec.port).collect(),
             client_ports: client_ports.as_ref().map(|ports| ports.relay().clone()),
@@ -1429,6 +1433,7 @@ impl Sandbox {
                 | CtrlResp::ShutdownSynced
                 | CtrlResp::Pong
                 | CtrlResp::Memory { .. }
+                | CtrlResp::MountRefused { .. }
                 | CtrlResp::Waiting => {}
             }
         }

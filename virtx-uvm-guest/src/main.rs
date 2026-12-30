@@ -33,6 +33,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+mod legacy_volume;
+
 #[path = "../../virtx-uvm/src/machine/wire.rs"]
 mod wire;
 
@@ -597,7 +599,7 @@ fn renew(asked: &wire::MachineInfo) -> io::Result<()> {
 ///
 /// libkrun's init stays PID 1 on the boot root it started this from, which is where it tells
 /// the host how the machine ended.
-fn root(asked: &wire::MachineInfo) -> io::Result<()> {
+fn root(asked: &wire::MachineInfo, out: &Out) -> io::Result<()> {
     // The boot root is shared by the time this runs, and a mount under a shared one cannot be
     // moved.
     mount(None, "/", None, libc::MS_REC | libc::MS_PRIVATE, None)?;
@@ -628,6 +630,9 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
     fs::create_dir_all(WORK_DIR)?;
     let layers = format!("lowerdir={LOWER_AT},upperdir={UPPER_DIR},workdir={WORK_DIR}");
     mount(Some("overlay"), NEW_ROOT, Some("overlay"), 0, Some(&layers))?;
+    let image = (asked.reopening && asked.legacy_mount_paths)
+        .then(|| File::open(LOWER_AT))
+        .transpose()?;
     // Each anonymous volume's directory, opened while the boot root still names the upper
     // disk, with whether this boot made it.
     let mut disks = Vec::new();
@@ -680,33 +685,45 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
             eprintln!("{}: naming the resolver: {e}", env!("CARGO_BIN_NAME"));
         }
     }
+    // The only links a kept sandbox may use are those verified against its immutable
+    // image. Neither directory descriptor is kept past root setup.
+    let mut legacy = image
+        .map(|image| -> io::Result<_> {
+            Ok(LegacyMounts {
+                root: File::open("/")?,
+                image,
+                mounted: Vec::new(),
+            })
+        })
+        .transpose()?;
     let mut disks = disks.into_iter();
     for each in &asked.mounts {
         match each {
-            wire::Mount::Share { tag, at } => mount_share(tag, at, asked.reopening)?,
-            wire::Mount::Disk { at, .. } => {
+            wire::Mount::Share { tag, at, volume } => {
+                mount_share(
+                    tag,
+                    at,
+                    *volume,
+                    asked.reopening,
+                    out,
+                    if volume.is_some() {
+                        legacy.as_mut()
+                    } else {
+                        None
+                    },
+                )?;
+            }
+            wire::Mount::Disk { at, volume, .. } => {
                 let (dir, made) = disks.next().expect("one opened for each");
-                let mounted = fs::create_dir_all(at).and_then(|()| {
-                    // A new one takes the mode and owner of what it is mounted over, so one
-                    // over `/tmp` is as writable as `/tmp` was.
-                    if made {
-                        let over = fs::metadata(at)?;
-                        std::os::unix::fs::fchown(&dir, Some(over.uid()), Some(over.gid()))?;
-                        dir.set_permissions(fs::Permissions::from_mode(over.mode() & 0o7777))?;
-                    }
-                    let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
-                    mount(Some(&source), at, None, libc::MS_BIND, None)
-                });
-                let said = |e: io::Error| format!("an anonymous volume at {at}: {e}");
-                match mounted {
-                    Ok(()) => {}
-                    // The boot that makes it is its sandbox's first, which refuses a sandbox
-                    // one of whose volumes cannot be where it was asked.
-                    Err(e) if made => return Err(io::Error::new(e.kind(), said(e))),
-                    // A job has since put something in the way: booted without it, which
-                    // leaves a sandbox whose jobs can clear the way for its next boot.
-                    Err(e) => warn(format!("{}; booting without it", said(e))),
-                }
+                mount_disk(
+                    at,
+                    *volume,
+                    dir,
+                    made,
+                    asked.reopening,
+                    out,
+                    legacy.as_mut(),
+                )?;
             }
         }
     }
@@ -727,20 +744,183 @@ fn root(asked: &wire::MachineInfo) -> io::Result<()> {
     Ok(())
 }
 
-fn mount_share(tag: &str, at: &str, reopening: bool) -> io::Result<()> {
-    if let Err(e) = fs::create_dir_all(at) {
-        if !tag.starts_with(wire::MOUNT_TAG) {
-            return Err(e);
+/// The two roots used to check old image aliases, and the volumes already mounted
+/// at their resolved paths.
+struct LegacyMounts {
+    root: File,
+    image: File,
+    mounted: Vec<PathBuf>,
+}
+
+struct MountTarget {
+    dir: File,
+    canonical: Option<PathBuf>,
+    required: bool,
+}
+
+struct MountFailure {
+    error: io::Error,
+    required: bool,
+}
+
+impl LegacyMounts {
+    fn target(&self, at: &str, out: &Out, volume: usize) -> Result<MountTarget, MountFailure> {
+        match legacy_volume::resolve(&self.root, &self.image, at, &self.mounted) {
+            Ok((dir, path, alias)) => Ok(MountTarget {
+                dir,
+                canonical: Some(path),
+                required: alias,
+            }),
+            Err(legacy_volume::Refusal::DirectIo(error)) => Err(MountFailure {
+                error,
+                required: false,
+            }),
+            Err(legacy_volume::Refusal::AliasIo(error)) => Err(MountFailure {
+                error,
+                required: true,
+            }),
+            Err(refusal) => {
+                send(
+                    out,
+                    &CtrlResp::MountRefused {
+                        volume,
+                        at: at.into(),
+                        symlink: matches!(refusal, legacy_volume::Refusal::Link),
+                    },
+                );
+                Err(MountFailure {
+                    error: io::Error::other(format!("cannot verify a legacy volume at {at}")),
+                    required: true,
+                })
+            }
         }
-        let why = format!("a named volume at {at}: {e}");
-        // Let a job repair the mount point before the next boot.
-        if reopening {
-            warn(format!("{why}; booting without it"));
+    }
+}
+
+/// A new sandbox requires all its volumes on its first boot. An older sandbox
+/// also requires any volume it reaches through a verified image link.
+fn mount_target(
+    at: &str,
+    out: &Out,
+    volume: Option<usize>,
+    reopening: bool,
+    legacy: Option<&LegacyMounts>,
+) -> Result<MountTarget, MountFailure> {
+    match legacy {
+        Some(legacy) => legacy.target(at, out, volume.expect("a legacy volume")),
+        None => {
+            let required = !reopening;
+            volume_dir(at, out, if required { volume } else { None })
+                .map(|dir| MountTarget {
+                    dir,
+                    canonical: None,
+                    required,
+                })
+                .map_err(|error| MountFailure { error, required })
+        }
+    }
+}
+
+/// Mount an anonymous volume from its already-open directory. Only a new directory
+/// inherits the ownership and mode of its target.
+fn mount_disk(
+    at: &str,
+    volume: usize,
+    dir: File,
+    made: bool,
+    reopening: bool,
+    out: &Out,
+    mut legacy: Option<&mut LegacyMounts>,
+) -> io::Result<()> {
+    let mounted = mount_target(at, out, Some(volume), reopening, legacy.as_deref()).and_then(
+        |MountTarget {
+             dir: target,
+             canonical,
+             required,
+         }| {
+            let mounted = (|| -> io::Result<()> {
+                // A new one takes the mode and owner of what it is mounted over, so one
+                // over `/tmp` is as writable as `/tmp` was.
+                if made {
+                    let over = target.metadata()?;
+                    std::os::unix::fs::fchown(&dir, Some(over.uid()), Some(over.gid()))?;
+                    dir.set_permissions(fs::Permissions::from_mode(over.mode() & 0o7777))?;
+                }
+                let source = format!("/proc/self/fd/{}", dir.as_raw_fd());
+                let path = format!("/proc/self/fd/{}", target.as_raw_fd());
+                mount(Some(&source), &path, None, libc::MS_BIND, None)?;
+                Ok(())
+            })();
+            if mounted.is_ok()
+                && let (Some(legacy), Some(path)) = (legacy.as_mut(), canonical)
+            {
+                legacy.mounted.push(path);
+            }
+            mounted.map_err(|error| MountFailure { error, required })
+        },
+    );
+    let said = |e: io::Error| format!("an anonymous volume at {at}: {e}");
+    match mounted {
+        Ok(()) => {}
+        // A first boot and an older sandbox's image alias require the volume.
+        Err(MountFailure {
+            error,
+            required: true,
+        }) => {
+            return Err(io::Error::new(error.kind(), said(error)));
+        }
+        // A job has since put something in the way: booted without it, which
+        // leaves a sandbox whose jobs can clear the way for its next boot.
+        Err(MountFailure {
+            error,
+            required: false,
+        }) => warn(format!("{}; booting without it", said(error))),
+    }
+    Ok(())
+}
+
+fn mount_share(
+    tag: &str,
+    at: &str,
+    volume: Option<usize>,
+    reopening: bool,
+    out: &Out,
+    legacy: Option<&mut LegacyMounts>,
+) -> io::Result<()> {
+    let MountTarget {
+        dir: target,
+        canonical,
+        ..
+    } = match mount_target(at, out, volume, reopening, legacy.as_deref()) {
+        Ok(target) => target,
+        Err(failure) if !tag.starts_with(wire::MOUNT_TAG) => return Err(failure.error),
+        Err(MountFailure {
+            error,
+            required: false,
+        }) => {
+            // Let a job repair the mount point before the next boot.
+            warn(format!(
+                "a named volume at {at}: {error}; booting without it"
+            ));
             return Ok(());
         }
-        return Err(io::Error::new(e.kind(), why));
+        Err(MountFailure {
+            error,
+            required: true,
+        }) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("a named volume at {at}: {error}"),
+            ));
+        }
+    };
+    let path = format!("/proc/self/fd/{}", target.as_raw_fd());
+    mount(Some(tag), &path, Some("virtiofs"), 0, None)
+        .map_err(|e| io::Error::new(e.kind(), format!("a share at {at}: {e}")))?;
+    if let (Some(legacy), Some(path)) = (legacy, canonical) {
+        legacy.mounted.push(path);
     }
-    mount(Some(tag), at, Some("virtiofs"), 0, None)
+    Ok(())
 }
 
 /// Say `said` of a boot that goes on without something it was asked for, in the kernel's log,
@@ -877,6 +1057,89 @@ fn network_interface(network: &wire::GuestNetwork) -> io::Result<()> {
     ioctl(fd6, libc::SIOCADDRT, &mut route as *mut _ as _)
 }
 
+/// Open one component at a time, even when creating parents. Another sandbox can change a
+/// shared volume, so the mount uses the open directory too, without looking up its name again.
+fn volume_dir(at: &str, out: &Out, fatal: Option<usize>) -> io::Result<File> {
+    let mut dir = File::open("/")?;
+    let mut parts = Path::new(at).components().peekable();
+    if parts.next() != Some(std::path::Component::RootDir) {
+        return Err(io::Error::other("a volume path must be absolute"));
+    }
+    let refuse = |symlink| {
+        if let Some(volume) = fatal {
+            send(
+                out,
+                &CtrlResp::MountRefused {
+                    volume,
+                    at: at.into(),
+                    symlink,
+                },
+            );
+        }
+        io::Error::other(format!("cannot mount a volume at {at}"))
+    };
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(io::Error::other("invalid volume path"));
+        };
+        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+        let open = || {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+                .open(&path)
+        };
+        dir = match open() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(e) = fs::create_dir(&path)
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+                open()
+            }
+            opened => opened,
+        }
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                refuse(true)
+            } else {
+                e
+            }
+        })?;
+        let meta = dir.metadata()?;
+        if meta.is_symlink() {
+            return Err(refuse(true));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::from_raw_os_error(if parts.peek().is_some() {
+                libc::ENOTDIR
+            } else {
+                libc::EEXIST
+            }));
+        }
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: AT_EMPTY_PATH selects the open directory. statx fills stat on success.
+    if unsafe {
+        libc::statx(
+            dir.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_BASIC_STATS,
+            stat.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statx succeeded.
+    if unsafe { stat.assume_init() }.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0 {
+        return Err(refuse(false));
+    }
+    Ok(dir)
+}
+
 /// `mount(2)`, its failure naming what was being mounted where.
 fn mount(
     source: Option<&str>,
@@ -983,7 +1246,7 @@ fn serve() -> io::Result<()> {
     let asked = wire::recv(&mut input)?
         .ok_or_else(|| io::Error::other("the channel ended before it named a root"))?;
     renew(&asked)?;
-    root(&asked)?;
+    root(&asked, &out)?;
     // SAFETY: nothing else runs yet; the threads start below.
     unsafe { alib_env() };
     let io = File::options()
@@ -1632,18 +1895,115 @@ mod tests {
     }
 
     #[test]
+    fn a_first_boot_retry_refuses_an_anonymous_volume_blocked_by_a_file() {
+        let dir = scratch("retry-mount");
+        let at = dir.join("file");
+        fs::write(&at, b"not a mount directory").unwrap();
+        let at = at.to_str().unwrap();
+        let out = Arc::new(Mutex::new(File::create(dir.join("control")).unwrap()));
+        let source = || File::open(&dir).unwrap();
+        let failed = mount_disk(at, 0, source(), false, false, &out, None).unwrap_err();
+        assert!(failed.to_string().contains(at));
+        mount_disk(at, 0, source(), false, true, &out, None).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_boot_skips_both_volumes_when_a_file_blocks_a_direct_path() {
+        let dir = scratch("legacy-direct-blocked");
+        let guest = dir.join("guest");
+        let image = dir.join("image");
+        fs::create_dir(&guest).unwrap();
+        fs::create_dir(&image).unwrap();
+        fs::write(guest.join("blocked"), b"ordinary file").unwrap();
+        let mut legacy = LegacyMounts {
+            root: File::open(&guest).unwrap(),
+            image: File::open(image).unwrap(),
+            mounted: Vec::new(),
+        };
+        let control = dir.join("control");
+        let out = Arc::new(Mutex::new(File::create(&control).unwrap()));
+        let tag = format!("{}0", wire::MOUNT_TAG);
+        let at = "/blocked";
+        assert!(mount_share(&tag, at, Some(0), true, &out, Some(&mut legacy)).is_ok());
+        assert!(
+            mount_disk(
+                at,
+                1,
+                File::open(&dir).unwrap(),
+                false,
+                true,
+                &out,
+                Some(&mut legacy)
+            )
+            .is_ok()
+        );
+        assert!(legacy.mounted.is_empty());
+        assert_eq!(fs::metadata(control).unwrap().len(), 0);
+        assert_eq!(fs::read(guest.join("blocked")).unwrap(), b"ordinary file");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_boot_refuses_both_volumes_at_an_unverified_link() {
+        let dir = scratch("legacy-refusal");
+        let guest = dir.join("guest");
+        let image = dir.join("image");
+        fs::create_dir_all(guest.join("other")).unwrap();
+        fs::create_dir(&image).unwrap();
+        std::os::unix::fs::symlink("/other", guest.join("alias")).unwrap();
+        let mut legacy = LegacyMounts {
+            root: File::open(&guest).unwrap(),
+            image: File::open(image).unwrap(),
+            mounted: Vec::new(),
+        };
+        let control = dir.join("control");
+        let out = Arc::new(Mutex::new(File::create(&control).unwrap()));
+        let at = "/alias";
+        let tag = format!("{}0", wire::MOUNT_TAG);
+        assert!(mount_share(&tag, at, Some(0), true, &out, Some(&mut legacy)).is_err());
+        assert!(
+            mount_disk(
+                at,
+                1,
+                File::open(&dir).unwrap(),
+                false,
+                true,
+                &out,
+                Some(&mut legacy)
+            )
+            .is_err()
+        );
+        assert!(legacy.mounted.is_empty());
+
+        let mut control = File::open(control).unwrap();
+        for volume in [0, 1] {
+            assert_eq!(
+                wire::recv::<CtrlResp>(&mut control).unwrap(),
+                Some(CtrlResp::MountRefused {
+                    volume,
+                    at: at.into(),
+                    symlink: true
+                })
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn an_uncreatable_directory_only_skips_a_named_share_on_reopen() {
         let dir = scratch("long-mount-point");
         let path = dir.join("a".repeat(256));
         let at = path.to_str().unwrap();
         let named = format!("{}0", wire::MOUNT_TAG);
 
-        let first = mount_share(&named, at, false).unwrap_err();
+        let out = Arc::new(Mutex::new(File::create(dir.join("control")).unwrap()));
+        let first = mount_share(&named, at, Some(0), false, &out, None).unwrap_err();
         assert_eq!(first.kind(), io::ErrorKind::InvalidFilename);
         assert!(first.to_string().contains(at));
-        let system = mount_share("system", at, true).unwrap_err();
+        let system = mount_share("system", at, None, true, &out, None).unwrap_err();
         assert_eq!(system.raw_os_error(), Some(libc::ENAMETOOLONG));
-        mount_share(&named, at, true).unwrap();
+        mount_share(&named, at, Some(0), true, &out, None).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

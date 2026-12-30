@@ -82,7 +82,10 @@ pub(super) fn shape(
     // Whether it has a network device, which its ports on either side give it too.
     info.network.is_some().hash(&mut hash);
     // Its shares, each a device. An anonymous volume is none: a directory of its upper disk.
-    let shares = (info.mounts.iter()).filter(|mount| matches!(mount, wire::Mount::Share { .. }));
+    let shares = info.mounts.iter().filter_map(|mount| match mount {
+        wire::Mount::Share { tag, at, .. } => Some((tag, at)),
+        wire::Mount::Disk { .. } => None,
+    });
     shares.collect::<Vec<_>>().hash(&mut hash);
     machine.rootfs.hash(&mut hash);
     // The agent's, which every command inherits: an image's own though another has its layers.
@@ -167,7 +170,7 @@ const BROKEN: &str = "broken";
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const RESTORES_LOST: usize = 3;
 
-/// `dir` is being restored from by this process, until [`restore_ready`]: what [`sweep`] leaves
+/// `dir` is being restored from by this process, until [`observe_restore`]: what [`sweep`] leaves
 /// for another [`KEPT`], and what counts against it if this process ends first.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn restoring(dir: &Path) {
@@ -206,9 +209,13 @@ fn restores_lost(dir: &Path) -> bool {
     lost_restores(dir).len() >= RESTORES_LOST
 }
 
-/// A restore of `dir` has come up: it and those lost before it are forgotten.
+/// A volume refusal, like readiness, proves the guest came up. Neither is a failed restore.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) fn restore_ready(dir: &Path) {
+pub(super) fn observe_restore(dir: &Path, message: &super::wire::CtrlResp) {
+    use super::wire::CtrlResp;
+    if !matches!(message, CtrlResp::Ready(_) | CtrlResp::MountRefused { .. }) {
+        return;
+    }
     let _ = fs::remove_file(restoring_at(dir, std::process::id()));
     for lost in lost_restores(dir) {
         let _ = fs::remove_file(lost);
@@ -344,6 +351,27 @@ mod tests {
         dir
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_guest_that_refuses_a_volume_has_finished_restoring() {
+        use super::super::wire::CtrlResp;
+        let dir = scratch("volume-refusal");
+        restoring(&dir);
+        let marker = restoring_at(&dir, std::process::id());
+        observe_restore(&dir, &CtrlResp::Waiting);
+        assert!(marker.exists());
+        observe_restore(
+            &dir,
+            &CtrlResp::MountRefused {
+                volume: 0,
+                at: "/data".into(),
+                symlink: false,
+            },
+        );
+        assert!(!marker.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     const HOUR: Duration = Duration::from_secs(60 * 60);
 
     #[test]
@@ -421,6 +449,7 @@ mod tests {
                 egress_policy: None,
             },
             volumes: Vec::new(),
+            legacy_mount_paths: false,
             abin: None,
             ports: Vec::new(),
             client_ports: None,
@@ -436,6 +465,7 @@ mod tests {
                 upper_fstype: "ext4".into(),
                 mounts: mounts.iter().copied().cloned().collect(),
                 reopening: false,
+                legacy_mount_paths: false,
                 network: None,
                 workdir: "/".into(),
                 seed: Vec::new(),
@@ -444,10 +474,12 @@ mod tests {
             shape(&machine, &info, &[], Some("host")).unwrap()
         };
         let share = wire::Mount::Share {
+            volume: Some(0),
             tag: "mount0".into(),
             at: "/data".into(),
         };
         let disk = wire::Mount::Disk {
+            volume: 1,
             dir: "0".repeat(64),
             at: "/var/lib/docker".into(),
         };

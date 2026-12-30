@@ -287,7 +287,7 @@ A sandbox can mount named and anonymous volumes together, in the order you list 
 
 13. **A named volume is missing after the sandbox starts again**
 
-    **Cause:** If the guest cannot create the mount directory on a later boot, it starts without that volume. Run `dmesg` in the guest and look for `a named volume at …; booting without it` to see the path and the error.
+    **Cause:** If the guest cannot open or create a direct mount directory on a later boot, it starts without that volume. The same happens if a job replaces a path component with a symbolic link in a sandbox created with mount-path checking. Run `dmesg` in the guest and look for `a named volume at …; booting without it` to see the path and the error.
 
     **Fix:** Correct the reported problem, for example by moving a file out of the way or freeing disk space. The volume is mounted the next time the sandbox's VM boots: on the first command after the server has stopped the VM, which it does when nothing has used the sandbox for a while ([`VIRTX_PARK_AFTER_MS`](/docs/sdk/environment-variables/), five minutes by default). Files written at the volume's path while it is absent are **not** in the volume. If you need those files, move them elsewhere before then: mounting the volume hides them.
 
@@ -296,6 +296,18 @@ A sandbox can mount named and anonymous volumes together, in the order you list 
     **Cause:** A named volume would hide part of the guest's own filesystems, even if mounted read-only.
 
     **Fix:** Choose a path outside these directories, such as `/data`.
+
+15. **`400`, `invalid`, `… the path crosses a symbolic link` or `… already a mount point`**
+
+    **Cause:** A component of the requested path is a symbolic link, or the final directory already has a filesystem mounted on it.
+
+    **Fix:** Use the actual directory rather than a link to it, and choose a final directory that is not already mounted. For example, if the image links `/var/run` to `/run`, ask for `/run/app` instead of `/var/run/app`.
+
+16. **A kept sandbox from an older server cannot boot after an upgrade**
+
+    **Cause:** A volume path which follows an unchanged link of the original image, such as Alpine's `/var/run/app`, can still mount through that alias when its existing target can be verified. A changed or guest-created link, a link in a shared volume, or an alias to a missing directory, system path or target hiding another mount is refused. The earlier record does not contain the previously resolved pathname, so the server does not guess it.
+
+    **Fix:** Preserve the sandbox's disk and named volumes. If you need to recover an unverified legacy path, use a backup or the previous server to export its data and create a new sandbox with a concrete mount directory. Do not delete the old sandbox before recovering its anonymous volumes.
 
 ## Next
 

@@ -63,6 +63,11 @@ pub struct MachineConfig {
     #[serde(default)]
     pub volumes: Vec<MachineVolume>,
 
+    /// A kept sandbox made before mount paths were checked. Only verified image aliases
+    /// may be followed by its volume mounts.
+    #[serde(default)]
+    pub legacy_mount_paths: bool,
+
     /// The directory the guest sees at `/abin`, read-only: programs, and their `SKILL.md` under
     /// `skills/`. `None` is no `/abin`.
     #[serde(default)]
@@ -421,8 +426,32 @@ impl Machine {
 
         let mut tail = VecDeque::with_capacity(TAIL);
         let mut told = None;
+        let mut refused = None;
         loop {
             match wire::recv(&mut ctrlout).ok().flatten() {
+                Some(CtrlResp::MountRefused {
+                    volume,
+                    at,
+                    symlink,
+                }) => {
+                    if let Some(volume) = args.config.volumes.get(volume) {
+                        let name = volume
+                            .path
+                            .as_deref()
+                            .and_then(Path::file_name)
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("(anonymous)");
+                        refused = Some(Error::MountPoint {
+                            volume: name.into(),
+                            at,
+                            why: if symlink {
+                                "the path crosses a symbolic link"
+                            } else {
+                                "already a mount point"
+                            },
+                        });
+                    }
+                }
                 Some(CtrlResp::Ready(published)) => {
                     return Ok(Machine {
                         process: Mutex::new(process),
@@ -461,7 +490,8 @@ impl Machine {
                         .map_err(|e| Error::io("waiting for the machine's process", e))?;
                     #[cfg(windows)]
                     let _ = std::fs::remove_file(super::net::link_path(process.id()));
-                    return Err(did_not_start(status, tail.make_contiguous(), told));
+                    return Err(refused
+                        .unwrap_or_else(|| did_not_start(status, tail.make_contiguous(), told)));
                 }
             }
         }
@@ -1120,6 +1150,7 @@ mod tests {
                     read_only: false,
                 },
             ],
+            legacy_mount_paths: true,
             abin: Some(PathBuf::from("/sandbox/abin/work")),
             ports: vec![3000],
             client_ports: Some(ClientRelay {
@@ -1139,6 +1170,7 @@ mod tests {
         assert_eq!(read.config, sent.config);
         assert_eq!(read.upper, sent.upper);
         assert_eq!(read.volumes, sent.volumes);
+        assert_eq!(read.legacy_mount_paths, sent.legacy_mount_paths);
         assert_eq!(read.abin, sent.abin);
         assert_eq!(read.spec.network, sent.spec.network);
         assert_eq!(read.ports, sent.ports);

@@ -178,6 +178,7 @@ async fn step_further(
         upper: upper.clone(),
         spec: spec.clone(),
         volumes: Vec::new(),
+        legacy_mount_paths: false,
         abin: None,
         ports: Vec::new(),
         client_ports: None,

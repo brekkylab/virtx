@@ -1478,7 +1478,7 @@ impl From<ImageStoreError> for Refused {
 impl From<MachineError> for Refused {
     fn from(e: MachineError) -> Refused {
         match &e {
-            MachineError::NoCommand => invalid(e),
+            MachineError::NoCommand | MachineError::MountPoint { .. } => invalid(e),
             MachineError::DidNotStart { .. } => {
                 refused(StatusCode::INTERNAL_SERVER_ERROR, "boot_failed", e)
             }
@@ -1532,6 +1532,26 @@ impl From<tokio::task::JoinError> for Refused {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_volume_refused_at_its_mount_point_names_the_invalid_path() {
+        let error = MachineError::MountPoint {
+            volume: "data".into(),
+            at: "/var/run".into(),
+            why: "the path crosses a symbolic link",
+        };
+        let response = Refused::from(SandboxError::Machine(error)).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "invalid");
+        assert_eq!(
+            body["error"]["message"],
+            "volume data at /var/run: the path crosses a symbolic link"
+        );
+    }
 
     /// A write its process closed its stdin under part-way is `409`, `ended`, with how much of
     /// it went in as `written`; no other refusal carries it.

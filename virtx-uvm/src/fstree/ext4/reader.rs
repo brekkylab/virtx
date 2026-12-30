@@ -12,8 +12,12 @@
 //! An image with a journal is read as its next mount would find it: whatever a guest killed
 //! midway left committed in the journal is replayed over it, here and not in the image.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, Write};
 use std::io::{Read, Seek, SeekFrom};
+use std::rc::Rc;
 
 use crate::fstree::{Entry, Error, FsTree, Meta, Result, Timestamp};
 
@@ -215,7 +219,7 @@ impl<R: Read + Seek> Reader<R> {
                 "ext4 image: {len} bytes at {offset} run past the end of the image"
             )));
         }
-        let mut bytes = vec![0u8; len as usize];
+        let mut bytes = zeros(len)?;
         self.image
             .seek(SeekFrom::Start(offset))
             .map_err(|e| Error::io("reading an ext4 image", e))?;
@@ -329,7 +333,18 @@ impl<R: Read + Seek> Reader<R> {
 
     /// An inode's contents, `size` bytes of them: what its extents map, and zeros where
     /// they map nothing or what they map is allocated but not yet written.
-    fn contents(&mut self, ino: u32, inode: &Inode) -> Result<Vec<u8>> {
+    pub(super) fn contents(&mut self, ino: u32, inode: &Inode) -> Result<Vec<u8>> {
+        let runs = self.runs(ino, inode)?;
+        let mut data = zeros(inode.size)?;
+        for (start, offset, len) in runs {
+            let bytes = self.at(offset, len)?;
+            data[start as usize..(start + len) as usize].copy_from_slice(&bytes);
+        }
+        Ok(data)
+    }
+
+    /// Written ranges in bytes, as (file offset, image offset, length).
+    fn runs(&mut self, ino: u32, inode: &Inode) -> Result<Vec<(u64, u64, u64)>> {
         if inode.flags & EXTENTS_FL == 0 {
             if inode.size == 0 {
                 return Ok(Vec::new());
@@ -338,7 +353,6 @@ impl<R: Read + Seek> Reader<R> {
                 "ext4 image: inode {ino} maps its blocks without extents, as ext2 and ext3 did"
             )));
         }
-        // Held whole, holes too, so a file has to fit in what the image could hold.
         if inode.size > self.bytes {
             return Err(Error::Unsupported(format!(
                 "ext4 image: inode {ino} is {} bytes, more than the image could hold",
@@ -348,17 +362,23 @@ impl<R: Read + Seek> Reader<R> {
 
         let mut extents = Vec::new();
         self.extents(ino, &inode.block, MAX_EXTENT_DEPTH, &mut extents)?;
-        let mut data = vec![0u8; inode.size as usize];
+        let mut runs = Vec::new();
+        let mut end = 0;
         for (logical, first, count) in extents {
             let start = logical * self.block;
             if start >= inode.size {
                 continue;
             }
             let len = (count * self.block).min(inode.size - start);
-            let bytes = self.at(first * self.block, len)?;
-            data[start as usize..(start + len) as usize].copy_from_slice(&bytes);
+            if start < end || first * self.block + len > self.bytes {
+                return Err(Error::Malformed(format!(
+                    "ext4 image: inode {ino} has overlapping or out-of-bounds extents"
+                )));
+            }
+            end = start + len;
+            runs.push((start, first * self.block, len));
         }
-        Ok(data)
+        Ok(runs)
     }
 
     /// The extents under `node`, as `(logical, first, count)`, written ones only: one that
@@ -700,9 +720,69 @@ fn acl_from_ext4(value: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn zeros(len: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let size = usize::try_from(len)
+        .map_err(|_| Error::Unsupported(format!("ext4 image: {len} bytes do not fit in memory")))?;
+    data.try_reserve_exact(size)
+        .map_err(|e| Error::Unsupported(format!("ext4 image: allocating {len} bytes: {e}")))?;
+    data.resize(size, 0);
+    Ok(data)
+}
+
+/// A regular file on an upper disk. The reader keeps the journal's view of its blocks.
+pub(crate) struct Mapped {
+    reader: Rc<RefCell<Reader<BufReader<File>>>>,
+    pub(crate) len: u64,
+    pub(crate) runs: Vec<(u64, u64, u64)>,
+}
+
+impl Mapped {
+    pub(super) fn read(file: File) -> Result<FsTree<Self>> {
+        let disk = Rc::new(RefCell::new(Reader::open(BufReader::new(file))?));
+        super::read(&mut disk.borrow_mut(), |reader, ino, inode| {
+            Ok(Self {
+                reader: Rc::clone(&disk),
+                len: inode.size,
+                runs: reader.runs(ino, inode)?,
+            })
+        })
+    }
+
+    /// Copy just the mapped bytes of a range to its place in a new, zero-filled image.
+    pub(crate) fn copy(
+        &self,
+        out: &mut (impl Write + Seek),
+        at: u64,
+        start: u64,
+        len: u64,
+    ) -> std::io::Result<()> {
+        let first = self.runs.partition_point(|&(pos, _, n)| pos + n <= start);
+        for &(pos, offset, n) in &self.runs[first..] {
+            if pos >= start + len {
+                break;
+            }
+            let mut from = pos.max(start);
+            let end = (pos + n).min(start + len);
+            out.seek(SeekFrom::Start(at + (from - start)))?;
+            while from < end {
+                let count = (end - from).min(1 << 20);
+                let bytes = self
+                    .reader
+                    .borrow_mut()
+                    .at(offset + (from - pos), count)
+                    .map_err(std::io::Error::other)?;
+                out.write_all(&bytes)?;
+                from += count;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The tree being read into, and what the walk has to remember on the way.
-pub(super) struct Walk {
-    pub(super) tree: FsTree,
+pub(super) struct Walk<D> {
+    pub(super) tree: FsTree<D>,
     /// The first path each file with more than one name was read at, so that the names
     /// after it are links to it and not copies of it.
     pub(super) files: HashMap<u32, Vec<u8>>,
@@ -710,7 +790,7 @@ pub(super) struct Walk {
     pub(super) open: HashSet<u32>,
 }
 
-impl Walk {
+impl<D> Walk<D> {
     /// The directory `ino` at `path`, and everything under it.
     pub(super) fn directory<R: Read + Seek>(
         &mut self,
@@ -719,6 +799,7 @@ impl Walk {
         inode: Inode,
         path: Vec<u8>,
         depth: usize,
+        file: &impl Fn(&mut Reader<R>, u32, &Inode) -> Result<D>,
     ) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err(Error::Malformed(format!(
@@ -753,7 +834,7 @@ impl Walk {
             let inode = reader.inode(child)?;
             let entry = match inode.mode & S_IFMT {
                 S_IFDIR => {
-                    self.directory(reader, child, inode, path, depth + 1)?;
+                    self.directory(reader, child, inode, path, depth + 1, file)?;
                     continue;
                 }
                 S_IFREG => {
@@ -765,7 +846,7 @@ impl Walk {
                         self.files.insert(child, path.clone());
                     }
                     Entry::File {
-                        data: reader.contents(child, &inode)?,
+                        data: file(reader, child, &inode)?,
                         meta: inode.meta,
                     }
                 }

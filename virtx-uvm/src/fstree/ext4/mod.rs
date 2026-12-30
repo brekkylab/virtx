@@ -33,22 +33,7 @@ impl FsTree {
     /// Refused if it has no journal and was not unmounted, since nothing then says what a
     /// guest left half done, and if its kernel found it inconsistent.
     pub fn from_ext4(image: impl Read + Seek) -> Result<FsTree> {
-        let mut reader = Reader::open(image)?;
-        let root = reader.inode(ROOT)?;
-        if root.mode & 0o170000 != 0o040000 {
-            return Err(Error::Malformed(format!(
-                "ext4 image: the root inode is mode {:o}, which is not a directory",
-                root.mode
-            )));
-        }
-
-        let mut walk = Walk {
-            tree: FsTree::new(),
-            files: HashMap::new(),
-            open: HashSet::new(),
-        };
-        walk.directory(&mut reader, ROOT, root, Vec::new(), 0)?;
-        Ok(walk.tree)
+        read(&mut Reader::open(image)?, Reader::contents)
     }
 
     /// Write the tree onto `out` as a new ext4 image of `size` bytes, from its byte zero.
@@ -58,15 +43,52 @@ impl FsTree {
     /// host keeps it. For the same reason `out` has to read as zeros wherever nothing is
     /// written -- a new file, or an empty buffer.
     pub fn to_ext4(&self, out: impl Write + Seek, size: u64) -> Result<()> {
-        let plan = Plan::new(self, size)?;
-        let mut buffered = BufWriter::new(out);
-        plan.emit(&mut buffered)
-            .map_err(|e| Error::io("writing an ext4 image", e))?;
-        buffered
-            .into_inner()
-            .map_err(|e| Error::io("writing an ext4 image", e.into_error()))?;
-        Ok(())
+        write(self, out, size)
     }
+}
+
+pub(crate) use reader::Mapped;
+
+impl FsTree<Mapped> {
+    pub(crate) fn from_upper(image: std::fs::File) -> Result<Self> {
+        Mapped::read(image)
+    }
+
+    pub(crate) fn write_upper(&self, out: impl Write + Seek, size: u64) -> Result<()> {
+        write(self, out, size)
+    }
+}
+
+fn read<R: Read + Seek, D>(
+    reader: &mut Reader<R>,
+    file: impl Fn(&mut Reader<R>, u32, &reader::Inode) -> Result<D>,
+) -> Result<FsTree<D>> {
+    let root = reader.inode(ROOT)?;
+    if root.mode & 0o170000 != 0o040000 {
+        return Err(Error::Malformed(format!(
+            "ext4 image: the root inode is mode {:o}, which is not a directory",
+            root.mode
+        )));
+    }
+
+    let mut walk = Walk {
+        tree: FsTree::new(),
+        files: HashMap::new(),
+        open: HashSet::new(),
+    };
+    walk.directory(reader, ROOT, root, Vec::new(), 0, &file)?;
+    Ok(walk.tree)
+}
+
+fn write<D: writer::Data>(tree: &FsTree<D>, out: impl Write + Seek, size: u64) -> Result<()> {
+    let plan = Plan::new(tree, size)?;
+    let mut buffered = BufWriter::new(out);
+    plan.emit(&mut buffered)
+        .map_err(|e| Error::io("writing an ext4 image", e))?;
+    buffered
+        .into_inner()
+        .map_err(|e| Error::io("writing an ext4 image", e.into_error()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -178,6 +200,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sparse_file_keeps_its_holes_across_extent_leaves() {
+        let mut tree = FsTree::new();
+        let mut bytes = vec![0; 4 << 20];
+        for byte in bytes.iter_mut().step_by(2 * BLOCK as usize) {
+            *byte = 7;
+        }
+        tree.insert(b"many", file(bytes.clone())).unwrap();
+        let image = Image::write("many-extents", &tree, 64 << 20);
+        let mapped = FsTree::from_upper(File::open(&image.0).unwrap()).unwrap();
+        let mut grown = tempfile::tempfile().unwrap();
+        mapped.write_upper(&mut grown, 128 << 20).unwrap();
+        assert_eq!(data(&FsTree::from_ext4(&mut grown).unwrap(), "many"), bytes);
+        let after = FsTree::from_upper(grown).unwrap();
+        let Some(Entry::File { data, .. }) = after.entry(b"many").unwrap() else {
+            panic!("missing file")
+        };
+        assert_eq!(data.runs.len(), 512);
+    }
+
+    #[test]
     fn what_the_journal_committed_is_read_and_nothing_else() {
         let block = |byte: u8| vec![byte; BLOCK as usize];
         let mut tree = FsTree::new();
@@ -255,6 +297,14 @@ mod tests {
         assert_eq!(data(&read, "a"), block(4));
         assert_eq!(data(&read, "b"), block(2));
         assert_eq!(data(&read, "c"), c_new);
+
+        let mapped = FsTree::from_upper(File::open(&image.0).unwrap()).unwrap();
+        let mut grown = tempfile::tempfile().unwrap();
+        mapped.write_upper(&mut grown, 128 << 20).unwrap();
+        let written = FsTree::from_ext4(grown).unwrap();
+        for name in ["a", "b", "c"] {
+            assert_eq!(data(&written, name), data(&read, name));
+        }
     }
 
     #[test]

@@ -475,14 +475,18 @@ fn written(store: &Store, disk: &Path) -> Result<Option<Digest>> {
     })?;
     // The guest's init makes it on every boot, so only a disk no machine booted over
     // has none.
-    let Some(mut upper) = FsTree::from_ext4(file)?.subtree(b"upper")? else {
+    let Some(mut upper) = FsTree::from_upper(file)?.subtree(b"upper")? else {
         return Ok(None);
     };
     if upper.walk().len() == 1 {
         return Ok(None);
     }
     upper.strip_overlay();
-    Ok(Some(store.insert_layer(&upper)?))
+    let layer = store.write_layer(|file| {
+        crate::machine::mark_sparse(file);
+        Ok(upper.write_layer(file)?)
+    })?;
+    Ok(Some(layer))
 }
 
 /// The upper disk a layer's machine writes to, in a directory of the temp directory's that
@@ -514,6 +518,48 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_layer_keeps_a_files_holes_and_reads_as_the_same_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("images")).unwrap();
+        let disk = dir.path().join("upper.ext4");
+        let mut tree = FsTree::new();
+        // APFS can allocate smaller gaps in full even when the writer seeks over them.
+        const GAP: usize = 32 << 20;
+        let mut data = vec![0; GAP + 3];
+        data[4096] = 1;
+        data[GAP] = 2;
+        for (name, data) in [("upper/a", data), ("upper/z", vec![0; GAP])] {
+            tree.insert(
+                name.as_bytes(),
+                Entry::File {
+                    meta: Meta::default(),
+                    data,
+                },
+            )
+            .unwrap();
+        }
+        tree.link(b"upper/link", b"upper/a").unwrap();
+        tree.to_ext4(File::create(&disk).unwrap(), 64 << 20)
+            .unwrap();
+        let layer = written(&store, &disk).unwrap().unwrap();
+        let path = store.layer_path(&layer);
+        let metadata = fs::metadata(&path).unwrap();
+        assert!(metadata.len() >= 2 * GAP as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert!(metadata.blocks() * 512 < 1 << 20, "{metadata:?}");
+        }
+        let mut whole = FsTree::from_ext4(File::open(&disk).unwrap())
+            .unwrap()
+            .subtree(b"upper")
+            .unwrap()
+            .unwrap();
+        whole.strip_overlay();
+        assert_eq!(store.insert_layer(&whole).unwrap(), layer);
+    }
 
     #[tokio::test]
     async fn a_workdir_is_under_the_one_before_and_an_env_set_again_takes_the_last_value() {

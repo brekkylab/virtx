@@ -208,8 +208,15 @@ impl Store {
     /// The name is only known once the image is written, so it is written beside the layers
     /// first, and named after.
     pub fn insert_layer(&self, tree: &FsTree) -> Result<Digest> {
+        self.write_layer(|file| Ok(tree.to_erofs(file)?))
+    }
+
+    pub(super) fn write_layer(
+        &self,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Digest> {
         let dir = self.root.join("layer").join("sha256");
-        let part = write_part(&dir.join("layer"), |file| Ok(tree.to_erofs(file)?))?;
+        let part = write_part(&dir.join("layer"), write)?;
         let named = (|| -> Result<Digest> {
             let mut hasher = Sha256::new();
             let mut file = File::open(&part)

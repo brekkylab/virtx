@@ -581,13 +581,20 @@ impl RegistryServer {
                 manifest.config().digest().to_string(),
             )
         })?;
+        // An image already here was checked, and its layers converted, when it was first put.
+        // Renewed, so that a prune leaves it for the tag to come.
+        let here = {
+            let (store, digest) = (self.store.clone(), digest.clone());
+            tokio::task::spawn_blocking(move || store.renew_image(&digest)).await??
+        };
         // A conversion holds the expanded tree in memory. Keep one at a time
         // across projects, even if the request ends while the worker is running.
         static CONVERT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        let permit = if manifest
-            .layers()
-            .iter()
-            .any(|l| l.media_type().to_string() != store::EROFS_LAYER)
+        let permit = if !here
+            && manifest
+                .layers()
+                .iter()
+                .any(|l| l.media_type().to_string() != store::EROFS_LAYER)
         {
             Some(CONVERT.acquire().await.expect("the semaphore stays open"))
         } else {
@@ -597,6 +604,9 @@ impl RegistryServer {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _permit = permit;
+            if here {
+                return Ok(());
+            }
             store
                 .insert_image_manifest(&body, &config)
                 .map_err(|e| match e {
@@ -1092,9 +1102,8 @@ impl RegistryServer {
     }
 }
 
-/// Drop what pushes left in the temp directory and never finished once it is [`UPLOAD_GRACE`]
-/// old -- uploads, and configs no manifest named -- this server's or any other's, and a
-/// directory left empty, which is a server's that is gone or has nothing in hand.
+/// Drop unfinished uploads older than [`UPLOAD_GRACE`] from any server and remove
+/// each upload directory left empty.
 fn sweep(uploads: &Path) {
     let old = |path: &Path| {
         std::fs::metadata(path)
@@ -1620,6 +1629,30 @@ mod tests {
             scratch.0.prune(Duration::ZERO).unwrap();
             let (_, stack) = scratch.0.get_image(&sha256(&body)).unwrap().unwrap();
             assert_eq!(stack.len(), 2);
+            // Another image over the same layers finds them converted.
+            for (blob, local) in [&tar, &gzip].into_iter().zip(&stack) {
+                let origin = scratch.0.get_layer_origin(&sha256(blob)).unwrap();
+                assert_eq!(origin.as_ref(), Some(local));
+            }
+            let other = "/images/v2/app/manifests/v2";
+            let mut next = body.clone();
+            next.push(b'\n');
+            assert_eq!(
+                send(server, Method::PUT, other, &next).await.0,
+                StatusCode::CREATED
+            );
+            assert_eq!(
+                scratch.0.get_image(&sha256(&next)).unwrap().unwrap().1,
+                stack
+            );
+            let mut wrong: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            wrong["layers"][0]["mediaType"] = json!(compressed);
+            let wrong = serde_json::to_vec(&wrong).unwrap();
+            assert_eq!(
+                send(server, Method::PUT, other, &wrong).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(send(server, Method::GET, other, b"").await.2, next);
             for (local, expected) in stack.into_iter().zip([b"archive".as_slice(), b"second"]) {
                 let layer = scratch.0.get_layer(&local).unwrap().unwrap();
                 assert!(

@@ -577,6 +577,18 @@ impl Store {
         {
             return Err(Error::Malformed(format!("wrong size for layer {digest}")));
         }
+        // Converted before, for another image: its origin says from what.
+        if let Some(OriginFile::Layer {
+            layer: local,
+            diff_id,
+            descriptor,
+        }) = read_filed(&self.shelf("origin", digest, "json"))?
+            && descriptor.media_type() == layer.media_type()
+            && diff_id.to_string() == diff
+            && self.renew_layer(&local)?
+        {
+            return Ok(local);
+        }
         let input: Box<dyn Read> = if gzip {
             Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(file)))
         } else {
@@ -627,7 +639,12 @@ impl Store {
                 "wrong diff_id for layer {digest}"
             )));
         }
-        self.insert_layer(&tree)
+        let local = self.insert_layer(&tree)?;
+        let diff_id = diff
+            .parse()
+            .map_err(|e| Error::Malformed(format!("diff_id {diff}: {e}")))?;
+        self.insert_layer_origin(layer, &diff_id, &local)?;
+        Ok(local)
     }
 
     /// File the exact manifest and config the client pushed. Only the local boot

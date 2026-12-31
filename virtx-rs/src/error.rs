@@ -18,6 +18,7 @@ pub enum Error {
         code: Option<String>,
         message: String,
         written: Option<u64>,
+        /// A `Box<str>`, as a `String` makes `Error` large enough for clippy's `result_large_err`.
         reason: Option<Box<str>>,
         retry_after: Option<u64>,
         body: Option<String>,

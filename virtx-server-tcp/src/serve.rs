@@ -919,7 +919,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_keeps_the_reason_and_delay_when_out_of_requests() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let served = Served::spawn_over("quota", async |home| {
             let store = ProjectStore::new(home);
@@ -930,18 +930,22 @@ mod tests {
                 store.clone(),
                 Arc::new(store),
             ));
-            let first = Arc::new(AtomicBool::new(true));
+            let asked = Arc::new(AtomicUsize::new(0));
             let limit = axum::middleware::from_fn(move |request, next: axum::middleware::Next| {
-                let allowed = first.swap(false, Ordering::Relaxed);
+                // Allowed, then refused for a second, which the client waits out, then for too long.
+                let delay = [None, Some("1")]
+                    .get(asked.fetch_add(1, Ordering::Relaxed))
+                    .copied()
+                    .unwrap_or(Some("60"));
                 async move {
                     use axum::response::IntoResponse as _;
-                    if allowed {
+                    let Some(delay) = delay else {
                         return next.run(request).await;
-                    }
+                    };
                     let error = json!({"code": "quota", "reason": "requests", "message": "busy"});
                     (
                         StatusCode::TOO_MANY_REQUESTS,
-                        [(http::header::RETRY_AFTER, "60")],
+                        [(http::header::RETRY_AFTER, delay)],
                         json!({"error": error}).to_string(),
                     )
                         .into_response()

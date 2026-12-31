@@ -12,8 +12,9 @@ Tell errors apart by `source`, `status` and `code`, not by the message.
 
 `source` says where it failed, and `status` the HTTP status when the server refused the request. When the server returns its error in the protocol's format, `code` is the protocol's error code, such as `not_found` or `in_use`.
 When the library keeps a response body separately from the message, such as a proxy's HTML error page, read it with `body` in Python and Node.js or `body()` in Rust.
-A server can explain a code with `reason`, such as `machine_size` or `disk` for `quota`. A final `429` or `503` response to a JSON request can carry a `Retry-After` delay in seconds. Read it as `retry_after` in Python, `retryAfter` in Node.js and the browser, or `retry_after()` in Rust. A missing or invalid delay is absent, and zero means no wait. Node.js and browser clients return `null` for delays above `Number.MAX_SAFE_INTEGER`. Cross-origin browser clients need the server to expose `Retry-After` through CORS.
-In Rust, use `Error::Status { status, .. }` to match only the fields you need. Exhaustive patterns and direct construction must account for `reason` and `retry_after`.
+A server can explain a code with `reason`, such as `machine_size` or `disk` for `quota`. The `429` or `503` a call gives up on can carry a `Retry-After` delay in seconds. Read it as `retry_after` in Python, `retryAfter` in Node.js and the browser, or `retry_after()` in Rust. Zero means no wait, and a missing or invalid delay is absent. Node.js and browser clients return `null` for delays above `Number.MAX_SAFE_INTEGER`. Cross-origin browser clients need the server to expose `Retry-After` through CORS.
+Reading, writing and listing files, following a log, and listing, tagging, untagging or removing images do not report the delay.
+In Rust, use `Error::Status { status, .. }` to match only the fields you need.
 A write to a job's stdin that its process closed part-way also has `written`.
 
 <Tabs syncKey="lang">

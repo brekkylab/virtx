@@ -4317,7 +4317,7 @@ async fn a_reopened_sandbox_skips_volumes_behind_a_new_symlink(home: Home) {
     close(sandbox).await;
 }
 
-async fn a_source_added_while_parked_cannot_take_a_volumes_mount_point(home: Home) {
+async fn a_source_added_while_parked_leaves_out_the_volume_at_its_path(home: Home) {
     let mut data = home.volumes.create("data").unwrap();
     let source = || virtx_core::RemoteSource::Notion {
         api_key: "unused".into(),
@@ -4330,13 +4330,14 @@ async fn a_source_added_while_parked_cannot_take_a_volumes_mount_point(home: Hom
     sandbox.park().await.unwrap();
     std::fs::remove_dir(data.files().join("notes-old")).unwrap();
     data.add_source("notes-old".into(), source()).unwrap();
-    let error = run(&sandbox, &["true"], None).await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("another volume or source is there"),
-        "{error}"
-    );
+    let (log, code) = run(&sandbox, &["dmesg"], None).await.unwrap();
+    assert_eq!(code, 0);
+    assert!(log.concat().contains("booting without it"), "{log:?}");
+    // It is back once the source is gone.
+    sandbox.park().await.unwrap();
+    data.remove_source("notes-old").unwrap();
+    let mounted = ["grep", " /data/notes-old ext4 ", "/proc/mounts"];
+    assert_eq!(run(&sandbox, &mounted, None).await.unwrap().1, 0);
     close(sandbox).await;
 }
 
@@ -5103,7 +5104,7 @@ fn main() -> ExitCode {
         an_old_record_keeps_volumes_at_unchanged_image_aliases,
         an_old_record_keeps_direct_mounts_and_allows_repair,
         a_reopened_sandbox_skips_volumes_behind_a_new_symlink,
-        a_source_added_while_parked_cannot_take_a_volumes_mount_point,
+        a_source_added_while_parked_leaves_out_the_volume_at_its_path,
         a_volume_or_its_source_cannot_follow_a_symlink,
         a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,
         an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume,

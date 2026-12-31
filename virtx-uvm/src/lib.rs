@@ -135,8 +135,8 @@ pub(crate) fn mount_point(at: &str) -> std::result::Result<String, &'static str>
     }
 }
 
-/// A volume and each source in it take a mount point in the guest. The sources
-/// can change while a sandbox is parked, so each boot checks them again.
+/// The mount points a new sandbox's volumes and the sources in them take, in order. A path
+/// that is taken, or that is above one, is refused.
 #[derive(Default)]
 pub(crate) struct MountPoints(std::collections::BTreeSet<String>);
 
@@ -145,19 +145,21 @@ impl MountPoints {
         &mut self,
         path: &str,
         volume: Option<&Volume>,
-    ) -> std::result::Result<String, &'static str> {
+    ) -> std::result::Result<(), &'static str> {
         let at = mount_point(path)?;
-        if !self.0.insert(at.clone()) {
+        let inside = format!("{at}/");
+        if self.0.contains(&at) {
             return Err("another volume or source is there");
         }
-        if let Some(volume) = volume {
-            for source in volume.sources() {
-                if !self.0.insert(source.mount_at(&at)) {
-                    return Err("another volume or source is there");
-                }
-            }
+        if self.0.iter().any(|taken| taken.starts_with(&inside)) {
+            return Err("would hide an earlier volume or source");
         }
-        Ok(at)
+        if let Some(volume) = volume {
+            let sources = volume.sources().iter();
+            self.0.extend(sources.map(|source| source.mount_at(&at)));
+        }
+        self.0.insert(at);
+        Ok(())
     }
 }
 

@@ -856,25 +856,28 @@ mod tests {
             }
         }
         server.client.create_volume(Some("outer")).await.unwrap();
-        server
-            .client
-            .create_volume_source(
-                "outer",
-                "notes",
-                virtx_core::RemoteSource::Notion {
-                    api_key: "unused".into(),
-                },
-            )
-            .await
-            .unwrap();
-        for inner in [at("/data/notes"), anonymous("//data/notes/", false)] {
+        let outer = FileRoot::Volume("outer".into());
+        server.client.create_dir(&outer, "deep").await.unwrap();
+        for path in ["notes", "deep/notes"] {
+            let source = virtx_core::RemoteSource::Notion {
+                api_key: "unused".into(),
+            };
+            let made = server.client.create_volume_source("outer", path, source);
+            made.await.unwrap();
+        }
+        for (inner, why) in [
+            (at("/data/notes"), "another volume or source is there"),
+            (
+                anonymous("//data/notes/", false),
+                "another volume or source is there",
+            ),
+            (at("/data/deep"), "would hide an earlier volume or source"),
+        ] {
             let args = here()
                 .volume(VolumeMount::new("/data//").volume("outer"))
                 .volume(inner);
             match server.client.create_sandbox(&args).await {
-                Err(Error::Status(400, body, _)) => {
-                    assert!(body.contains("another volume or source is there"), "{body}");
-                }
+                Err(Error::Status(400, body, _)) => assert!(body.contains(why), "{body}"),
                 other => panic!("expected a source collision, got {other:?}"),
             }
         }

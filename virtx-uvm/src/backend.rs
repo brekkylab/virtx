@@ -122,10 +122,10 @@ pub trait StorageBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// Every volume kept, in order by name. While held for writing here, its size comes
-    /// from the local files. This is what `GET /volumes/` answers in place of the
-    /// volumes here, and `GET /volumes/{name}` finds its volume among. `None`, where the volumes
-    /// here are all there are.
+    /// Every volume kept, in order by name. This is what `GET /volumes/` answers in place of the
+    /// volumes here, and `GET /volumes/{name}` finds its volume among. For a volume held for
+    /// writing here, the server answers the size of its files here instead. `None`, where the
+    /// volumes here are all there are.
     fn volumes(&self) -> BoxFuture<'_, anyhow::Result<Option<Vec<VolumeListOutputItem>>>> {
         Box::pin(async { Ok(None) })
     }

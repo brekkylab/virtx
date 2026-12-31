@@ -2826,6 +2826,13 @@ mod tests {
         let listed = client.list_volume().await.unwrap();
         assert_eq!((listed[0].size, listed[1].size), (2, 7));
         assert!(beyond.here.open("away").is_err());
+        // A tree too deep to measure leaves the backend's size, and the list still answers.
+        let deep = beyond.here.open("data").unwrap().files().join("d");
+        std::fs::create_dir_all(deep.join(vec!["d"; 128].join("/"))).unwrap();
+        let listed = client.list_volume().await.unwrap();
+        assert_eq!((listed[0].size, listed[1].size), (2, 12 << 20));
+        assert_eq!(client.get_volume("data").await.unwrap().size, 12 << 20);
+        std::fs::remove_dir_all(deep).unwrap();
         // The last writer releases after the backend has read its older size.
         *beyond.release_on_list.lock().unwrap() = Some(machine);
         assert_eq!(client.get_volume("data").await.unwrap().size, 7);

@@ -1576,7 +1576,13 @@ async fn kept_volumes(
         if active.contains(&item.name)
             && let Some(size) = sizes.remove(&item.name)
         {
-            item.size = size?;
+            match size {
+                Ok(size) => item.size = size,
+                // One volume that cannot be measured must not hide the others.
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "measuring volume {}: {e}", item.name);
+                }
+            }
         }
     }
     Ok(Some(listed))

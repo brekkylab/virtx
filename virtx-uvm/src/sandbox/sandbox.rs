@@ -1978,6 +1978,8 @@ fn host_size() -> (Option<u64>, Option<u64>) {
     )
 }
 
+/// Refuse a size no machine is given: `0` of anything, memory under what a machine boots in,
+/// and a disk over what a sandbox may have.
 fn check_size(
     vcpus: Option<u8>,
     memory_mib: Option<u32>,
@@ -2009,13 +2011,18 @@ fn check_size(
     Ok(())
 }
 
+/// The most CPUs the guest kernel runs, its `CONFIG_NR_CPUS`. It leaves any others unused.
+const GUEST_CPUS: u64 = 16;
+
 /// A package can be defined on a different host from the one that runs it.
-/// Only check requests to make or resize a sandbox, and only limits the OS reports.
+/// Only check requests to make or resize a sandbox, and only limits the OS or
+/// the guest kernel sets.
 fn check_host_size(
     vcpus: Option<u8>,
     memory_mib: Option<u32>,
     (cpus, memory): (Option<u64>, Option<u64>),
 ) -> Result<(), Error> {
+    let cpus = Some(cpus.map_or(GUEST_CPUS, |cpus| cpus.min(GUEST_CPUS)));
     for (field, asked, limit) in [
         ("vcpus", vcpus.map(u64::from), cpus),
         ("memory_mib", memory_mib.map(u64::from), memory),
@@ -2085,12 +2092,16 @@ mod tests {
     #[test]
     fn a_sandbox_can_ask_for_the_whole_host_but_no_more() {
         let host = (Some(8), Some(8192));
+        let larger = (Some(64), Some(8192));
         check_host_size(Some(8), Some(8192), host).unwrap();
+        check_host_size(Some(16), None, larger).unwrap();
         check_host_size(None, None, host).unwrap();
         check_host_size(Some(9), None, (None, Some(8192))).unwrap();
-        for (cpus, memory, field, limit) in [
-            (Some(9), None, "vcpus", 8),
-            (None, Some(8193), "memory_mib", 8192),
+        for (cpus, memory, host, field, limit) in [
+            (Some(9), None, host, "vcpus", 8),
+            (Some(17), None, larger, "vcpus", 16),
+            (Some(17), None, (None, None), "vcpus", 16),
+            (None, Some(8193), host, "memory_mib", 8192),
         ] {
             let err = check_host_size(cpus, memory, host).unwrap_err();
             let Error::Invalid(message) = err else {

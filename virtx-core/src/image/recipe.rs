@@ -333,7 +333,7 @@ fn run(mut command: &str) -> anyhow::Result<Step> {
             let slot = match key {
                 "type" => &mut kind,
                 "id" => &mut id,
-                "target" => &mut target,
+                "target" | "dst" | "destination" => &mut target,
                 _ => anyhow::bail!("unknown mount option {key}"),
             };
             anyhow::ensure!(
@@ -524,6 +524,7 @@ mod tests {
             "type=secret",
             "type=secret,id=..",
             "type=secret,id=a,id=b",
+            "type=secret,id=a,target=/one,destination=/two",
             "type=secret,id=a,target=/../key",
             "type=secret,id=a,target=relative",
             "type=secret,id=a,target=/proc/self/fd/1",

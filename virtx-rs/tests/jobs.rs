@@ -239,6 +239,7 @@ fn a_build_mounts_only_the_secrets_of_one_run_and_keeps_them_out_of_its_log() {
         let recipe = Recipe::from_dockerfile(format!(r#"FROM {ALPINE}
 COPY {} /key
 RUN --mount=type=secret,id=npm --mount=type=secret,id=key,target=/key --mount=type=secret,id=key,target=/fresh/nested/key test -s /fresh/nested/key && test "$(wc -c < /run/secrets/npm)" -eq 13 && test "$(wc -c < /key)" -eq 6 && ! echo x >> /key && cat /run/secrets/npm && cat /key >&2
+RUN --mount=type=secret,id=npm,dst=/var/run/secrets/npm test -s /run/secrets/npm
 RUN test ! -e /fresh && test ! -e /run/secrets/npm && test "$(cat /key)" = original"#, source.display())).unwrap();
         let secrets = [
             ("npm".into(), "private-token".into()),
@@ -269,6 +270,7 @@ RUN test ! -e /fresh && test ! -e /run/secrets/npm && test "$(cat /key)" = origi
             .unwrap();
         let (entries, failure) = common::failure(job.log(None));
         let log = format!("{entries:?} {failure}");
+        assert!(log.contains("output withheld"), "{log}");
         assert!(!log.contains("failed-private-value"));
         assert!(failure.to_string().contains("exited with 7"), "{failure}");
         assert_eq!(

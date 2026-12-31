@@ -71,7 +71,9 @@ class Recipe:
         self.steps: list[Mapping[str, Any]] = list(steps)
 
     def run(self, command: str, *, mounts: Iterable[Mapping[str, str]] | None = None) -> Recipe:
-        """A command, run through ``sh -c`` with every earlier ``env``."""
+        """A command, run through ``sh -c`` with every earlier ``env``. Each of ``mounts`` is
+        ``{"id": ...}``, with an optional ``"target"``: the file ``build_image``'s ``secrets`` has
+        by that id, read-only at ``target`` or ``/run/secrets/<id>`` for this command alone."""
         if mounts is None:
             self.steps.append({"run": command})
         else:

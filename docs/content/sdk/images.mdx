@@ -84,10 +84,13 @@ Recipe::from_dockerfile(text)
 </TabItem>
 </Tabs>
 
+For one command, pass `mounts=[{"id": "npm"}]` to Python's `run`, or `[{ id: "npm" }]` as the second argument to Node's `run`. In Rust use `Step::RunWithSecrets { command, mounts }`. Each mount names a secret supplied to the build and an optional absolute `target`. The file is read-only and defaults to `/run/secrets/<id>`. Dockerfiles also accept `dst` and `destination` for `target`.
+
 `Recipe::from_dockerfile` (and `virtx build`, which calls it) fails before anything is sent when the Dockerfile uses what a recipe can't hold:
 
 - `Dockerfile:N: … is not one of FROM, RUN, ENV, WORKDIR and COPY`: another instruction, such as `CMD` or `USER`. Start programs with `exec`.
 - `Dockerfile:N: COPY takes one source and one destination`, or `COPY with a flag`: more than one source, or `--chown`, `--from` and the like. Copy each source in a `COPY` of its own; a copy is owned by root.
+- `Dockerfile:N: invalid RUN: …` for an unsupported mount or an invalid secret mount. Give each `--mount=type=secret` an `id` and follow the mounts with a command.
 - `Dockerfile:N: ENV with a bare word …`: `ENV key value`, the old form. Write `ENV key=value`.
 - `Dockerfile:N: a second FROM …`, or `a named stage …`: a multi-stage Dockerfile. Use one stage, with one `FROM` and no `AS`.
 

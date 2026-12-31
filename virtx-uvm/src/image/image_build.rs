@@ -189,6 +189,7 @@ async fn step_further(
                 };
                 files.insert(mount.path(), value.clone());
             }
+            report("output withheld: this step mounts a secret".into());
             command
         }
     };

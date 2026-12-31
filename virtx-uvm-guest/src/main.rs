@@ -1370,8 +1370,17 @@ fn mount_secret(path: &Path, value: &str, parents: &mut Vec<PathBuf>) -> io::Res
     let mut dir = PathBuf::from("/");
     for part in path.parent().unwrap().components().skip(1) {
         dir.push(part);
-        match fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.is_dir() => {}
+        match fs::metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {
+                // Follow image links such as /var/run, keeping system mounts off limits.
+                let resolved = fs::canonicalize(&dir)?;
+                if ["/dev", "/sys", "/proc"]
+                    .iter()
+                    .any(|root| resolved.starts_with(root))
+                {
+                    return Err(io::Error::other("invalid secret target"));
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 fs::create_dir(&dir)?;
                 parents.push(dir.clone());

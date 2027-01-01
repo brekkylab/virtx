@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, bail, ensure};
 
-use crate::{cargo, guest_target, place, place_dir, root_path, target_path};
+use crate::{Options, cargo, guest_target, place, place_dir, root_path, target_path};
 
 /// Each program's package in `virtx-abins/`, and the name it has in the guest.
 const ABINS: &[(&str, &str)] = &[
@@ -22,21 +22,25 @@ const ABINS: &[(&str, &str)] = &[
     ("virtx-exec-browser", "browser"),
 ];
 
-/// Build the `/abin` programs for the guest, in the debug or release profile, and place them,
-/// their `SKILL.md` and what each installs in `out`.
-pub(crate) fn build(debug: bool, out: &Path) -> anyhow::Result<()> {
-    let root = root_path();
-    let target = cross_ready()?;
-
-    let crate_dir = root.join("virtx-abins");
-    let mut cargo = cross_cargo(&crate_dir);
-    cargo.args(["build", "--target", target]);
-    if !debug {
+fn build_command(options: &Options, crate_dir: &Path, target: &str) -> Command {
+    let mut cargo = cross_cargo(crate_dir, "build", options.locked);
+    cargo.args(["--target", target]);
+    if !options.debug {
         cargo.arg("--release");
     }
     for (package, _) in ABINS {
         cargo.args(["-p", package]);
     }
+    cargo
+}
+
+/// Build the guest programs and place them, their skills and what they install in `abin/`
+/// beside the servers.
+pub(crate) fn build(options: &Options) -> anyhow::Result<()> {
+    let target = cross_ready()?;
+    let crate_dir = root_path().join("virtx-abins");
+    let out = options.out().join("abin");
+    let mut cargo = build_command(options, &crate_dir, target);
     // The messages, for where each package's build script wrote: what one puts in
     // `OUT_DIR/install` is what its program installs beside itself. Diagnostics and build
     // scripts' output still reach the terminal, on stderr.
@@ -51,8 +55,8 @@ pub(crate) fn build(debug: bool, out: &Path) -> anyhow::Result<()> {
 
     // A message names its package by id, whose spelling is cargo's own: the workspace's
     // metadata says which id is which package.
-    let metadata = cross_cargo(&crate_dir)
-        .args(["metadata", "--format-version", "1", "--no-deps"])
+    let metadata = cross_cargo(&crate_dir, "metadata", options.locked)
+        .args(["--format-version", "1", "--no-deps"])
         .stderr(Stdio::inherit())
         .output()
         .context("running cargo metadata for abin")?;
@@ -80,8 +84,8 @@ pub(crate) fn build(debug: bool, out: &Path) -> anyhow::Result<()> {
         }
     }
 
-    let profile = if debug { "debug" } else { "release" };
-    fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+    let profile = options.profile();
+    fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
     let built = target_path().join(format!("{target}/{profile}"));
     for (package, program) in ABINS {
         place(&built.join(program), &out.join(program))?;
@@ -160,24 +164,32 @@ fn cross_ready() -> anyhow::Result<&'static str> {
 /// The tests of `virtx-abins/`, for the guest's target in the release profile `build` compiles
 /// their dependencies in: run on a Linux host, whose kernel runs the static musl binaries, and
 /// compiled alone on any other.
-pub(crate) fn test() -> anyhow::Result<()> {
+pub(crate) fn test(locked: bool) -> anyhow::Result<()> {
     let target = cross_ready()?;
-    let linux = cfg!(target_os = "linux");
-    let mut cargo = cross_cargo(&root_path().join("virtx-abins"));
-    cargo.args(["test", "--release", "--target", target]);
-    if !linux {
-        cargo.arg("--no-run");
-    }
+    let mut cargo = test_command(target, locked);
     let status = cargo.status().context("running cargo test for abin")?;
     ensure!(status.success(), "the tests of abin failed");
-    if !linux {
+    if !cfg!(target_os = "linux") {
         eprintln!("xtask: compiled the tests of abin, which run on a Linux host");
     }
     Ok(())
 }
 
-fn cross_cargo(crate_dir: &Path) -> Command {
+fn test_command(target: &str, locked: bool) -> Command {
+    let mut cargo = cross_cargo(&root_path().join("virtx-abins"), "test", locked);
+    cargo.args(["--release", "--target", target]);
+    if !cfg!(target_os = "linux") {
+        cargo.arg("--no-run");
+    }
+    cargo
+}
+
+fn cross_cargo(crate_dir: &Path, task: &str, locked: bool) -> Command {
     let mut cargo = cargo();
+    cargo.arg(task);
+    if locked {
+        cargo.arg("--locked");
+    }
     cargo
         .current_dir(crate_dir)
         .env("CARGO_TARGET_DIR", target_path())
@@ -187,4 +199,37 @@ fn cross_cargo(crate_dir: &Path) -> Command {
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER");
     cargo
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abin_tests_are_locked_only_when_asked() {
+        for locked in [false, true] {
+            let test = test_command("aarch64-unknown-linux-musl", locked);
+            assert_eq!(test.get_args().next().unwrap(), "test");
+            assert_eq!(test.get_args().any(|arg| arg == "--locked"), locked);
+        }
+    }
+
+    #[test]
+    fn abin_builds_locked_only_when_asked() {
+        let dir = Path::new("virtx-abins");
+        let target = "x86_64-unknown-linux-musl";
+        for (args, locked) in [
+            (&["abin"][..], false),
+            (&["abin", "--locked"][..], true),
+            (&["abin", "--debug", "--locked"][..], true),
+        ] {
+            let options = crate::parse(args.iter().map(Into::into)).unwrap();
+            let build = build_command(&options, dir, target);
+            let args = build.get_args().collect::<Vec<_>>();
+            assert_eq!(args[0], "build");
+            assert_eq!(args.contains(&"--locked".as_ref()), locked);
+            assert_eq!(args.contains(&"--release".as_ref()), !options.debug);
+            assert!(args.windows(2).any(|pair| pair == ["--target", target]));
+        }
+    }
 }

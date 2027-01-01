@@ -208,8 +208,37 @@ struct Failure {
     code: Option<String>,
     #[serde(default)]
     written: Option<u64>,
+    reason: Option<Box<str>>,
+    retry_after: Option<u64>,
     #[serde(default)]
     body: Option<String>,
+}
+
+fn failure(bytes: &[u8]) -> Error {
+    match serde_json::from_slice::<Failure>(bytes) {
+        Ok(Failure {
+            message,
+            status: Some(status),
+            body,
+            code,
+            written,
+            reason,
+            retry_after,
+            ..
+        }) => Error::Status {
+            status,
+            code,
+            message,
+            written,
+            reason,
+            retry_after,
+            body,
+        },
+        Ok(Failure {
+            message, source, ..
+        }) => Error::Call(source, message),
+        Err(e) => Error::Json(e.to_string()),
+    }
 }
 
 /// What the library wrote for `status`, read with `decode` or as an error, and freed.
@@ -229,29 +258,27 @@ unsafe fn take_with<T>(
         let bytes = unsafe { slice::from_raw_parts(out.data, out.len) };
         match status {
             VIRTX_OK => decode(bytes),
-            VIRTX_ERROR => Err(match serde_json::from_slice::<Failure>(bytes) {
-                Ok(Failure {
-                    message,
-                    status: Some(status),
-                    body,
-                    code,
-                    written,
-                    ..
-                }) => Error::Status {
-                    status,
-                    code,
-                    message,
-                    written,
-                    body,
-                },
-                Ok(Failure {
-                    message, source, ..
-                }) => Error::Call(source, message),
-                Err(e) => Error::Json(e.to_string()),
-            }),
+            VIRTX_ERROR => Err(failure(bytes)),
             other => Err(Error::Library(format!("unknown status {other}"))),
         }
     };
     unsafe { (api.virtx_bytes_free)(out) };
     read
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_quota_can_name_its_limit_and_how_long_to_wait() {
+        let error = failure(br#"{"source":"server","status":429,"message":"denied","code":"quota","reason":"requests","retry_after":0}"#);
+        assert_eq!(error.reason(), Some("requests"));
+        assert_eq!(error.retry_after(), Some(0));
+
+        let old = failure(br#"{"source":"server","status":429,"message":"denied"}"#);
+        assert_eq!(old.status(), Some(429));
+        assert_eq!(old.reason(), None);
+        assert_eq!(old.retry_after(), None);
+    }
 }

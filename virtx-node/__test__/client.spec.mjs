@@ -11,6 +11,18 @@ import { ALPINE, alpine, fixture, unique } from './fixture.mjs'
 
 const { Client, PortForwarder, VirtxError } = virtx
 
+test('a quota names its limit and how long to wait', () => {
+  const failure = { source: 'server', status: 429, code: 'quota', message: 'denied' }
+  const error = VirtxError._fromFailure({ ...failure, reason: 'requests', retry_after: 0 })
+  assert.equal(error.reason, 'requests')
+  assert.equal(error.retryAfter, 0)
+  const other = VirtxError._fromFailure(failure)
+  assert.equal(other.reason, null)
+  assert.equal(other.retryAfter, null)
+  const large = { ...failure, retry_after: Number.MAX_SAFE_INTEGER + 1 }
+  assert.equal(VirtxError._fromFailure(large).retryAfter, null)
+})
+
 test('a second library is refused', () => {
   assert.throws(() => virtx.load('/nonexistent/libvirtx_core'), /is open already/)
   assert.notEqual(virtx.libraryPath(), null)

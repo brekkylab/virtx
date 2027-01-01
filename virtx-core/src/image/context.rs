@@ -92,7 +92,7 @@ pub(crate) async fn upload(
             }
         }
         if !response.status().is_success() {
-            return Err(http_over_x::refused(response).await.into());
+            return Err(Error::refused(response).await);
         }
         *step = Step::Uploaded {
             copy: CopyContent {

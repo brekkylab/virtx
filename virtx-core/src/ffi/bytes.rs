@@ -104,7 +104,10 @@ mod tests {
                 "code": "not_found",
             })
         );
-        let cut = Members { written: Some(5) };
+        let cut = Members {
+            written: Some(5),
+            ..Default::default()
+        };
         assert_eq!(
             written(Error::Status(409, "ended: cut".into(), cut)),
             json!({
@@ -117,6 +120,7 @@ mod tests {
         );
         assert_eq!(
             written(Error::Refusal {
+                retry_after: None,
                 status: 503,
                 description: "not the server's answer (text/html, 51 bytes)".into(),
                 body: Some("<html>503</html>".into()),

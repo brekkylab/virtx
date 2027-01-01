@@ -23,18 +23,14 @@ fn job(id: &str, job: &str) -> String {
 
 /// Every sandbox the server holds.
 pub(crate) async fn list(client: &Client) -> Result<Vec<Sandbox>, Error> {
-    Ok(client.wire().get("/sandboxes/", client.headers()).await?)
+    client.get("/sandboxes/").await
 }
 
 /// The sandbox named `name`, if one is: of what the server answers, the one named so. Two named
 /// so is an answer this cannot read, since a name is one sandbox's.
 pub(crate) async fn find(client: &Client, name: &str) -> Result<Option<Sandbox>, Error> {
     let found: Vec<Sandbox> = client
-        .wire()
-        .get(
-            &format!("/sandboxes/?name={}", segment(name)),
-            client.headers(),
-        )
+        .get(&format!("/sandboxes/?name={}", segment(name)))
         .await?;
     let mut named = found
         .into_iter()
@@ -52,15 +48,12 @@ pub(crate) async fn find(client: &Client, name: &str) -> Result<Option<Sandbox>,
 
 /// Make a sandbox as `args` says.
 pub(crate) async fn create(client: &Client, args: &SandboxCreateArgs) -> Result<Sandbox, Error> {
-    Ok(client
-        .wire()
-        .post("/sandboxes/", client.headers(), args)
-        .await?)
+    client.json(http::Method::POST, "/sandboxes/", args).await
 }
 
 /// The sandbox `id`.
 pub(crate) async fn get(client: &Client, id: &str) -> Result<Sandbox, Error> {
-    Ok(client.wire().get(&sandbox(id), client.headers()).await?)
+    client.get(&sandbox(id)).await
 }
 
 /// Resize the sandbox `id` as `args` says, answered as it is to be. A server before `state`
@@ -71,10 +64,7 @@ pub(crate) async fn resize(
     id: &str,
     args: &SandboxResizeArgs,
 ) -> Result<Sandbox, Error> {
-    let resized: serde_json::Value = client
-        .wire()
-        .patch(&sandbox(id), client.headers(), args)
-        .await?;
+    let resized: serde_json::Value = client.json(http::Method::PATCH, &sandbox(id), args).await?;
     if resized.get("id").is_some() {
         return serde_json::from_value(resized).map_err(|e| Error::Client(e.to_string()));
     }
@@ -95,15 +85,14 @@ pub(crate) async fn resize(
 /// Stop the sandbox `id`, end its jobs, and forget it, with everything it wrote outside
 /// its named volumes.
 pub(crate) async fn remove(client: &Client, id: &str) -> Result<(), Error> {
-    Ok(client.wire().delete(&sandbox(id), client.headers()).await?)
+    client
+        .empty(http::Method::DELETE, &sandbox(id), None::<&()>)
+        .await
 }
 
 /// Every job in the sandbox `id`.
 pub(crate) async fn list_job(client: &Client, id: &str) -> Result<Vec<SandboxJob>, Error> {
-    Ok(client
-        .wire()
-        .get(&format!("{}/jobs/", sandbox(id)), client.headers())
-        .await?)
+    client.get(&format!("{}/jobs/", sandbox(id))).await
 }
 
 /// Start a process in the sandbox `id`, as `args` says.
@@ -112,14 +101,13 @@ pub(crate) async fn exec(
     id: &str,
     args: &SandboxExecArgs,
 ) -> Result<SandboxJob, Error> {
-    Ok(client
-        .wire()
-        .post(
+    client
+        .json(
+            http::Method::POST,
             &format!("{}/jobs/exec/", sandbox(id)),
-            client.headers(),
             args,
         )
-        .await?)
+        .await
 }
 
 /// Start a process in the sandbox `id`, as `args` says, and read its log: its job, then each
@@ -141,7 +129,7 @@ pub(crate) fn exec_log<'a>(
             .map_err(|e| Error::Client(format!("not a request: {e}")))?;
         let response = client.send(request).await?;
         if !response.status().is_success() {
-            Err::<(), _>(http_over_x::refused(response).await)?;
+            Err::<(), _>(Error::refused(response).await)?;
             return;
         }
         let with_log = response
@@ -185,7 +173,7 @@ pub(crate) fn exec_log<'a>(
                 let location = location.ok_or_else(|| {
                     Error::Transport(format!("{path} broke off before its job, and named no `Location`"))
                 })?;
-                client.wire().get(&location, client.headers()).await?
+                client.get(&location).await?
             }
         };
         let job_id = job.id.clone();
@@ -217,18 +205,14 @@ pub(crate) fn exec_log<'a>(
 
 /// The job `job` in the sandbox `id`.
 pub(crate) async fn get_job(client: &Client, id: &str, job: &str) -> Result<SandboxJob, Error> {
-    Ok(client
-        .wire()
-        .get(&self::job(id, job), client.headers())
-        .await?)
+    client.get(&self::job(id, job)).await
 }
 
 /// Cancel the job `job` in the sandbox `id` if it runs, killing its process, and forget it.
 pub(crate) async fn remove_job(client: &Client, id: &str, job: &str) -> Result<(), Error> {
-    Ok(client
-        .wire()
-        .delete(&self::job(id, job), client.headers())
-        .await?)
+    client
+        .empty(http::Method::DELETE, &self::job(id, job), None::<&()>)
+        .await
 }
 
 /// Send `args`'s signal to the process of the job `job` in the sandbox `id`.
@@ -238,14 +222,13 @@ pub(crate) async fn signal_job(
     job: &str,
     args: &SandboxSignalArgs,
 ) -> Result<(), Error> {
-    Ok(client
-        .wire()
-        .post_empty(
+    client
+        .empty(
+            http::Method::POST,
             &format!("{}/signal", self::job(id, job)),
-            client.headers(),
-            args,
+            Some(args),
         )
-        .await?)
+        .await
 }
 
 /// Write `args` to the stdin of the process of the job `job` in the sandbox `id`. Answers once
@@ -256,14 +239,13 @@ pub(crate) async fn write_job_stdin(
     job: &str,
     args: &SandboxStdinArgs,
 ) -> Result<(), Error> {
-    Ok(client
-        .wire()
-        .post_empty(
+    client
+        .empty(
+            http::Method::POST,
             &format!("{}/stdin", self::job(id, job)),
-            client.headers(),
-            args,
+            Some(args),
         )
-        .await?)
+        .await
 }
 
 /// The log of the job `job` in the sandbox `id`, after its `after`th entry if given, until its

@@ -28,6 +28,10 @@ export class VirtxError extends Error {
    * it: that `409`, `ended`, alone has it.
    */
   written: number | null
+  /** The server's reason for this code, such as the quota that was exceeded. */
+  reason: string | null
+  /** Seconds the final response asks the caller to wait before retrying. */
+  retryAfter: number | null
 
   /** Make the error `index.js` raises; every argument but `message` defaults as there. */
   constructor(
@@ -37,6 +41,8 @@ export class VirtxError extends Error {
     source?: 'server' | 'job' | 'transport' | 'client',
     code?: string | null,
     written?: number | null,
+    reason?: string | null,
+    retryAfter?: number | null,
   )
 }
 

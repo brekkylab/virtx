@@ -44,7 +44,16 @@ const PLATFORM_PACKAGE = {
 }[`${process.platform}-${process.arch}`]
 
 class VirtxError extends Error {
-  constructor(message, status = null, body = null, source = 'client', code = null, written = null) {
+  constructor(
+    message,
+    status = null,
+    body = null,
+    source = 'client',
+    code = null,
+    written = null,
+    reason = null,
+    retryAfter = null,
+  ) {
     super(message)
     this.name = 'VirtxError'
     // Where it failed: `server`, `job`, `transport` or `client`.
@@ -59,6 +68,22 @@ class VirtxError extends Error {
     // How many bytes of a write to a job's stdin went in before its process closed the stdin
     // under it: that `409`, `ended`, alone has it.
     this.written = written
+    this.reason = reason
+    this.retryAfter = retryAfter
+  }
+
+  static _fromFailure(failure) {
+    const delay = failure.retry_after
+    return new VirtxError(
+      failure.message,
+      failure.status,
+      failure.body,
+      failure.source,
+      failure.code,
+      failure.written,
+      failure.reason,
+      Number.isSafeInteger(delay) && delay >= 0 ? delay : null,
+    )
   }
 }
 
@@ -217,15 +242,7 @@ class Library {
     if (status === OK) return raw ? data : JSON.parse(data.toString('utf8'))
     if (status === ERROR) {
       if (!data.length) throw new VirtxError('the call failed')
-      const failure = JSON.parse(data.toString('utf8'))
-      throw new VirtxError(
-        failure.message,
-        failure.status ?? null,
-        failure.body ?? null,
-        failure.source,
-        failure.code ?? null,
-        failure.written ?? null,
-      )
+      throw VirtxError._fromFailure(JSON.parse(data.toString('utf8')))
     }
     throw new VirtxError(`unknown status ${status}`)
   }

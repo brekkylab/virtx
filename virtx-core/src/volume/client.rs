@@ -11,7 +11,7 @@ fn volume(name: &str) -> String {
 
 /// Every volume the server holds.
 pub(crate) async fn list(client: &Client) -> Result<Vec<VolumeListOutputItem>, Error> {
-    Ok(client.wire().get("/volumes/", client.headers()).await?)
+    client.get("/volumes/").await
 }
 
 /// Keep a new, empty volume as `args` says.
@@ -19,31 +19,24 @@ pub(crate) async fn create(
     client: &Client,
     args: &VolumeCreateArgs,
 ) -> Result<VolumeListOutputItem, Error> {
-    Ok(client
-        .wire()
-        .post("/volumes/", client.headers(), args)
-        .await?)
+    client.json(http::Method::POST, "/volumes/", args).await
 }
 
 /// The volume `name`.
 pub(crate) async fn get(client: &Client, name: &str) -> Result<VolumeListOutputItem, Error> {
-    Ok(client.wire().get(&volume(name), client.headers()).await?)
+    client.get(&volume(name)).await
 }
 
 /// Delete the volume `name` and everything in it.
 pub(crate) async fn remove(client: &Client, name: &str) -> Result<(), Error> {
-    Ok(client
-        .wire()
-        .delete(&volume(name), client.headers())
-        .await?)
+    client
+        .empty(http::Method::DELETE, &volume(name), None::<&()>)
+        .await
 }
 
 /// The sources in the volume `name`, without their credentials.
 pub(crate) async fn list_source(client: &Client, name: &str) -> Result<Vec<VolumeSource>, Error> {
-    Ok(client
-        .wire()
-        .get(&format!("{}/sources/", volume(name)), client.headers())
-        .await?)
+    client.get(&format!("{}/sources/", volume(name))).await
 }
 
 /// Add `args`'s source at `path` in the volume `name`, a directory the source creates.
@@ -54,7 +47,7 @@ pub(crate) async fn create_source(
     args: &VolumeSourceCreateArgs,
 ) -> Result<VolumeSource, Error> {
     let path = format!("{}/sources/{}", volume(name), source_path(path)?);
-    Ok(client.wire().put(&path, client.headers(), args).await?)
+    client.json(http::Method::PUT, &path, args).await
 }
 
 /// `path`, a source's in a volume, [as it is sent](segments): refused unsent where it resolves to
@@ -71,7 +64,7 @@ fn source_path(path: &str) -> Result<String, Error> {
 /// Take away the source at `path` in the volume `name`, leaving what it reaches as it is.
 pub(crate) async fn remove_source(client: &Client, name: &str, path: &str) -> Result<(), Error> {
     let path = format!("{}/sources/{}", volume(name), source_path(path)?);
-    Ok(client.wire().delete(&path, client.headers()).await?)
+    client.empty(http::Method::DELETE, &path, None::<&()>).await
 }
 
 #[cfg(test)]

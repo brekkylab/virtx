@@ -148,11 +148,16 @@ impl Provider {
         }
     }
 
-    /// End the session `refresh` is of, where the provider takes that.
-    pub fn revoke(&self, refresh: &str) {
-        if let Some(url) = &self.endpoints.revocation_endpoint {
-            let _ = self.post(url, &[("token", refresh)]);
+    /// End the session `refresh` is of; `false` where the provider has no way to.
+    pub fn revoke(&self, refresh: &str) -> anyhow::Result<bool> {
+        let Some(url) = &self.endpoints.revocation_endpoint else {
+            return Ok(false);
+        };
+        let answer = self.post(url, &[("token", refresh)])?;
+        if !answer.status().is_success() {
+            bail!("{url} answered {}", answer.status());
         }
+        Ok(true)
     }
 }
 

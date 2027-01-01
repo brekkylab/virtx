@@ -159,13 +159,38 @@ impl From<http_over_x::Error> for Error {
                 status,
                 description,
                 body,
-            } => Error::Refusal {
-                status,
-                description,
-                body,
+            } => match body.as_deref().and_then(registry_errors) {
+                Some(why) => Error::Status(status, why, Members::default()),
+                None => Error::Refusal {
+                    status,
+                    description,
+                    body,
+                },
             },
         }
     }
+}
+
+/// The codes and messages of `body`, a registry's `{"errors": [{"code", "message"}]}`, as
+/// `CODE message`, joined by `; `: none for a body in any other shape, or with no errors.
+#[cfg(feature = "client")]
+fn registry_errors(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Errors {
+        errors: Vec<ErrorItem>,
+    }
+    #[derive(Deserialize)]
+    struct ErrorItem {
+        code: String,
+        #[serde(default)]
+        message: String,
+    }
+    let Errors { errors } = serde_json::from_str(body).ok()?;
+    let errors: Vec<_> = errors
+        .iter()
+        .map(|e| format!("{} {}", e.code, e.message).trim().to_owned())
+        .collect();
+    (!errors.is_empty()).then(|| errors.join("; "))
 }
 
 /// Why a call by name failed, as a package reads it, through the C ABI or not: `{"message": "...", "source": "server"}`, `source` where
@@ -296,6 +321,41 @@ mod tests {
             None
         );
         assert_eq!(Error::Transport("refused: x".into()).code(), None);
+    }
+
+    #[test]
+    fn a_registry_s_refusal_reads_as_its_codes_and_messages() {
+        let refusal = |body: &str| {
+            Error::from(http_over_x::Error::Refusal {
+                status: 401,
+                description: "not the server's answer (application/json, 61 bytes)".into(),
+                body: Some(body.into()),
+            })
+        };
+        let refused = refusal(r#"{"errors":[{"code":"UNAUTHORIZED","message":"Unauthorized"}]}"#);
+        assert!(
+            matches!(&refused, Error::Status(401, why, _) if why == "UNAUTHORIZED Unauthorized"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            "the server answered 401 Unauthorized: UNAUTHORIZED Unauthorized"
+        );
+        assert_eq!(refused.code(), None);
+        let two =
+            refusal(r#"{"errors":[{"code":"DENIED","message":"no"},{"code":"NAME_UNKNOWN"}]}"#);
+        assert_eq!(
+            two.to_string(),
+            "the server answered 401 Unauthorized: DENIED no; NAME_UNKNOWN"
+        );
+        // No errors, or another shape: the refusal as the wire read it, its body kept.
+        for body in [r#"{"errors":[]}"#, r#"{"detail":"no"}"#, "<html></html>"] {
+            let refused = refusal(body);
+            assert!(
+                matches!(&refused, Error::Refusal { status: 401, body: Some(b), .. } if b == body),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]

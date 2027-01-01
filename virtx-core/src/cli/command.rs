@@ -171,17 +171,23 @@ pub(crate) async fn run(server: ServerArgs, command: ImageCommand) -> u8 {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    match execute(&server, command).await {
+    let token = server::token();
+    let tokenless = token.is_none() && server::host(&server).is_some();
+    match execute(&server, token, command).await {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("virtx: {}", report(&error));
+            eprintln!("virtx: {}", said(&error, tokenless));
             if error.is::<Interrupted>() { 130 } else { 1 }
         }
     }
 }
 
-async fn execute(server: &ServerArgs, command: ImageCommand) -> anyhow::Result<()> {
-    let client = server::connect(server).await?;
+async fn execute(
+    server: &ServerArgs,
+    token: Option<String>,
+    command: ImageCommand,
+) -> anyhow::Result<()> {
+    let client = server::connect(server, token).await?;
     let done = dispatch(&client, command).await;
     client.close().await;
     done
@@ -200,6 +206,21 @@ async fn dispatch(client: &Client, command: ImageCommand) -> anyhow::Result<()> 
         ImageCommand::Load(args) => load::load(client, args).await,
         ImageCommand::Prune(args) => prune::prune(client, args).await,
     }
+}
+
+/// What `error` says to a person: its [`report`], and, where the server refused a request for
+/// its credentials (`401` or `403`) and `tokenless`, a host reached without a token, where a
+/// token goes.
+fn said(error: &anyhow::Error, tokenless: bool) -> String {
+    let mut said = report(error);
+    let unauthorized = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<crate::Error>())
+        .any(|refused| matches!(refused.status(), Some(401 | 403)));
+    if tokenless && unauthorized {
+        said.push_str(&format!("; set {} to a token or an API key", server::TOKEN));
+    }
+    said
 }
 
 /// The error and its causes, as `cause: cause`, each cause its parent already spells skipped.
@@ -446,6 +467,83 @@ mod tests {
         let after = Cli::try_parse_from(["virtx", "images", "--server", "./s"]).unwrap();
         assert_eq!(before.server, after.server);
         assert_eq!(before.server.server.as_deref(), Some(Path::new("./s")));
+    }
+
+    #[tokio::test]
+    async fn a_host_refusing_a_request_without_a_token_says_where_one_goes() {
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        // The hosted registry's `401`, in its own shape, to every request.
+        let refuse = async || {
+            (
+                ::http::StatusCode::UNAUTHORIZED,
+                [("content-type", "application/json")],
+                r#"{"errors":[{"code":"UNAUTHORIZED","message":"Unauthorized"}]}"#,
+            )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let router = Router::new().fallback(refuse);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let server = ServerArgs {
+            host: Some(url),
+            project: None,
+            server: None,
+        };
+        let ls = || {
+            ImageCommand::Ls(LsArgs {
+                digests: false,
+                quiet: true,
+            })
+        };
+
+        let error = execute(&server, None, ls()).await.unwrap_err();
+        let message = said(&error, true);
+        assert!(
+            message.contains("401 Unauthorized")
+                && message.contains("UNAUTHORIZED Unauthorized")
+                && message.ends_with("; set VIRTX_TOKEN to a token or an API key"),
+            "{message}"
+        );
+
+        // A token went out, and was refused: the refusal alone.
+        let error = execute(&server, Some("vx_sk_x".into()), ls())
+            .await
+            .unwrap_err();
+        let message = said(&error, false);
+        assert!(message.contains("UNAUTHORIZED Unauthorized"), "{message}");
+        assert!(!message.contains("VIRTX_TOKEN"), "{message}");
+    }
+
+    #[test]
+    fn only_a_refusal_of_credentials_without_a_token_says_where_one_goes() {
+        const HINT: &str = "; set VIRTX_TOKEN to a token or an API key";
+        let refusal = |status| {
+            anyhow::Error::new(crate::Error::Refusal {
+                status,
+                description: "not the server's answer (text/html, 9 bytes)".into(),
+                body: Some("<p>no</p>".into()),
+            })
+            .context("listing")
+        };
+        assert_eq!(
+            said(&refusal(401), true),
+            format!(
+                "listing: the server answered 401 Unauthorized; \
+                 not the server's answer (text/html, 9 bytes){HINT}"
+            )
+        );
+        let forbidden = anyhow::Error::new(crate::Error::Status(
+            403,
+            "forbidden: not yours".into(),
+            crate::Members::default(),
+        ));
+        assert!(said(&forbidden, true).ends_with(HINT));
+        assert!(!said(&refusal(401), false).contains("VIRTX_TOKEN"));
+        assert!(!said(&refusal(404), true).contains("VIRTX_TOKEN"));
+        let gone = anyhow::Error::new(crate::Error::Transport("connection reset".into()));
+        assert_eq!(said(&gone, true), "connection reset");
     }
 
     #[test]

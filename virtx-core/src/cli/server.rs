@@ -11,7 +11,7 @@ use crate::{Auth, Client, PROJECT_HEADER, ensure_virtx};
 
 /// The bearer token the server reached over HTTP wants, taken from the environment alone so it
 /// is never on a command line.
-const TOKEN: &str = "VIRTX_TOKEN";
+pub(crate) const TOKEN: &str = "VIRTX_TOKEN";
 
 /// The server's base URL when neither `--host` nor `--server` is given.
 const HOST: &str = "VIRTX_HOST";
@@ -56,13 +56,19 @@ pub(crate) fn project(args: &ServerArgs) -> Option<String> {
         .or_else(|| std::env::var(PROJECT).ok().filter(|name| !name.is_empty()))
 }
 
-/// A client of the server `args` names, in the project they name.
-pub(crate) async fn connect(args: &ServerArgs) -> anyhow::Result<Client> {
+/// The bearer token for a host, if `$VIRTX_TOKEN` holds one.
+pub(crate) fn token() -> Option<String> {
+    std::env::var(TOKEN).ok().filter(|token| !token.is_empty())
+}
+
+/// A client of the server `args` names, in the project they name, sending a host `token` as its
+/// bearer token.
+pub(crate) async fn connect(args: &ServerArgs, token: Option<String>) -> anyhow::Result<Client> {
     let client = match host(args) {
         Some(url) => {
-            let auth = match std::env::var(TOKEN) {
-                Ok(token) if !token.is_empty() => Auth::Bearer { token },
-                _ => Auth::None,
+            let auth = match token {
+                Some(token) => Auth::Bearer { token },
+                None => Auth::None,
             };
             Client::connect(&url, auth).with_context(|| format!("reaching {url}"))?
         }
@@ -116,7 +122,7 @@ mod tests {
             project: Some("demo".into()),
             server: None,
         };
-        let client = connect(&args).await.unwrap();
+        let client = connect(&args, None).await.unwrap();
         let sent = client
             .wire()
             .get::<String>("/project", client.headers())
@@ -127,7 +133,7 @@ mod tests {
             project: Some("a\nb".into()),
             ..args
         };
-        let error = connect(&args).await.err().unwrap();
+        let error = connect(&args, None).await.err().unwrap();
         assert!(
             format!("{error:#}").contains(r#"the project "a\nb" cannot be sent"#),
             "{error:#}"
@@ -141,7 +147,7 @@ mod tests {
             project: None,
             server: Some("/nonexistent/virtx-stdio".into()),
         };
-        let error = connect(&args).await.err().unwrap();
+        let error = connect(&args, None).await.err().unwrap();
         assert!(
             format!("{error:#}").contains("/nonexistent/virtx-stdio: no such program"),
             "{error:#}"

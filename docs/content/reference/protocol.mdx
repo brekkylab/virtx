@@ -292,7 +292,7 @@ Its files are reached at [`/volumes/{name}/files/`](#files). After a `PUT` there
 | `DELETE /volumes/{name}` | | `204` |
 
 Without `name` the server picks one, and a name in use is refused with `409`, `exists`.
-`size` is the bytes the volume's files take on the server.
+`size` is the bytes the volume's files take on the server. On a server that keeps its volumes in other storage, `size` is current while a sandbox mounts the volume for writing or a file is being written to it. Otherwise it is the size that storage last recorded, which can be behind.
 `DELETE` deletes everything in it, and refuses a volume a sandbox mounts with `409`, `in_use`, from the sandbox's `POST` until its `DELETE`.
 
 #### Sources

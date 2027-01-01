@@ -1541,16 +1541,59 @@ fn volume(volume: &Volume) -> VolumeListOutputItem {
     }
 }
 
-/// The volumes kept beyond this machine, where the home's backend lists them.
-async fn kept_volumes(home: &Home) -> Result<Option<Vec<VolumeListOutputItem>>, Refused> {
-    match home.backing.get() {
-        Some(backend) => backend.volumes().await.map_err(storage_failed),
-        None => Ok(None),
+/// The backend owns the listing. Only a volume held for writing here has
+/// fresher files than the copy it keeps. Never fetch a volume to measure it.
+async fn kept_volumes(
+    home: &Home,
+    name: Option<&str>,
+) -> Result<Option<Vec<VolumeListOutputItem>>, Refused> {
+    let Some(backend) = home.backing.get() else {
+        return Ok(None);
+    };
+    let mut writing = home.backing.writing_volumes();
+    if let Some(name) = name {
+        writing.retain(|v| v == name);
     }
+    if writing.is_empty() {
+        return backend.volumes().await.map_err(storage_failed);
+    }
+    // Measure first. If the last writer lets go during the walk, the listing
+    // we ask for afterwards includes the backend's put-back.
+    let volumes = home.volumes.clone();
+    let mut sizes = tokio::task::spawn_blocking(move || {
+        writing
+            .into_iter()
+            .map(|name| {
+                let size = volumes
+                    .open(&name)
+                    .and_then(|volume| volume.measured_size());
+                (name, size)
+            })
+            .collect::<HashMap<_, _>>()
+    })
+    .await?;
+    let active: HashSet<_> = home.backing.writing_volumes().into_iter().collect();
+    let Some(mut listed) = backend.volumes().await.map_err(storage_failed)? else {
+        return Ok(None);
+    };
+    for item in &mut listed {
+        if active.contains(&item.name)
+            && let Some(size) = sizes.remove(&item.name)
+        {
+            match size {
+                Ok(size) => item.size = size,
+                // One volume that cannot be measured must not hide the others.
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "measuring volume {}: {e}", item.name);
+                }
+            }
+        }
+    }
+    Ok(Some(listed))
 }
 
 async fn volume_list(Extension(home): Extension<Arc<Home>>) -> Answer {
-    if let Some(kept) = kept_volumes(&home).await? {
+    if let Some(kept) = kept_volumes(&home, None).await? {
         return Ok(json(&kept));
     }
     let mut listed = Vec::new();
@@ -1584,7 +1627,7 @@ async fn volume_get(
     Extension(home): Extension<Arc<Home>>,
     Segments(name): Segments<String>,
 ) -> Answer {
-    if let Some(kept) = kept_volumes(&home).await? {
+    if let Some(kept) = kept_volumes(&home, Some(&name)).await? {
         let found = kept.into_iter().find(|volume| volume.name == name);
         return Ok(json(&found.ok_or(VolumeError::Unknown(name))?));
     }
@@ -1626,15 +1669,6 @@ async fn bring_up(home: &Home, name: &str) -> Result<(), Refused> {
     Ok(())
 }
 
-/// `name` held where it is kept beyond this machine, if it is, brought up to what is kept
-/// there, to be written here until what this answers drops.
-async fn take(home: &Home, name: &str) -> Result<Option<virtx_uvm::backend::Held>, Refused> {
-    match home.backing.get() {
-        Some(backend) => Ok(Some(backend.take(Stored::Volume(name)).await?)),
-        None => Ok(None),
-    }
-}
-
 async fn volume_source_list(
     Extension(home): Extension<Arc<Home>>,
     Segments(name): Segments<String>,
@@ -1659,7 +1693,7 @@ async fn volume_source_create(
 ) -> Answer {
     let args: VolumeSourceCreateArgs = body(&request)?;
     let source_type = args.source.source_type();
-    let _taken = take(&home, &name).await?;
+    let _taken = home.backing.take_volume(&name).await?;
     home.volumes
         .open(&name)?
         .add_source(path.clone(), args.source)?;
@@ -1671,7 +1705,7 @@ async fn volume_source_remove(
     Extension(home): Extension<Arc<Home>>,
     Segments((name, path)): Segments<(String, String)>,
 ) -> Answer {
-    let _taken = take(&home, &name).await?;
+    let _taken = home.backing.take_volume(&name).await?;
     home.volumes.open(&name)?.remove_source(&path)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

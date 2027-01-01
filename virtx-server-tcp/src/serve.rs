@@ -2577,6 +2577,7 @@ mod tests {
     /// `paused`, it is said once a permit of `resumed` is given, `tagging` set as it waits.
     struct Beyond {
         kept: VolumeStore,
+        release_on_list: Mutex<Option<Held>>,
         here: VolumeStore,
         images: ImageStore,
         held: Mutex<HashSet<String>>,
@@ -2687,6 +2688,7 @@ mod tests {
                     })
                     .collect();
                 listed.sort_by(|a, b| a.name.cmp(&b.name));
+                drop(self.release_on_list.lock().unwrap().take());
                 Ok(Some(listed))
             })
         }
@@ -2733,7 +2735,7 @@ mod tests {
     #[derive(Default)]
     struct BackedHomes {
         store: OnceLock<ProjectStore>,
-        made: Mutex<Vec<(Arc<Beyond>, PathBuf)>>,
+        made: Mutex<Vec<(Arc<Beyond>, PathBuf, virtx_uvm::backend::Backing)>>,
     }
 
     impl Homes for BackedHomes {
@@ -2746,6 +2748,7 @@ mod tests {
                 let home = Homes::make(store, id).await?.unwrap();
                 let beyond = Arc::new(Beyond {
                     kept: VolumeStore::new(home.root.join("beyond"))?,
+                    release_on_list: Mutex::default(),
                     here: home.volumes().clone(),
                     images: home.images().clone(),
                     held: Mutex::default(),
@@ -2757,7 +2760,11 @@ mod tests {
                     resumed: tokio::sync::Semaphore::new(0),
                 });
                 let root = home.root.clone();
-                self.made.lock().unwrap().push((Arc::clone(&beyond), root));
+                self.made.lock().unwrap().push((
+                    Arc::clone(&beyond),
+                    root,
+                    home.registry().backing().clone(),
+                ));
                 Ok(Some(home.backed_by(beyond)))
             })
         }
@@ -2801,7 +2808,7 @@ mod tests {
         .await;
         let client = served.connect();
         client.create_volume(Some("data")).await.unwrap();
-        let (beyond, root) = homes.made.lock().unwrap()[0].clone();
+        let (beyond, root, backing) = homes.made.lock().unwrap()[0].clone();
         assert!(beyond.kept.open("data").is_ok(), "made there too");
 
         let away = beyond.kept.create("away").unwrap().files();
@@ -2816,6 +2823,35 @@ mod tests {
         let got = client.get_volume("away").await.unwrap();
         assert_eq!((got.name.as_str(), got.size), ("away", 2));
         assert_eq!(self::status(client.get_volume("none").await), 404);
+
+        // The backend has no new size while a machine holds its volume.
+        let machine = backing.take_volume("data").await.unwrap().unwrap();
+        let request = backing.take_volume("data").await.unwrap().unwrap();
+        let file = beyond.here.open("data").unwrap().files().join("big");
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(12 << 20)
+            .unwrap();
+        assert_eq!(client.get_volume("data").await.unwrap().size, 12 << 20);
+        drop(request);
+        std::fs::write(&file, "changed").unwrap();
+        assert_eq!(client.get_volume("data").await.unwrap().size, 7);
+        let listed = client.list_volume().await.unwrap();
+        assert_eq!((listed[0].size, listed[1].size), (2, 7));
+        assert!(beyond.here.open("away").is_err());
+        // A tree too deep to measure leaves the backend's size, and the list still answers.
+        let deep = beyond.here.open("data").unwrap().files().join("d");
+        std::fs::create_dir_all(deep.join(vec!["d"; 128].join("/"))).unwrap();
+        let listed = client.list_volume().await.unwrap();
+        assert_eq!((listed[0].size, listed[1].size), (2, 12 << 20));
+        assert_eq!(client.get_volume("data").await.unwrap().size, 12 << 20);
+        std::fs::remove_dir_all(deep).unwrap();
+        // The last writer releases after the backend has read its older size.
+        *beyond.release_on_list.lock().unwrap() = Some(machine);
+        assert_eq!(client.get_volume("data").await.unwrap().size, 7);
+        assert!(backing.writing_volumes().is_empty());
+        std::fs::write(beyond.kept.open("data").unwrap().files().join("big"), "new").unwrap();
+        assert_eq!(client.get_volume("data").await.unwrap().size, 3);
 
         // Read, it is brought here; written, kept there once the write is done.
         let (status, read) = served

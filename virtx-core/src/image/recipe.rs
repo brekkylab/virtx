@@ -172,7 +172,9 @@ impl Recipe {
                     // An empty one would run `sh -c ""` and exit 0, a do-nothing step that
                     // usually means a broken edited continuation, worth reporting.
                     anyhow::ensure!(!rest.is_empty(), "Dockerfile:{line}: RUN names no command");
-                    steps.push(Step::Run(rest.to_string()));
+                    steps.push(
+                        run(rest).with_context(|| format!("Dockerfile:{line}: invalid RUN"))?,
+                    );
                 }
                 // One or more `ENV k=v` only. The legacy `ENV k v` is refused rather than
                 // guessed at: `ENV JAVA_OPTS -Dfoo=bar` has an `=` in it, but no pair.
@@ -302,6 +304,92 @@ fn some_base<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(base)
 }
 
+/// A file visible to just one RUN. Its contents travel separately from the recipe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretMount {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl SecretMount {
+    pub fn path(&self) -> String {
+        self.target
+            .clone()
+            .unwrap_or_else(|| format!("/run/secrets/{}", self.id))
+    }
+}
+
+fn run(mut command: &str) -> anyhow::Result<Step> {
+    let mut mounts = Vec::new();
+    while let Some(rest) = command.strip_prefix("--mount=") {
+        let (options, tail) = rest
+            .split_once(char::is_whitespace)
+            .context("missing command")?;
+        let (mut kind, mut id, mut target) = (None, None, None);
+        for option in options.split(',') {
+            let (key, value) = option.split_once('=').context("expected name=value")?;
+            let slot = match key {
+                "type" => &mut kind,
+                "id" => &mut id,
+                "target" | "dst" | "destination" => &mut target,
+                _ => anyhow::bail!("unknown mount option {key}"),
+            };
+            anyhow::ensure!(
+                slot.replace(value).is_none(),
+                "duplicate mount option {key}"
+            );
+        }
+        anyhow::ensure!(kind == Some("secret"), "expected type=secret");
+        mounts.push(SecretMount {
+            id: id.context("missing secret id")?.into(),
+            target: target.map(String::from),
+        });
+        command = tail.trim_start();
+    }
+    anyhow::ensure!(
+        !command.is_empty() && !command.starts_with("--mount"),
+        "expected a RUN command"
+    );
+    if mounts.is_empty() {
+        return Ok(Step::run(command));
+    }
+    check_mounts(&mounts)?;
+    Ok(Step::RunWithSecrets {
+        command: command.into(),
+        mounts,
+    })
+}
+
+pub(super) fn check_mounts(mounts: &[SecretMount]) -> anyhow::Result<()> {
+    anyhow::ensure!(!mounts.is_empty(), "RUN needs a secret mount");
+    let mut paths = std::collections::BTreeSet::new();
+    for mount in mounts {
+        let id = &mount.id;
+        anyhow::ensure!(
+            !matches!(id.as_str(), "" | "." | "..")
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+            "invalid secret id"
+        );
+        let path = mount.path();
+        anyhow::ensure!(
+            path.starts_with('/')
+                && !path.contains(['\0', ','])
+                && !path.contains(char::is_whitespace)
+                && path[1..]
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | ".."))
+                && !matches!(path.split('/').nth(1), Some("dev" | "sys" | "proc")),
+            "invalid secret target {path}"
+        );
+        anyhow::ensure!(paths.insert(path), "duplicate secret target");
+    }
+    Ok(())
+}
+
 /// One instruction of a build.
 ///
 /// The declared form, not the wire form (where `RUN` becomes an argv prefixed by the
@@ -315,6 +403,12 @@ fn some_base<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 pub enum Step {
     /// A command, run through `sh -c` with the environment accumulated so far.
     Run(String),
+
+    /// A distinct instruction so older servers cannot run it without its files.
+    RunWithSecrets {
+        command: String,
+        mounts: Vec<SecretMount>,
+    },
 
     /// A variable for every later [`Run`](Self::Run) and the built image's config.
     Env { key: String, value: String },
@@ -391,6 +485,16 @@ impl fmt::Display for Step {
     /// As the Dockerfile instruction, so build progress shows lines the caller recognises.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Step::RunWithSecrets { command, mounts } => {
+                write!(f, "RUN")?;
+                for mount in mounts {
+                    write!(f, " --mount=type=secret,id={}", mount.id)?;
+                    if let Some(target) = &mount.target {
+                        write!(f, ",target={target}")?;
+                    }
+                }
+                write!(f, " {command}")
+            }
             Step::Run(command) => write!(f, "RUN {command}"),
             Step::Env { key, value } => write!(f, "ENV {key}={value}"),
             Step::Workdir(dir) => write!(f, "WORKDIR {dir}"),
@@ -405,6 +509,32 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_run_names_its_secret_files_without_their_contents() {
+        let line = "RUN --mount=type=secret,id=npm --mount=type=secret,id=key,target=/key install";
+        let recipe = Recipe::from_dockerfile(format!("FROM alpine\n{line}")).unwrap();
+        assert_eq!(recipe.steps[0].to_string(), line);
+        assert_eq!(
+            serde_json::to_value(&recipe.steps[0]).unwrap(),
+            json!({"run_with_secrets": {"command":"install","mounts":[{"id":"npm"},{"id":"key","target":"/key"}]}})
+        );
+        for options in [
+            "type=cache,id=a",
+            "type=secret",
+            "type=secret,id=..",
+            "type=secret,id=a,id=b",
+            "type=secret,id=a,target=/one,destination=/two",
+            "type=secret,id=a,target=/../key",
+            "type=secret,id=a,target=relative",
+            "type=secret,id=a,target=/proc/self/fd/1",
+        ] {
+            assert!(
+                refused(&format!("FROM alpine\nRUN --mount={options} install"))
+                    .contains("Dockerfile:2")
+            );
+        }
+    }
 
     /// Why `content` is refused.
     fn refused(content: &str) -> String {

@@ -111,13 +111,16 @@ pub struct GuestNetwork {
 }
 
 /// What the host tells the machine's process.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CtrlReq {
     /// Run `cmd` in the guest, beside whatever else runs there. Answered with
     /// [`Started`](CtrlResp::Started) before the next `Exec` is, so the host that waits for
     /// it before sending another knows which it answers.
     Exec {
         cmd: Vec<String>,
+        /// Read-only files for one build machine, keyed by guest path.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        secrets: BTreeMap<String, String>,
         /// Its stdin a pipe, written with [`Stdin`](CtrlReq::Stdin): empty if not.
         #[serde(default)]
         stdin: bool,

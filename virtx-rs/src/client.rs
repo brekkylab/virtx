@@ -234,7 +234,18 @@ impl Client {
         recipe: Recipe,
         reference: impl Into<String>,
     ) -> StartedJob<ImageJob, ImageJobEntry> {
+        self.build_image_with_secrets(recipe, reference, Default::default())
+    }
+
+    /// Build with the contents of the recipe's secret mounts, keyed by id.
+    pub fn build_image_with_secrets(
+        &self,
+        recipe: Recipe,
+        reference: impl Into<String>,
+        secrets: std::collections::BTreeMap<String, String>,
+    ) -> StartedJob<ImageJob, ImageJobEntry> {
         let args = ImageBuildArgs {
+            secrets,
             recipe,
             reference: reference.into(),
         };

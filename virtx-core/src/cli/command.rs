@@ -318,6 +318,7 @@ mod tests {
                 "app"
             ]),
             ImageCommand::Build(BuildArgs {
+                secret: Vec::new(),
                 tag: "jq:1".into(),
                 file: Some("ci/Dockerfile".into()),
                 quiet: true,
@@ -327,6 +328,7 @@ mod tests {
         assert_eq!(
             parse(&["image", "build", "-t", "jq"]),
             ImageCommand::Build(BuildArgs {
+                secret: Vec::new(),
                 tag: "jq".into(),
                 file: None,
                 quiet: false,

@@ -532,6 +532,22 @@ mod tests {
         assert_eq!(labels["maintainer"], "virtx");
     }
 
+    #[tokio::test]
+    async fn a_missing_secret_refuses_the_whole_build_before_it_starts() {
+        let server = Server::spawn("build-secret").await;
+        let recipe = Recipe::from_dockerfile(
+            "FROM alpine\nRUN true\nRUN --mount=type=secret,id=npm install",
+        )
+        .unwrap();
+        let refused = server
+            .client
+            .build_image(recipe, "private:1")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), Some(400));
+        assert!(refused.to_string().contains("missing build secret npm"));
+    }
+
     /// A client uploads a COPY source and the server builds the image without a VM.
     #[tokio::test]
     async fn a_build_copies_a_file_uploaded_by_the_client() {
@@ -607,6 +623,7 @@ mod tests {
     async fn a_build_refuses_a_relative_source_sent_as_a_path() {
         let server = Server::spawn("build-relative").await;
         let args = virtx_core::ImageBuildArgs {
+            secrets: Default::default(),
             recipe: Recipe::new("scratch").step(Step::copy("tool", "/usr/bin/")),
             reference: "copied:2".to_owned(),
         };

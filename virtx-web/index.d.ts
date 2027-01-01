@@ -63,7 +63,13 @@ export type ImageName = ImageTag | ImageDigest
 /** A full `sha256:` or `sha512:` digest is a digest, any other string a tag. */
 export function imageName(image: string | ImageName): ImageName
 
-export type Step = { run: string } | { env: { key: string; value: string } } | { workdir: string }
+export type SecretMount = { id: string; target?: string }
+
+export type Step =
+  | { run_with_secrets: { command: string; mounts: SecretMount[] } }
+  | { run: string }
+  | { env: { key: string; value: string } }
+  | { workdir: string }
 
 /** A base and the steps over it. Each step returns the recipe, so they chain. */
 export class Recipe {
@@ -71,7 +77,7 @@ export class Recipe {
   base: string
   steps: Step[]
   /** A command, run through `sh -c` with every earlier `env`. */
-  run(command: string): this
+  run(command: string, mounts?: SecretMount[]): this
   /** A variable for every later `run` and the built image's config. */
   env(key: string, value: string): this
   /** Where later steps run, and the built image's working directory. */
@@ -733,6 +739,7 @@ export class Client {
   buildImage(
     recipe: Recipe | ReturnType<Recipe['toJSON']>,
     reference: string,
+    secrets?: Record<string, string>,
   ): StartedJob<ImageJob, ImageJobEntry>
   /** Start pulling `reference` from its registry, to point it at what it pulls; without `auth` the server pulls anonymously. */
   pullImage(reference: string, auth?: RegistryAuth): StartedJob<ImageJob, ImageJobEntry>

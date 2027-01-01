@@ -1378,6 +1378,19 @@ mod tests {
         keys.abort();
     }
 
+    #[tokio::test]
+    async fn a_missing_secret_refuses_the_whole_build_before_it_starts() {
+        let served = Served::spawn("build-secret").await;
+        let build = r#"{"reference":"private:1","secrets":{"other":"hidden"},"recipe":{"v":1,"base":"alpine",
+            "steps":[{"run":"true"},{"run_with_secrets":{"command":"install","mounts":[{"id":"npm"}]}}]}}"#;
+        let (status, body) = served
+            .send("POST", "images/jobs/build/", Some("demo"), build)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("missing build secret npm"));
+        assert!(!body.contains("hidden"));
+    }
+
     /// A legacy COPY naming a host path is refused before the build starts.
     #[tokio::test]
     async fn a_build_with_a_server_path_is_refused() {

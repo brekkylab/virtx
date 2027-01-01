@@ -4378,16 +4378,32 @@ async fn a_reopened_sandbox_skips_volumes_behind_a_new_symlink(home: Home) {
     close(sandbox).await;
 }
 
-async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home) {
+async fn a_source_added_while_parked_leaves_out_the_volume_at_its_path(home: Home) {
+    let mut data = home.volumes.create("data").unwrap();
+    let source = || virtx_core::RemoteSource::Notion {
+        api_key: "unused".into(),
+    };
+    data.add_source("notes".into(), source()).unwrap();
+    let args = small()
+        .volume(VolumeMount::new("/data").volume("data"))
+        .volume("/data/notes-old");
+    let sandbox = home.sandbox(&args, None).await;
+    sandbox.park().await.unwrap();
+    std::fs::remove_dir(data.files().join("notes-old")).unwrap();
+    data.add_source("notes-old".into(), source()).unwrap();
+    let (log, code) = run(&sandbox, &["dmesg"], None).await.unwrap();
+    assert_eq!(code, 0);
+    assert!(log.concat().contains("booting without it"), "{log:?}");
+    // It is back once the source is gone.
+    sandbox.park().await.unwrap();
+    data.remove_source("notes-old").unwrap();
+    let mounted = ["grep", " /data/notes-old ext4 ", "/proc/mounts"];
+    assert_eq!(run(&sandbox, &mounted, None).await.unwrap().1, 0);
+    close(sandbox).await;
+}
+
+async fn a_volume_or_its_source_cannot_follow_a_symlink(home: Home) {
     home.volumes.create("data").unwrap();
-    let mut kept = home.volumes.create("kept").unwrap();
-    kept.add_source(
-        "notes".into(),
-        virtx_core::RemoteSource::Notion {
-            api_key: "unused".into(),
-        },
-    )
-    .unwrap();
     #[cfg(unix)]
     {
         let outer = home.volumes.create("outer").unwrap();
@@ -4403,12 +4419,9 @@ async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home)
         std::os::unix::fs::symlink("/", notes).unwrap();
     }
     for (args, name, at, why) in [
-        // The source is mounted first, even where another volume names the same path.
         #[cfg(unix)]
         (
-            small()
-                .volume(VolumeMount::new("/sources").volume("sources"))
-                .volume(VolumeMount::new("/sources/notes").volume("data")),
+            small().volume(VolumeMount::new("/sources").volume("sources")),
             "sources",
             "/sources/notes",
             "symbolic link",
@@ -4435,14 +4448,6 @@ async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home)
             "(anonymous)",
             "/var/run/nested",
             "symbolic link",
-        ),
-        (
-            small()
-                .volume(VolumeMount::new("/kept").volume("kept"))
-                .volume(VolumeMount::new("/kept/notes").volume("data")),
-            "data",
-            "/kept/notes",
-            "mount point",
         ),
     ] {
         match home.making(&args, None, false).await {
@@ -5161,7 +5166,8 @@ fn main() -> ExitCode {
         an_old_record_keeps_volumes_at_unchanged_image_aliases,
         an_old_record_keeps_direct_mounts_and_allows_repair,
         a_reopened_sandbox_skips_volumes_behind_a_new_symlink,
-        a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount,
+        a_source_added_while_parked_leaves_out_the_volume_at_its_path,
+        a_volume_or_its_source_cannot_follow_a_symlink,
         a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,
         an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume,
         a_named_volume_blocked_on_the_first_boot_refuses_the_sandbox,

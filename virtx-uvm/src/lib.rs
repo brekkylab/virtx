@@ -135,6 +135,34 @@ pub(crate) fn mount_point(at: &str) -> std::result::Result<String, &'static str>
     }
 }
 
+/// The mount points a new sandbox's volumes and the sources in them take, in order. A path
+/// that is taken, or that is above one, is refused.
+#[derive(Default)]
+pub(crate) struct MountPoints(std::collections::BTreeSet<String>);
+
+impl MountPoints {
+    pub(crate) fn reserve(
+        &mut self,
+        path: &str,
+        volume: Option<&Volume>,
+    ) -> std::result::Result<(), &'static str> {
+        let at = mount_point(path)?;
+        let inside = format!("{at}/");
+        if self.0.contains(&at) {
+            return Err("another volume or source is there");
+        }
+        if self.0.iter().any(|taken| taken.starts_with(&inside)) {
+            return Err("would hide an earlier volume or source");
+        }
+        if let Some(volume) = volume {
+            let sources = volume.sources().iter();
+            self.0.extend(sources.map(|source| source.mount_at(&at)));
+        }
+        self.0.insert(at);
+        Ok(())
+    }
+}
+
 /// Where virtx keeps what it keeps on this host: `$VIRTX_HOME`, or a `virtx` directory in the
 /// platform's cache directory.
 pub fn cache_root() -> std::path::PathBuf {

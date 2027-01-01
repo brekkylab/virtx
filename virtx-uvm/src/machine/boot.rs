@@ -374,7 +374,7 @@ pub(super) fn boot(
             info.mounts.push(wire::Mount::Share {
                 volume: Some(i),
                 tag: tag.clone(),
-                at: format!("{at}/{}", mount.path),
+                at: mount.mount_at(&at),
             });
             shares.push(
                 FsDevice::new_external(&tag, Arc::new(served))

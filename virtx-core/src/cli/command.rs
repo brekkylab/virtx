@@ -208,11 +208,22 @@ async fn dispatch(client: &Client, command: ImageCommand) -> anyhow::Result<()> 
     }
 }
 
-/// What `error` says to a person: its [`report`], and, where the server refused a request for
-/// its credentials (`401` or `403`) and `tokenless`, a host reached without a token, where a
-/// token goes.
+/// What `error` says to a person: its [`report`], a refusal in a registry's shape spelled as its
+/// codes and messages, and, where the server refused a request for its credentials (`401` or
+/// `403`) and `tokenless`, a host reached without a token, where a token goes.
 fn said(error: &anyhow::Error, tokenless: bool) -> String {
-    let mut said = report(error);
+    let mut said = spelled(error, |cause| {
+        let refusal = cause.downcast_ref::<crate::Error>()?;
+        let crate::Error::Refusal { status, body, .. } = refusal else {
+            return None;
+        };
+        let why = registry_errors(body.as_deref()?)?;
+        let reason = ::http::StatusCode::from_u16(*status)
+            .ok()
+            .and_then(|status| status.canonical_reason())
+            .unwrap_or("");
+        Some(format!("the server answered {status} {reason}: {why}"))
+    });
     let unauthorized = error
         .chain()
         .filter_map(|cause| cause.downcast_ref::<crate::Error>())
@@ -223,10 +234,40 @@ fn said(error: &anyhow::Error, tokenless: bool) -> String {
     said
 }
 
+/// The codes and messages of `body`, a registry's `{"errors": [{"code", "message"}]}`, as
+/// `CODE message`, joined by `; `: none for a body in any other shape, or with no errors.
+fn registry_errors(body: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Errors {
+        errors: Vec<ErrorItem>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ErrorItem {
+        code: String,
+        #[serde(default)]
+        message: String,
+    }
+    let Errors { errors } = serde_json::from_str(body).ok()?;
+    let errors: Vec<_> = errors
+        .iter()
+        .map(|e| format!("{} {}", e.code, e.message).trim().to_owned())
+        .collect();
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
 /// The error and its causes, as `cause: cause`, each cause its parent already spells skipped.
 pub(crate) fn report(error: &anyhow::Error) -> String {
+    spelled(error, |_| None)
+}
+
+/// The error and its causes as [`report`] gives them, a cause that `spell` spells as it says.
+fn spelled(
+    error: &anyhow::Error,
+    spell: impl Fn(&(dyn std::error::Error + 'static)) -> Option<String>,
+) -> String {
     let mut text = String::new();
-    for cause in error.chain().map(ToString::to_string) {
+    for cause in error.chain() {
+        let cause = spell(cause).unwrap_or_else(|| cause.to_string());
         if text.ends_with(&cause) {
             continue;
         }
@@ -516,6 +557,38 @@ mod tests {
         let message = said(&error, false);
         assert!(message.contains("UNAUTHORIZED Unauthorized"), "{message}");
         assert!(!message.contains("VIRTX_TOKEN"), "{message}");
+    }
+
+    #[test]
+    fn a_registry_s_refusal_reads_as_its_codes_and_messages() {
+        let refusal = |body: &str| {
+            anyhow::Error::new(crate::Error::Refusal {
+                retry_after: None,
+                status: 401,
+                description: "not the server's answer (application/json, 61 bytes)".into(),
+                body: Some(body.into()),
+            })
+            .context("listing")
+        };
+        let refused = refusal(r#"{"errors":[{"code":"UNAUTHORIZED","message":"Unauthorized"}]}"#);
+        assert_eq!(
+            said(&refused, false),
+            "listing: the server answered 401 Unauthorized: UNAUTHORIZED Unauthorized"
+        );
+        let two =
+            refusal(r#"{"errors":[{"code":"DENIED","message":"no"},{"code":"NAME_UNKNOWN"}]}"#);
+        assert_eq!(
+            said(&two, false),
+            "listing: the server answered 401 Unauthorized: DENIED no; NAME_UNKNOWN"
+        );
+        // No errors, or another shape: the refusal as the wire read it.
+        for body in [r#"{"errors":[]}"#, r#"{"detail":"no"}"#, "<html></html>"] {
+            assert_eq!(
+                said(&refusal(body), false),
+                "listing: the server answered 401 Unauthorized; \
+                 not the server's answer (application/json, 61 bytes)"
+            );
+        }
     }
 
     #[test]

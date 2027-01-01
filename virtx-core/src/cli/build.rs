@@ -21,6 +21,10 @@ pub(crate) struct BuildArgs {
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     pub(crate) file: Option<PathBuf>,
 
+    /// Read a RUN secret from a UTF-8 file. Repeat for more secrets.
+    #[arg(long, value_name = "ID=FILE")]
+    pub(crate) secret: Vec<String>,
+
     /// Print only the ref and digest, not the build's log.
     #[arg(short, long)]
     pub(crate) quiet: bool,
@@ -54,10 +58,21 @@ pub(crate) async fn build(client: &Client, args: BuildArgs) -> anyhow::Result<()
         .context("finding the build context")?;
     let recipe = recipe.in_context(context.as_deref())?;
     let reference = with_tag(&args.tag);
+    let mut secrets = std::collections::BTreeMap::new();
+    for arg in args.secret {
+        let (id, file) = arg.split_once('=').context("expected --secret ID=FILE")?;
+        let value =
+            std::fs::read_to_string(file).with_context(|| format!("reading secret {id}"))?;
+        anyhow::ensure!(
+            secrets.insert(id.to_owned(), value).is_none(),
+            "duplicate secret {id}"
+        );
+    }
     let job = crate::image::client::build(
         client,
         recipe,
         reference.clone(),
+        secrets,
         context.as_deref().map(|root| (root, file.as_deref())),
     )
     .await?;

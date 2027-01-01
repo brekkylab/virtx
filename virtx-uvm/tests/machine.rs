@@ -699,6 +699,7 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
         &backing,
     );
     let sandbox = sandbox.await.unwrap();
+    assert_eq!(backing.writing_volumes(), ["rw"]);
     let disk = format!("{:?}", Stored::Disk(sandbox.id()));
     let tag: Reference = ALPINE.parse().unwrap();
     assert_eq!(
@@ -725,6 +726,7 @@ async fn a_sandbox_kept_beyond_its_machine_takes_its_disk_and_volumes_while_it_r
         said.len() >= let_go.len()
     })
     .await;
+    until("volume released", || backing.writing_volumes().is_empty()).await;
     assert_eq!(said, let_go);
 
     // Refused its disk, it does not boot; let, it does.
@@ -2088,6 +2090,15 @@ async fn a_resized_sandbox_boots_so_with_its_disk_grown_and_is_kept_so(home: Hom
     };
     assert_eq!(said(&sandbox, "nproc").await, "2");
     assert_eq!(disk(&sandbox).await, 1);
+    let before = sandbox.answer();
+    let huge = resize(None, Some(u32::MAX), Some(2));
+    let refused = sandbox.resize(&huge).await;
+    assert!(
+        matches!(refused, Err(SandboxError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert_eq!(sandbox.answer(), before);
+    assert!(sandbox.is_up());
     // Written over its image, and taken from it: both as they were once it is grown.
     let write = "echo kept > /root/kept && chmod 700 /root/kept && rm /etc/alpine-release";
     said(&sandbox, write).await;
@@ -3030,6 +3041,67 @@ async fn an_image_s_environment_is_its_own_though_another_has_its_layers(home: H
     assert_eq!((a, b), (vec!["[]".to_owned()], vec!["[own]".to_owned()]));
     close(plain).await;
     close(own).await;
+}
+
+/// A pushed tar layer must land above the base when the sandbox boots.
+async fn a_sandbox_reads_a_pushed_tar_layer_above_its_base(home: Home) {
+    use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
+
+    let server = virtx_uvm::RegistryServer::new(home.images.clone(), "/images").unwrap();
+    let alpine = home
+        .images
+        .get_tag(&ALPINE.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let (manifest, config) = home.images.get_image_manifest(&alpine).unwrap().unwrap();
+    let mut manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    let mut config: Value = serde_json::from_slice(&config).unwrap();
+    let upload = async |bytes: Vec<u8>, media: &str| {
+        let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+        let size = bytes.len();
+        let request = Request::post(format!(
+            "/images/v2/imported/blobs/uploads/?digest={digest}"
+        ))
+        .body(Body::from(bytes))
+        .unwrap();
+        assert_eq!(server.handle(request).await.status(), 201);
+        json!({"mediaType":media,"digest":digest,"size":size})
+    };
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(6);
+    tar.append_data(&mut header, "etc/alpine-release", &b"pushed"[..])
+        .unwrap();
+    let layer = upload(
+        tar.into_inner().unwrap(),
+        "application/vnd.oci.image.layer.v1.tar",
+    )
+    .await;
+    config["rootfs"]["diff_ids"]
+        .as_array_mut()
+        .unwrap()
+        .push(layer["digest"].clone());
+    manifest["layers"].as_array_mut().unwrap().push(layer);
+    manifest["config"] = upload(
+        serde_json::to_vec(&config).unwrap(),
+        "application/vnd.oci.image.config.v1+json",
+    )
+    .await;
+    let request = Request::put("/images/v2/imported/manifests/latest")
+        .body(Body::from(serde_json::to_vec(&manifest).unwrap()))
+        .unwrap();
+    assert_eq!(server.handle(request).await.status(), 201);
+    let sandbox = home
+        .sandbox(&SandboxCreateArgs::new("imported:latest"), None)
+        .await;
+    let (lines, code) = run(&sandbox, &["cat", "/etc/alpine-release"], None)
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(lines, ["pushed"]);
+    close(sandbox).await;
 }
 
 /// A build's machine takes no snapshot: its root image is the step's own, and its disk is in
@@ -4317,16 +4389,32 @@ async fn a_reopened_sandbox_skips_volumes_behind_a_new_symlink(home: Home) {
     close(sandbox).await;
 }
 
-async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home) {
+async fn a_source_added_while_parked_leaves_out_the_volume_at_its_path(home: Home) {
+    let mut data = home.volumes.create("data").unwrap();
+    let source = || virtx_core::RemoteSource::Notion {
+        api_key: "unused".into(),
+    };
+    data.add_source("notes".into(), source()).unwrap();
+    let args = small()
+        .volume(VolumeMount::new("/data").volume("data"))
+        .volume("/data/notes-old");
+    let sandbox = home.sandbox(&args, None).await;
+    sandbox.park().await.unwrap();
+    std::fs::remove_dir(data.files().join("notes-old")).unwrap();
+    data.add_source("notes-old".into(), source()).unwrap();
+    let (log, code) = run(&sandbox, &["dmesg"], None).await.unwrap();
+    assert_eq!(code, 0);
+    assert!(log.concat().contains("booting without it"), "{log:?}");
+    // It is back once the source is gone.
+    sandbox.park().await.unwrap();
+    data.remove_source("notes-old").unwrap();
+    let mounted = ["grep", " /data/notes-old ext4 ", "/proc/mounts"];
+    assert_eq!(run(&sandbox, &mounted, None).await.unwrap().1, 0);
+    close(sandbox).await;
+}
+
+async fn a_volume_or_its_source_cannot_follow_a_symlink(home: Home) {
     home.volumes.create("data").unwrap();
-    let mut kept = home.volumes.create("kept").unwrap();
-    kept.add_source(
-        "notes".into(),
-        virtx_core::RemoteSource::Notion {
-            api_key: "unused".into(),
-        },
-    )
-    .unwrap();
     #[cfg(unix)]
     {
         let outer = home.volumes.create("outer").unwrap();
@@ -4342,12 +4430,9 @@ async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home)
         std::os::unix::fs::symlink("/", notes).unwrap();
     }
     for (args, name, at, why) in [
-        // The source is mounted first, even where another volume names the same path.
         #[cfg(unix)]
         (
-            small()
-                .volume(VolumeMount::new("/sources").volume("sources"))
-                .volume(VolumeMount::new("/sources/notes").volume("data")),
+            small().volume(VolumeMount::new("/sources").volume("sources")),
             "sources",
             "/sources/notes",
             "symbolic link",
@@ -4374,14 +4459,6 @@ async fn a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount(home: Home)
             "(anonymous)",
             "/var/run/nested",
             "symbolic link",
-        ),
-        (
-            small()
-                .volume(VolumeMount::new("/kept").volume("kept"))
-                .volume(VolumeMount::new("/kept/notes").volume("data")),
-            "data",
-            "/kept/notes",
-            "mount point",
         ),
     ] {
         match home.making(&args, None, false).await {
@@ -5024,6 +5101,7 @@ fn main() -> ExitCode {
         a_guest_that_halts_ends_its_machine_and_its_jobs,
         a_shape_whose_restores_do_not_come_up_boots_without_its_snapshot,
         an_image_s_environment_is_its_own_though_another_has_its_layers,
+        a_sandbox_reads_a_pushed_tar_layer_above_its_base,
         a_build_s_machine_takes_no_snapshot,
         a_machine_has_the_host_s_clock,
         a_restore_that_fails_boots_in_full_and_leaves_the_snapshot_to_the_next,
@@ -5099,7 +5177,8 @@ fn main() -> ExitCode {
         an_old_record_keeps_volumes_at_unchanged_image_aliases,
         an_old_record_keeps_direct_mounts_and_allows_repair,
         a_reopened_sandbox_skips_volumes_behind_a_new_symlink,
-        a_volume_cannot_follow_a_symlink_or_cover_an_existing_mount,
+        a_source_added_while_parked_leaves_out_the_volume_at_its_path,
+        a_volume_or_its_source_cannot_follow_a_symlink,
         a_sandbox_whose_anonymous_volume_cannot_be_mounted_is_refused,
         an_anonymous_volume_is_mounted_over_a_directory_of_a_read_only_volume,
         a_named_volume_blocked_on_the_first_boot_refuses_the_sandbox,

@@ -117,7 +117,7 @@ impl Client {
         Ok(self.wire.send(request).await?)
     }
 
-    /// The client the requests go by, for what it speaks itself: JSON, a log, a WebSocket.
+    /// The client the requests go by, for a log or a WebSocket.
     pub(crate) fn wire(&self) -> &http_over_x::Client {
         &self.wire
     }
@@ -193,7 +193,18 @@ impl Client {
         recipe: Recipe,
         reference: impl Into<String>,
     ) -> Result<ImageJob, Error> {
-        image::client::build(self, recipe, reference.into(), None).await
+        self.build_image_with_secrets(recipe, reference, Default::default())
+            .await
+    }
+
+    /// Build with the contents of the recipe's secret mounts, keyed by id.
+    pub async fn build_image_with_secrets(
+        &self,
+        recipe: Recipe,
+        reference: impl Into<String>,
+        secrets: std::collections::BTreeMap<String, String>,
+    ) -> Result<ImageJob, Error> {
+        image::client::build(self, recipe, reference.into(), secrets, None).await
     }
 
     /// Start pulling `reference` from its registry, to point it at what it pulls; without

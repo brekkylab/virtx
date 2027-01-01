@@ -44,6 +44,8 @@ pub const VIRTX_OK: c_int = 0;
 /// `source` where it failed, `status` only for a request the server refused with it, `code`
 /// beside it where the server answered the protocol's code, such as `"code": "not_found"`, and
 /// `written` where that refusal had it, for a write to a job's stdin cut part-way.
+/// `reason` is the server's detail for its code and `retry_after` the seconds to wait,
+/// each present only where the response gave it.
 pub const VIRTX_ERROR: c_int = -1;
 
 /// Not answered yet: the waker given is kept, and woken once it is.

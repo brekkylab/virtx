@@ -11,6 +11,18 @@ import { ALPINE, alpine, fixture, unique } from './fixture.mjs'
 
 const { Client, PortForwarder, VirtxError } = virtx
 
+test('a quota names its limit and how long to wait', () => {
+  const failure = { source: 'server', status: 429, code: 'quota', message: 'denied' }
+  const error = VirtxError._fromFailure({ ...failure, reason: 'requests', retry_after: 0 })
+  assert.equal(error.reason, 'requests')
+  assert.equal(error.retryAfter, 0)
+  const other = VirtxError._fromFailure(failure)
+  assert.equal(other.reason, null)
+  assert.equal(other.retryAfter, null)
+  const large = { ...failure, retry_after: Number.MAX_SAFE_INTEGER + 1 }
+  assert.equal(VirtxError._fromFailure(large).retryAfter, null)
+})
+
 test('a second library is refused', () => {
   assert.throws(() => virtx.load('/nonexistent/libvirtx_core'), /is open already/)
   assert.notEqual(virtx.libraryPath(), null)
@@ -47,6 +59,7 @@ test('an image is named by the object it was given', () => {
 test('a recipe chains steps and gives them in wire order', () => {
   const recipe = new virtx.Recipe('alpine:3.20')
   assert.equal(recipe.run('apk add jq'), recipe)
+  assert.equal(recipe.run('install', [{ id: 'npm' }]), recipe)
   assert.equal(recipe.env('A', '1'), recipe)
   assert.equal(recipe.workdir('/app'), recipe)
   assert.equal(recipe.copy('/src/tool', '/usr/bin/'), recipe)
@@ -55,6 +68,7 @@ test('a recipe chains steps and gives them in wire order', () => {
     base: 'alpine:3.20',
     steps: [
       { run: 'apk add jq' },
+      { run_with_secrets: { command: 'install', mounts: [{ id: 'npm' }] } },
       { env: { key: 'A', value: '1' } },
       { workdir: '/app' },
       { copy: { from: '/src/tool', to: '/usr/bin/' } },

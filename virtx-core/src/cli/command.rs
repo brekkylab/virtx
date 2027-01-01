@@ -339,6 +339,7 @@ mod tests {
                 "app"
             ]),
             ImageCommand::Build(BuildArgs {
+                secret: Vec::new(),
                 tag: "jq:1".into(),
                 file: Some("ci/Dockerfile".into()),
                 quiet: true,
@@ -348,6 +349,7 @@ mod tests {
         assert_eq!(
             parse(&["image", "build", "-t", "jq"]),
             ImageCommand::Build(BuildArgs {
+                secret: Vec::new(),
                 tag: "jq".into(),
                 file: None,
                 quiet: false,
@@ -521,6 +523,7 @@ mod tests {
         const HINT: &str = "; set VIRTX_TOKEN to a token or an API key";
         let refusal = |status| {
             anyhow::Error::new(crate::Error::Refusal {
+                retry_after: None,
                 status,
                 description: "not the server's answer (text/html, 9 bytes)".into(),
                 body: Some("<p>no</p>".into()),

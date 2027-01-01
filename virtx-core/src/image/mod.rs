@@ -20,7 +20,7 @@ pub use content::*;
 pub use image_name::ImageName;
 #[cfg(feature = "client")]
 pub(crate) use image_name::is_digest;
-pub use recipe::{CopyContent, Recipe, Step};
+pub use recipe::{CopyContent, Recipe, SecretMount, Step};
 
 /// Largest uncompressed tar accepted for one COPY.
 /// cbindgen:ignore

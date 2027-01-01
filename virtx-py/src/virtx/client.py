@@ -295,14 +295,19 @@ class Client:
         return StartedJob(start, lambda job: job.log())
 
     def build_image(
-        self, recipe: Recipe | Mapping[str, Any], reference: str
+        self,
+        recipe: Recipe | Mapping[str, Any],
+        reference: str,
+        *,
+        secrets: Mapping[str, str] | None = None,
     ) -> StartedJob[ImageJob, ImageJobEntry]:
         """Build ``recipe``, to point ``reference`` at what it builds: awaited, the job;
         iterated, its log, as ``ImageJob.log``'s; ``complete``, its digest, as
         ``ImageJob.complete``'s. Sent when first awaited, iterated or completed."""
         recipe = recipe.to_dict() if isinstance(recipe, Recipe) else recipe
         return self._image_job(
-            "virtx_client_build_image", _args(recipe=recipe, reference=reference)
+            "virtx_client_build_image",
+            _args(recipe=recipe, reference=reference, secrets=dict(secrets) if secrets else None),
         )
 
     def pull_image(

@@ -7,6 +7,7 @@
 //! <root>/
 //!   context/sha256/<hex>.tar   one COPY upload, held for the duration of each build using it
 //!   layer/sha256/<hex>.erofs   one per layer, named by this file's digest
+//!   layer/sha256/<hex>.blob    original uploaded blob, named by its registry digest
 //!   rootfs/sha256/<hex>.erofs  one per list of layers, named by the list's digest: them merged
 //!                 <hex>.vmdk   ... and the disk of that image and the layers it points into
 //!   image/sha256/<hex>.json    one per image: its OCI manifest and its config, named by the
@@ -20,8 +21,8 @@
 //! ```
 //!
 //! An image is its manifest and its config, each as a registry serves it, byte for byte: each
-//! layer an EROFS image here, of type [`EROFS_LAYER`] -- uncompressed, so its digest is its
-//! diff_id too. Two manifests are two images, however little tells them apart.
+//! layer a local EROFS image, converted from tar when the manifest names an archive.
+//! Two manifests are two images, however little tells them apart.
 //!
 //! Each shelf names only what is on the one below it: an image is refused unless its layers
 //! are here, a tag unless its image is, and nothing is removed while something
@@ -46,7 +47,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -110,6 +111,9 @@ pub const EROFS_LAYER: &str = "application/vnd.erofs.layer.v1";
 struct ImageFile {
     manifest: String,
     config: String,
+    /// Local EROFS stack when the registry serves the original tar layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    converted: Option<Vec<Digest>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -215,6 +219,64 @@ impl Store {
 
     pub fn layer_path(&self, layer: &Digest) -> PathBuf {
         self.shelf("layer", layer, "erofs")
+    }
+
+    pub(super) fn blob_path(&self, digest: &Digest) -> PathBuf {
+        self.shelf("layer", digest, "blob")
+    }
+
+    pub(super) fn keep_blob(&self, digest: &Digest, upload: &Path) -> Result<()> {
+        // The upload can be on another filesystem. Publish only a verified copy.
+        let path = self.blob_path(digest);
+        let part = write_part(&path, |out| {
+            let mut input = File::open(upload).map_err(|e| Error::io("opening an upload", e))?;
+            let mut hash = Sha256::new();
+            let mut buf = [0; 65536];
+            loop {
+                let n = input
+                    .read(&mut buf)
+                    .map_err(|e| Error::io("reading an upload", e))?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+                out.write_all(&buf[..n])
+                    .map_err(|e| Error::io("writing a blob", e))?;
+            }
+            if format!("{:x}", hash.finalize()) != digest.digest() {
+                return Err(Error::Malformed(
+                    "the upload changed while filing it".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        let _change = self.change()?;
+        if renew(&path).map_err(|e| Error::io("renewing a blob", e))? {
+            let _ = fs::remove_file(part);
+        } else {
+            fs::rename(&part, path).map_err(|e| Error::io("filing a blob", e))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_blob(&self, blob: &Digest) -> Result<bool> {
+        let _change = self.change()?;
+        for image in self.images()? {
+            if let Some((manifest, _)) = self.get_image_manifest(&image)? {
+                let parsed: ImageManifest = serde_json::from_slice(&manifest)
+                    .map_err(|e| Error::Malformed(e.to_string()))?;
+                if parsed.config().digest() == blob
+                    || parsed.layers().iter().any(|l| l.digest() == blob)
+                {
+                    return Err(Error::InUse(blob.clone(), image.to_string()));
+                }
+            }
+        }
+        match fs::remove_file(self.blob_path(blob)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::io("removing a blob", e)),
+        }
     }
 
     pub fn contains_layer(&self, layer: &Digest) -> bool {
@@ -491,49 +553,175 @@ impl Store {
         self.insert_image_manifest(&body, &config_body)
     }
 
-    /// File the image `manifest` and `config` are, each as it is, and answer with its digest:
-    /// the manifest's. Refused unless `config` is the one the manifest names, each layer is an
-    /// EROFS one here, and the config's diff_ids are the layers. An image already here is
-    /// renewed.
+    fn import_layer(&self, layer: &Descriptor, diff: &str) -> Result<Digest> {
+        let digest = layer.digest();
+        let gzip = match layer.media_type() {
+            MediaType::ImageLayer => false,
+            MediaType::ImageLayerGzip => true,
+            MediaType::Other(name)
+                if name == "application/vnd.docker.image.rootfs.diff.tar.gzip" =>
+            {
+                true
+            }
+            other => return Err(Error::Malformed(format!("unsupported layer type {other}"))),
+        };
+        let file = File::open(self.blob_path(digest)).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => Error::Missing(digest.clone()),
+            _ => Error::io("opening a pushed layer", e),
+        })?;
+        if file
+            .metadata()
+            .map_err(|e| Error::io("reading a pushed layer", e))?
+            .len()
+            != layer.size()
+        {
+            return Err(Error::Malformed(format!("wrong size for layer {digest}")));
+        }
+        // Converted before, for another image: its origin says from what.
+        if let Some(OriginFile::Layer {
+            layer: local,
+            diff_id,
+            descriptor,
+        }) = read_filed(&self.shelf("origin", digest, "json"))?
+            && descriptor.media_type() == layer.media_type()
+            && diff_id.to_string() == diff
+            && self.renew_layer(&local)?
+        {
+            return Ok(local);
+        }
+        let input: Box<dyn Read> = if gzip {
+            Box::new(flate2::read::MultiGzDecoder::new(BufReader::new(file)))
+        } else {
+            Box::new(BufReader::new(file))
+        };
+        // The diff id includes padding after the last entry. Finish the decoder
+        // even when the tar reader has stopped, checking the gzip trailer too.
+        struct Checked<R> {
+            input: R,
+            hash: Sha256,
+        }
+        impl<R: Read> Read for Checked<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.input.read(buf)?;
+                self.hash.update(&buf[..n]);
+                Ok(n)
+            }
+        }
+        const LIMIT: u64 = 8 << 30;
+        let mut stream = Checked {
+            input: input.take(LIMIT + 1),
+            hash: Sha256::new(),
+        };
+        let tree = FsTree::from_changeset(&MediaType::ImageLayer, &mut stream)
+            .map_err(|e| Error::Malformed(format!("layer {digest}: {e}")))?;
+        let mut padding = [0; 8192];
+        loop {
+            let n = stream
+                .read(&mut padding)
+                .map_err(|e| Error::Malformed(format!("layer {digest}: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            if padding[..n].iter().any(|byte| *byte != 0) {
+                return Err(Error::Malformed(format!(
+                    "layer {digest}: data after the tar end marker"
+                )));
+            }
+        }
+        let size = LIMIT + 1 - stream.input.limit();
+        if size == 0 || size > LIMIT || !size.is_multiple_of(512) {
+            return Err(Error::Malformed(format!(
+                "invalid tar size for layer {digest}"
+            )));
+        }
+        if format!("sha256:{:x}", stream.hash.finalize()) != diff {
+            return Err(Error::Malformed(format!(
+                "wrong diff_id for layer {digest}"
+            )));
+        }
+        let local = self.insert_layer(&tree)?;
+        let diff_id = diff
+            .parse()
+            .map_err(|e| Error::Malformed(format!("diff_id {diff}: {e}")))?;
+        self.insert_layer_origin(layer, &diff_id, &local)?;
+        Ok(local)
+    }
+
+    /// File the exact manifest and config the client pushed. Only the local boot
+    /// stack uses converted layers, so every registry digest remains fetchable.
     pub fn insert_image_manifest(&self, manifest: &[u8], config: &[u8]) -> Result<Digest> {
         let parsed: ImageManifest =
             serde_json::from_slice(manifest).map_err(|e| Error::Malformed(e.to_string()))?;
+        if parsed.config().size() != config.len() as u64 {
+            return Err(Error::Malformed("wrong size for config".into()));
+        }
         if format!("{:x}", Sha256::digest(config)) != parsed.config().digest().digest() {
             return Err(Error::Malformed(format!(
                 "its config is not {}",
                 parsed.config().digest()
             )));
         }
-        let _change = self.change()?;
-        for layer in parsed.layers() {
-            if layer.media_type().to_string() != EROFS_LAYER {
-                return Err(Error::Malformed(format!(
-                    "layer {} is {}, not {EROFS_LAYER}",
-                    layer.digest(),
-                    layer.media_type()
-                )));
-            }
-            if !self.contains_layer(layer.digest()) {
-                return Err(Error::Missing(layer.digest().clone()));
-            }
-        }
         let read: ImageConfiguration = serde_json::from_slice(config)
             .map_err(|e| Error::Malformed(format!("its config: {e}")))?;
-        let layers: Vec<String> = parsed
-            .layers()
-            .iter()
-            .map(|layer| layer.digest().to_string())
-            .collect();
-        if *read.rootfs().diff_ids() != layers {
+        if read.rootfs().diff_ids().len() != parsed.layers().len() {
             return Err(Error::Malformed(
-                "its config's diff_ids are not its layers".into(),
+                "its config's diff_ids do not match the layer count".into(),
             ));
+        }
+
+        // Decoding and filing a layer take place outside the store lock. Check both
+        // the source and the result again under the lock before publishing the image.
+        let mut converted = false;
+        let mut stack = Vec::new();
+        let mut seen = std::collections::HashMap::new();
+        for (layer, diff) in parsed.layers().iter().zip(read.rootfs().diff_ids()) {
+            let digest = layer.digest();
+            if layer.media_type().to_string() == EROFS_LAYER {
+                if digest.to_string() != *diff {
+                    return Err(Error::Malformed(
+                        "its config's diff_ids are not its layers".into(),
+                    ));
+                }
+                stack.push(digest.clone());
+            } else {
+                converted = true;
+                let key = (digest, layer.media_type().to_string(), layer.size(), diff);
+                let local = match seen.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(self.import_layer(layer, diff)?)
+                    }
+                };
+                stack.push(local.clone());
+            }
+        }
+        let _change = self.change()?;
+        for (layer, local) in parsed.layers().iter().zip(&stack) {
+            let path = if layer.media_type().to_string() == EROFS_LAYER {
+                self.layer_path(local)
+            } else {
+                if !self.contains_layer(local) {
+                    return Err(Error::Missing(layer.digest().clone()));
+                }
+                self.blob_path(layer.digest())
+            };
+            let metadata = fs::metadata(path).map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => Error::Missing(layer.digest().clone()),
+                _ => Error::io("reading a stored layer", e),
+            })?;
+            if !metadata.is_file() || metadata.len() != layer.size() {
+                return Err(Error::Malformed(format!(
+                    "wrong size for layer {}",
+                    layer.digest()
+                )));
+            }
         }
 
         let text = |bytes: &[u8]| {
             String::from_utf8(bytes.to_vec()).map_err(|e| Error::Malformed(e.to_string()))
         };
         let bytes = serde_json::to_vec(&ImageFile {
+            converted: converted.then_some(stack),
             manifest: text(manifest)?,
             config: text(config)?,
         })
@@ -570,18 +758,23 @@ impl Store {
 
     /// An image's config and its layers, bottom first.
     pub fn get_image(&self, image: &Digest) -> Result<Option<(ImageConfiguration, Vec<Digest>)>> {
-        let Some((manifest, config)) = self.get_image_manifest(image)? else {
+        let Some(file) = read_filed::<ImageFile>(&self.shelf("image", image, "json"))? else {
             return Ok(None);
         };
-        let manifest: ImageManifest =
-            serde_json::from_slice(&manifest).map_err(|e| Error::Malformed(e.to_string()))?;
-        let config = serde_json::from_slice(&config)
+        let config = serde_json::from_str(&file.config)
             .map_err(|e| Error::Malformed(format!("its config: {e}")))?;
-        let layers = manifest
-            .layers()
-            .iter()
-            .map(|layer| layer.digest().clone())
-            .collect();
+        let layers = match file.converted {
+            Some(layers) => layers,
+            None => {
+                let manifest: ImageManifest = serde_json::from_str(&file.manifest)
+                    .map_err(|e| Error::Malformed(e.to_string()))?;
+                manifest
+                    .layers()
+                    .iter()
+                    .map(|l| l.digest().clone())
+                    .collect()
+            }
+        };
         Ok(Some((config, layers)))
     }
 
@@ -755,11 +948,26 @@ impl Store {
         let mut layers = HashSet::new();
         let mut rootfs = HashSet::new();
         for image in &kept {
-            if let Some((_, stacked)) = self.get_image(image)? {
-                let (meta, _) = self.rootfs_paths(&stacked);
-                rootfs.insert(meta.file_stem().unwrap_or_default().to_owned());
-                layers.extend(stacked.into_iter().map(|layer| layer.digest().to_owned()));
-            }
+            let Some(file) = read_filed::<ImageFile>(&self.shelf("image", image, "json"))? else {
+                continue;
+            };
+            let manifest: ImageManifest = serde_json::from_str(&file.manifest)
+                .map_err(|e| Error::Malformed(e.to_string()))?;
+            let original: Vec<_> = manifest
+                .layers()
+                .iter()
+                .map(|l| l.digest().clone())
+                .collect();
+            // Keep the blobs served to registry clients and the stack a machine boots.
+            let stacked = file.converted.as_ref().unwrap_or(&original);
+            let (meta, _) = self.rootfs_paths(stacked);
+            rootfs.insert(meta.file_stem().unwrap_or_default().to_owned());
+            layers.extend(
+                original
+                    .iter()
+                    .chain(file.converted.iter().flatten())
+                    .map(|layer| layer.digest().to_owned()),
+            );
         }
 
         // Each shelf's files that are not needed go once they are old -- but an origin
@@ -796,7 +1004,10 @@ impl Store {
                         crate::lock::held(file)
                             .map_err(|e| Error::io("checking a COPY context", e))?
                     }
-                    "layer" => extension == "erofs" && layers.contains(&*stem.to_string_lossy()),
+                    "layer" => {
+                        (extension == "erofs" || extension == "blob")
+                            && layers.contains(&*stem.to_string_lossy())
+                    }
                     "rootfs" => {
                         (extension == "erofs" || extension == "vmdk") && rootfs.contains(stem)
                     }

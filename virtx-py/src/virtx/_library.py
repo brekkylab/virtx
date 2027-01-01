@@ -72,6 +72,12 @@ class VirtxError(Exception):
     body: str | None
     """The server's response body, where it was not a JSON error."""
 
+    reason: str | None
+    """The server's reason for this code, such as the quota that was exceeded."""
+
+    retry_after: int | None
+    """Seconds the final response asks the caller to wait before retrying."""
+
     written: int | None
     """How many bytes of a write to a job's stdin went in before its process closed the stdin
     under it: that ``409``, ``ended``, alone has it."""
@@ -84,6 +90,8 @@ class VirtxError(Exception):
         source: Source = "client",
         code: str | None = None,
         written: int | None = None,
+        reason: str | None = None,
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(message)
         self.source = source
@@ -91,6 +99,21 @@ class VirtxError(Exception):
         self.code = code
         self.body = body
         self.written = written
+        self.reason = reason
+        self.retry_after = retry_after
+
+    @classmethod
+    def _from_failure(cls, failure: dict[str, Any]) -> VirtxError:
+        return cls(
+            failure["message"],
+            failure.get("status"),
+            failure.get("body"),
+            failure["source"],
+            failure.get("code"),
+            failure.get("written"),
+            failure.get("reason"),
+            failure.get("retry_after"),
+        )
 
 
 class _Bytes(ctypes.Structure):
@@ -298,15 +321,7 @@ class Library:
         if status == ERROR:
             if not data:
                 raise VirtxError("the call failed")
-            failure = json.loads(data)
-            raise VirtxError(
-                failure["message"],
-                failure.get("status"),
-                failure.get("body"),
-                failure["source"],
-                failure.get("code"),
-                failure.get("written"),
-            )
+            raise VirtxError._from_failure(json.loads(data))
         raise VirtxError(f"unknown status {status}")
 
     def _poll(

@@ -48,9 +48,13 @@ pub enum ImageJobKind {
 }
 
 /// What a build takes: `POST /images/jobs/build/`'s body.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageBuildArgs {
+    /// UTF-8 file contents by id, omitted for an ordinary build.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub secrets: std::collections::BTreeMap<String, String>,
+
     /// What to build.
     pub recipe: Recipe,
 
@@ -58,6 +62,38 @@ pub struct ImageBuildArgs {
     ///
     /// A reference already in use is moved to this image.
     pub reference: String,
+}
+
+impl std::fmt::Debug for ImageBuildArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageBuildArgs")
+            .field("recipe", &self.recipe)
+            .field("reference", &self.reference)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImageBuildArgs {
+    /// Check the whole recipe before pulling its base or starting any step.
+    pub fn check_secrets(&self) -> anyhow::Result<()> {
+        for step in &self.recipe.steps {
+            if let super::Step::RunWithSecrets { mounts, command } = step {
+                anyhow::ensure!(!command.trim().is_empty(), "RUN names no command");
+                super::recipe::check_mounts(mounts)?;
+                let mut size = 0;
+                for mount in mounts {
+                    let id = &mount.id;
+                    let value = self
+                        .secrets
+                        .get(id)
+                        .ok_or_else(|| anyhow::anyhow!("missing build secret {id}"))?;
+                    size += value.len();
+                    anyhow::ensure!(size <= 1024 * 1024, "RUN secrets exceed 1 MiB");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What a pull takes: `POST /images/jobs/pull/`'s body.
@@ -136,6 +172,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_build_omits_absent_secrets_and_never_prints_their_values() {
+        let plain = json!({"recipe":{"v":1,"base":"scratch","steps":[]},"reference":"app:1"});
+        let mut args: ImageBuildArgs = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&args).unwrap(), plain);
+        args.recipe = Recipe::from_dockerfile(
+            "FROM alpine\nRUN --mount=type=secret,id=a --mount=type=secret,id=a,target=/key true",
+        )
+        .unwrap();
+        args.secrets.insert("a".into(), "private-value".into());
+        assert!(!format!("{args:?}").contains("private-value"));
+        args.check_secrets().unwrap();
+        args.secrets.insert("a".into(), "x".repeat(512 * 1024 + 1));
+        assert!(args.check_secrets().is_err());
+    }
 
     #[test]
     fn a_job_and_its_end_say_only_what_they_have() {

@@ -512,12 +512,24 @@ impl Machine {
         env: BTreeMap<String, String>,
         cwd: Option<String>,
     ) -> Result<()> {
+        self.exec_with_secrets(cmd, stdin, env, cwd, BTreeMap::new())
+    }
+
+    pub(crate) fn exec_with_secrets(
+        &self,
+        cmd: Vec<String>,
+        stdin: bool,
+        env: BTreeMap<String, String>,
+        cwd: Option<String>,
+        secrets: BTreeMap<String, String>,
+    ) -> Result<()> {
         if cmd.is_empty() {
             return Err(Error::NoCommand);
         }
         wire::send(
             &mut *self.ctrlin.lock().unwrap(),
             &CtrlReq::Exec {
+                secrets,
                 cmd,
                 stdin,
                 env,

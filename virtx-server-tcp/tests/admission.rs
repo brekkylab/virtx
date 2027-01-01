@@ -109,6 +109,21 @@ async fn a_machine_the_embedder_has_no_room_for_is_refused_capacity_and_nothing_
         body["error"]["message"].as_str().unwrap().to_owned()
     };
 
+    let huge =
+        serde_json::to_value(SandboxCreateArgs::new("empty:1").memory_mib(u32::MAX)).unwrap();
+    let (status, wait, body) = send(http::Method::POST, "/sandboxes/", Some(huge)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(wait.is_none());
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["error"]["code"], "invalid");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("memory_mib")
+    );
+    assert!(full.asked.lock().unwrap().is_empty());
+
     // A sandbox, asked for as it would boot, and refused with the admission's words.
     let mut made = SandboxCreateArgs::new("empty:1");
     (made.vcpus, made.memory_mib) = (Some(2), Some(512));

@@ -40,6 +40,7 @@ pub enum Error {
         status: u16,
         description: String,
         body: Option<String>,
+        retry_after: Option<u64>,
     },
     /// A job ended without doing what it was started for: why, for a person, as the job's
     /// `error` says.
@@ -57,6 +58,10 @@ pub struct Members {
     /// How many bytes of a write to a job's stdin went in before its process closed it: the
     /// `409`, `ended`, of a write cut part-way.
     pub written: Option<u64>,
+    /// The server's reason for this code, such as the quota that was exceeded.
+    pub reason: Option<String>,
+    /// Seconds the final response asks the caller to wait.
+    pub retry_after: Option<u64>,
 }
 
 #[cfg(feature = "client")]
@@ -128,6 +133,42 @@ impl Error {
         }
     }
 
+    /// The protocol's reason for this refusal, when the server supplied one.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Error::Status(_, _, members) => members.reason.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The final response's Retry-After in seconds, independent of the client's backoff.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Error::Status(_, _, members) => members.retry_after,
+            Error::Refusal { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn refused(response: http::Response<http_over_x::Body>) -> Error {
+        let retry_after = response
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|value| value.parse().ok());
+        let mut error = Error::from(http_over_x::refused(response).await);
+        match &mut error {
+            Error::Status(_, _, members) => members.retry_after = retry_after,
+            Error::Refusal {
+                retry_after: delay, ..
+            } => *delay = retry_after,
+            _ => {}
+        }
+        error
+    }
+
     /// The code of a refusal the server answered as the protocol's Resources do
     /// (`{"error": {"code", "message"}}`): `not_found`, `in_use`, `quota` and the like. What a
     /// client branches on, rather than the message.
@@ -153,7 +194,19 @@ impl From<http_over_x::Error> for Error {
             http_over_x::Error::Client(reason) => Error::Client(reason),
             http_over_x::Error::Status(status, said, members) => {
                 let written = members.get("written").and_then(serde_json::Value::as_u64);
-                Error::Status(status, said, Members { written })
+                let reason = members
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                Error::Status(
+                    status,
+                    said,
+                    Members {
+                        written,
+                        reason,
+                        retry_after: None,
+                    },
+                )
             }
             http_over_x::Error::Refusal {
                 status,
@@ -162,6 +215,7 @@ impl From<http_over_x::Error> for Error {
             } => match body.as_deref().and_then(registry_errors) {
                 Some(why) => Error::Status(status, why, Members::default()),
                 None => Error::Refusal {
+                    retry_after: None,
                     status,
                     description,
                     body,
@@ -210,6 +264,10 @@ pub struct Failure {
     #[serde(skip_serializing_if = "Option::is_none")]
     written: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     body: Option<String>,
 }
 
@@ -227,6 +285,8 @@ impl From<Error> for Failure {
             status,
             code: error.code().map(str::to_owned),
             written: error.written(),
+            reason: error.reason().map(str::to_owned),
+            retry_after: error.retry_after(),
             body,
         }
     }
@@ -235,6 +295,64 @@ impl From<Error> for Failure {
 #[cfg(all(test, feature = "client"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_plain_refusal_keeps_its_body_and_delay() {
+        let response = http::Response::builder()
+            .status(429)
+            .header("retry-after", "17")
+            .body(http_over_x::full("slow down"))
+            .unwrap();
+        let failure = Failure::from(Error::refused(response).await);
+        assert_eq!(failure.body.as_deref(), Some("slow down"));
+        assert_eq!(failure.retry_after, Some(17));
+        assert_eq!(failure.reason, None);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_keeps_its_reason_and_the_delay_from_its_headers() {
+        for (status, code, reason, seconds) in [
+            (422, "quota", "machine_size", None),
+            (400, "unsupported", "gpu_unsupported", None),
+            (429, "quota", "requests", Some(37)),
+            (429, "quota", "disk", Some(0)),
+            (503, "capacity", "busy", Some(2)),
+        ] {
+            let mut response = http::Response::builder().status(status);
+            if let Some(wait) = seconds {
+                response = response.header("retry-after", wait.to_string());
+            }
+            let body = serde_json::json!({"error":{"code":code, "message":"denied", "reason":reason, "retry_after":99}});
+            let response = response.body(http_over_x::full(body.to_string())).unwrap();
+            let error = Error::refused(response).await;
+            assert_eq!(error.code(), Some(code));
+            assert_eq!(error.reason(), Some(reason));
+            assert_eq!(error.retry_after(), seconds);
+            let failure = serde_json::to_value(Failure::from(error)).unwrap();
+            assert_eq!(failure["reason"], reason);
+            assert_eq!(
+                failure.get("retry_after"),
+                seconds.map(serde_json::Value::from).as_ref()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_details_do_not_hide_the_refusal() {
+        for header in ["", "-1", "+1", "1.5", "18446744073709551616"] {
+            let response = http::Response::builder()
+                .status(429)
+                .header("retry-after", header)
+                .body(http_over_x::full(
+                    r#"{"error":{"code":"quota","message":"denied","reason":7}}"#,
+                ))
+                .unwrap();
+            let error = Error::refused(response).await;
+            assert_eq!(error.code(), Some("quota"));
+            assert_eq!(error.reason(), None);
+            assert_eq!(error.retry_after(), None);
+        }
+    }
 
     #[test]
     fn a_refusal_reads_as_its_status_and_why() {
@@ -266,6 +384,7 @@ mod tests {
                 status: 503,
                 description: "not the server's answer".into(),
                 body: None,
+                retry_after: None,
             }
             .status(),
             Some(503)

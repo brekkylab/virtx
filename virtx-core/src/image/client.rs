@@ -17,23 +17,21 @@ fn job(id: &str) -> String {
 
 /// Every image job the server holds.
 pub(crate) async fn list_job(client: &Client) -> Result<Vec<ImageJob>, Error> {
-    Ok(client.wire().get("/images/jobs/", client.headers()).await?)
+    client.get("/images/jobs/").await
 }
 
 /// Start a pull as `args` says.
 pub(crate) async fn pull(client: &Client, args: &ImagePullArgs) -> Result<ImageJob, Error> {
-    Ok(client
-        .wire()
-        .post("/images/jobs/pull/", client.headers(), args)
-        .await?)
+    client
+        .json(http::Method::POST, "/images/jobs/pull/", args)
+        .await
 }
 
 /// Start a push as `args` says.
 pub(crate) async fn push(client: &Client, args: &ImagePushArgs) -> Result<ImageJob, Error> {
-    Ok(client
-        .wire()
-        .post("/images/jobs/push/", client.headers(), args)
-        .await?)
+    client
+        .json(http::Method::POST, "/images/jobs/push/", args)
+        .await
 }
 
 /// Upload local COPY sources before starting the build.
@@ -41,6 +39,7 @@ pub(crate) async fn build(
     client: &Client,
     recipe: super::Recipe,
     reference: String,
+    secrets: std::collections::BTreeMap<String, String>,
     _context: Option<(&std::path::Path, Option<&std::path::Path>)>,
 ) -> Result<ImageJob, Error> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -51,17 +50,19 @@ pub(crate) async fn build(
         .then(|| recipe.clone());
     #[cfg(not(target_arch = "wasm32"))]
     let recipe = super::context::upload(client, recipe, _context).await?;
-    let args = ImageBuildArgs { recipe, reference };
+    let args = ImageBuildArgs {
+        recipe,
+        reference,
+        secrets,
+    };
     let start = || {
-        client
-            .wire()
-            .post("/images/jobs/build/", client.headers(), &args)
+        // Both attempts name the same COPY digests, even after a fresh upload.
+        client.json(http::Method::POST, "/images/jobs/build/", &args)
     };
     let result = start().await;
-    // A long upload can outlive the first source's prune grace. Only retry
-    // before a job was accepted and only with the same content.
+    // A long upload can outlive the first source's prune grace. Retry only before a job is accepted.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(http_over_x::Error::Status(400, message, _)) = &result
+    if let Err(Error::Status(400, message, _)) = &result
         && message == "invalid: missing COPY context"
         && let Some(original) = original
     {
@@ -69,19 +70,21 @@ pub(crate) async fn build(
         if renewed != args.recipe {
             return Err(Error::Client("a COPY source changed during upload".into()));
         }
-        return Ok(start().await?);
+        return start().await;
     }
-    Ok(result?)
+    result
 }
 
 /// The image job `id`.
 pub(crate) async fn get_job(client: &Client, id: &str) -> Result<ImageJob, Error> {
-    Ok(client.wire().get(&job(id), client.headers()).await?)
+    client.get(&job(id)).await
 }
 
 /// Cancel the image job `id` if it runs, and forget it.
 pub(crate) async fn remove_job(client: &Client, id: &str) -> Result<(), Error> {
-    Ok(client.wire().delete(&job(id), client.headers()).await?)
+    client
+        .empty(http::Method::DELETE, &job(id), None::<&()>)
+        .await
 }
 
 /// The log of the image job `id`, after its `after`th entry if given, until its end: an
@@ -110,10 +113,9 @@ fn failed(entry: Result<LogEntry<ImageJobEntry>, Error>) -> Result<LogEntry<Imag
 
 /// Delete each image no tag points at and no sandbox uses, and what only such images held.
 pub(crate) async fn prune(client: &Client) -> Result<ImagePruneOutput, Error> {
-    Ok(client
-        .wire()
-        .post("/images/prune", client.headers(), &serde_json::json!({}))
-        .await?)
+    client
+        .json(http::Method::POST, "/images/prune", &serde_json::json!({}))
+        .await
 }
 
 #[cfg(test)]

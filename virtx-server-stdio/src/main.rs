@@ -532,6 +532,22 @@ mod tests {
         assert_eq!(labels["maintainer"], "virtx");
     }
 
+    #[tokio::test]
+    async fn a_missing_secret_refuses_the_whole_build_before_it_starts() {
+        let server = Server::spawn("build-secret").await;
+        let recipe = Recipe::from_dockerfile(
+            "FROM alpine\nRUN true\nRUN --mount=type=secret,id=npm install",
+        )
+        .unwrap();
+        let refused = server
+            .client
+            .build_image(recipe, "private:1")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), Some(400));
+        assert!(refused.to_string().contains("missing build secret npm"));
+    }
+
     /// A client uploads a COPY source and the server builds the image without a VM.
     #[tokio::test]
     async fn a_build_copies_a_file_uploaded_by_the_client() {
@@ -607,6 +623,7 @@ mod tests {
     async fn a_build_refuses_a_relative_source_sent_as_a_path() {
         let server = Server::spawn("build-relative").await;
         let args = virtx_core::ImageBuildArgs {
+            secrets: Default::default(),
             recipe: Recipe::new("scratch").step(Step::copy("tool", "/usr/bin/")),
             reference: "copied:2".to_owned(),
         };
@@ -746,7 +763,7 @@ mod tests {
         let mut args = here();
         args.vcpus = Some(0);
         assert_eq!(refused(args).await, 400);
-        for mib in [0, 16, 32] {
+        for mib in [0, 16, 32, u32::MAX] {
             let mut args = here();
             args.memory_mib = Some(mib);
             assert_eq!(refused(args).await, 400, "memory_mib {mib}");
@@ -853,6 +870,32 @@ mod tests {
             match server.client.create_sandbox(&args).await {
                 Err(Error::Status(400, body, _)) => assert!(body.contains(why), "{body}"),
                 other => panic!("{spelled:?}: expected a refusal, got {other:?}"),
+            }
+        }
+        server.client.create_volume(Some("outer")).await.unwrap();
+        let outer = FileRoot::Volume("outer".into());
+        server.client.create_dir(&outer, "deep").await.unwrap();
+        for path in ["notes", "deep/notes"] {
+            let source = virtx_core::RemoteSource::Notion {
+                api_key: "unused".into(),
+            };
+            let made = server.client.create_volume_source("outer", path, source);
+            made.await.unwrap();
+        }
+        for (inner, why) in [
+            (at("/data/notes"), "another volume or source is there"),
+            (
+                anonymous("//data/notes/", false),
+                "another volume or source is there",
+            ),
+            (at("/data/deep"), "would hide an earlier volume or source"),
+        ] {
+            let args = here()
+                .volume(VolumeMount::new("/data//").volume("outer"))
+                .volume(inner);
+            match server.client.create_sandbox(&args).await {
+                Err(Error::Status(400, body, _)) => assert!(body.contains(why), "{body}"),
+                other => panic!("expected a source collision, got {other:?}"),
             }
         }
         // Only the image is missing. /devices is outside /dev, /database is outside /data,

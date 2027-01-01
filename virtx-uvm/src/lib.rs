@@ -29,7 +29,7 @@ pub use backend::StorageBackend;
 pub use files::Files;
 pub use fstree::*;
 pub use image::{
-    image_build::{Error as BuildError, based_on, build_step},
+    image_build::{Error as BuildError, based_on, build_step, build_step_with_secrets},
     registry_client::{
         Error as RegistryError, ProxyPass, ProxyRefusal, PublicImages, Reference, RegistryClient,
         RegistryProxy,
@@ -132,6 +132,34 @@ pub(crate) fn mount_point(at: &str) -> std::result::Result<String, &'static str>
     match spelled.is_empty() {
         true => Err("/ is the guest's root"),
         false => Ok(spelled),
+    }
+}
+
+/// The mount points a new sandbox's volumes and the sources in them take, in order. A path
+/// that is taken, or that is above one, is refused.
+#[derive(Default)]
+pub(crate) struct MountPoints(std::collections::BTreeSet<String>);
+
+impl MountPoints {
+    pub(crate) fn reserve(
+        &mut self,
+        path: &str,
+        volume: Option<&Volume>,
+    ) -> std::result::Result<(), &'static str> {
+        let at = mount_point(path)?;
+        let inside = format!("{at}/");
+        if self.0.contains(&at) {
+            return Err("another volume or source is there");
+        }
+        if self.0.iter().any(|taken| taken.starts_with(&inside)) {
+            return Err("would hide an earlier volume or source");
+        }
+        if let Some(volume) = volume {
+            let sources = volume.sources().iter();
+            self.0.extend(sources.map(|source| source.mount_at(&at)));
+        }
+        self.0.insert(at);
+        Ok(())
     }
 }
 

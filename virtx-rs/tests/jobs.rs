@@ -125,6 +125,12 @@ fn a_resized_sandbox_boots_so_and_its_disk_only_grows() {
         let sandbox = client.create_sandbox(&args).wait().unwrap();
         assert_eq!(common::run(&sandbox, &["nproc"]).0, ["1"]);
 
+        let huge = SandboxResizeArgs::default().memory_mib(u32::MAX);
+        let refused = sandbox.resize(&huge).wait().unwrap_err();
+        assert_eq!(refused.status(), Some(400), "{refused}");
+        assert!(refused.to_string().contains("memory_mib"), "{refused}");
+        assert!(refused.to_string().contains("limit of"), "{refused}");
+
         let grown = SandboxResizeArgs::default().vcpus(2).disk_gib(2);
         let resized = sandbox.resize(&grown).wait().unwrap();
         let info = resized.info();
@@ -228,6 +234,56 @@ fn stdin_written_comes_back_until_it_is_closed() {
     let after = cut.write_stdin(Some("x"), false).wait().unwrap_err();
     assert_eq!((after.code(), after.written()), (Some("ended"), None));
     sandbox.remove().wait().unwrap();
+}
+
+#[test]
+fn a_build_mounts_only_the_secrets_of_one_run_and_keeps_them_out_of_its_log() {
+    for client in [common::client(), common::tcp_client()] {
+        common::alpine(&client);
+        let source = env::temp_dir().join(common::unique("key"));
+        std::fs::write(&source, "original").unwrap();
+        let recipe = Recipe::from_dockerfile(format!(r#"FROM {ALPINE}
+COPY {} /key
+RUN --mount=type=secret,id=npm --mount=type=secret,id=key,target=/key --mount=type=secret,id=key,target=/fresh/nested/key test -s /fresh/nested/key && test "$(wc -c < /run/secrets/npm)" -eq 13 && test "$(wc -c < /key)" -eq 6 && ! echo x >> /key && cat /run/secrets/npm && cat /key >&2
+RUN --mount=type=secret,id=npm,dst=/var/run/secrets/npm test -s /run/secrets/npm
+RUN test ! -e /fresh && test ! -e /run/secrets/npm && test "$(cat /key)" = original"#, source.display())).unwrap();
+        let secrets = [
+            ("npm".into(), "private-token".into()),
+            ("key".into(), "hidden".into()),
+        ]
+        .into();
+        let reference = format!("{}:latest", common::unique("secret"));
+        let job = client
+            .build_image_with_secrets(recipe, &reference, secrets)
+            .wait()
+            .unwrap();
+        let log = format!("{:?}", common::entries(job.log(None)));
+        assert!(!log.contains("private-token") && !log.contains("hidden"));
+        job.complete(false).wait().unwrap();
+        client.remove_image(&reference).wait().unwrap();
+        std::fs::remove_file(source).unwrap();
+
+        let recipe = Recipe::from_dockerfile(format!(
+            "FROM {ALPINE}\nRUN --mount=type=secret,id=key cat /run/secrets/key; cat /run/secrets/key >&2; exit 7"
+        )).unwrap();
+        let job = client
+            .build_image_with_secrets(
+                recipe,
+                &reference,
+                [("key".into(), "failed-private-value".into())].into(),
+            )
+            .wait()
+            .unwrap();
+        let (entries, failure) = common::failure(job.log(None));
+        let log = format!("{entries:?} {failure}");
+        assert!(log.contains("output withheld"), "{log}");
+        assert!(!log.contains("failed-private-value"));
+        assert!(failure.to_string().contains("exited with 7"), "{failure}");
+        assert_eq!(
+            job.complete(false).wait().unwrap_err().to_string(),
+            failure.to_string()
+        );
+    }
 }
 
 #[test]

@@ -420,6 +420,7 @@ fn cors(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("overwrite"),
         ])
         .expose_headers([
+            header::RETRY_AFTER,
             header::ETAG,
             header::ALLOW,
             header::CONTENT_RANGE,
@@ -917,6 +918,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_keeps_the_reason_and_delay_when_out_of_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let served = Served::spawn_over("quota", async |home| {
+            let store = ProjectStore::new(home);
+            let access = Arc::new(Access::new(
+                Vec::new(),
+                Arc::new(Tester),
+                Arc::new(TcpMembership::new(home)),
+                store.clone(),
+                Arc::new(store),
+            ));
+            let asked = Arc::new(AtomicUsize::new(0));
+            let limit = axum::middleware::from_fn(move |request, next: axum::middleware::Next| {
+                // Allowed, then refused for a second, which the client waits out, then for too long.
+                let delay = [None, Some("1")]
+                    .get(asked.fetch_add(1, Ordering::Relaxed))
+                    .copied()
+                    .unwrap_or(Some("60"));
+                async move {
+                    use axum::response::IntoResponse as _;
+                    let Some(delay) = delay else {
+                        return next.run(request).await;
+                    };
+                    let error = json!({"code": "quota", "reason": "requests", "message": "busy"});
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(http::header::RETRY_AFTER, delay)],
+                        json!({"error": error}).to_string(),
+                    )
+                        .into_response()
+                }
+            });
+            super::router(Arc::clone(&access), super::projects(&access)).layer(limit)
+        })
+        .await;
+        let client = served.connect();
+        client.list_project().await.unwrap();
+        let error = client.list_project().await.unwrap_err();
+        assert_eq!(error.status(), Some(429));
+        assert_eq!(error.code(), Some("quota"));
+        assert_eq!(error.reason(), Some("requests"));
+        assert_eq!(error.retry_after(), Some(60));
+    }
+
+    #[tokio::test]
     async fn a_browser_is_let_in_from_the_config_s_origins_alone() {
         let served = Served::spawn("origins").await;
         let from = async |origin| {
@@ -999,7 +1046,7 @@ mod tests {
         let exposed = probe.headers()["access-control-expose-headers"]
             .to_str()
             .unwrap();
-        for name in ["allow", "dav"] {
+        for name in ["allow", "dav", "retry-after"] {
             assert!(
                 exposed
                     .split(',')
@@ -1376,6 +1423,19 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         keys.abort();
+    }
+
+    #[tokio::test]
+    async fn a_missing_secret_refuses_the_whole_build_before_it_starts() {
+        let served = Served::spawn("build-secret").await;
+        let build = r#"{"reference":"private:1","secrets":{"other":"hidden"},"recipe":{"v":1,"base":"alpine",
+            "steps":[{"run":"true"},{"run_with_secrets":{"command":"install","mounts":[{"id":"npm"}]}}]}}"#;
+        let (status, body) = served
+            .send("POST", "images/jobs/build/", Some("demo"), build)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("missing build secret npm"));
+        assert!(!body.contains("hidden"));
     }
 
     /// A legacy COPY naming a host path is refused before the build starts.
@@ -2564,6 +2624,7 @@ mod tests {
     /// `paused`, it is said once a permit of `resumed` is given, `tagging` set as it waits.
     struct Beyond {
         kept: VolumeStore,
+        release_on_list: Mutex<Option<Held>>,
         here: VolumeStore,
         images: ImageStore,
         held: Mutex<HashSet<String>>,
@@ -2674,6 +2735,7 @@ mod tests {
                     })
                     .collect();
                 listed.sort_by(|a, b| a.name.cmp(&b.name));
+                drop(self.release_on_list.lock().unwrap().take());
                 Ok(Some(listed))
             })
         }
@@ -2720,7 +2782,7 @@ mod tests {
     #[derive(Default)]
     struct BackedHomes {
         store: OnceLock<ProjectStore>,
-        made: Mutex<Vec<(Arc<Beyond>, PathBuf)>>,
+        made: Mutex<Vec<(Arc<Beyond>, PathBuf, virtx_uvm::backend::Backing)>>,
     }
 
     impl Homes for BackedHomes {
@@ -2733,6 +2795,7 @@ mod tests {
                 let home = Homes::make(store, id).await?.unwrap();
                 let beyond = Arc::new(Beyond {
                     kept: VolumeStore::new(home.root.join("beyond"))?,
+                    release_on_list: Mutex::default(),
                     here: home.volumes().clone(),
                     images: home.images().clone(),
                     held: Mutex::default(),
@@ -2744,7 +2807,11 @@ mod tests {
                     resumed: tokio::sync::Semaphore::new(0),
                 });
                 let root = home.root.clone();
-                self.made.lock().unwrap().push((Arc::clone(&beyond), root));
+                self.made.lock().unwrap().push((
+                    Arc::clone(&beyond),
+                    root,
+                    home.registry().backing().clone(),
+                ));
                 Ok(Some(home.backed_by(beyond)))
             })
         }
@@ -2788,7 +2855,7 @@ mod tests {
         .await;
         let client = served.connect();
         client.create_volume(Some("data")).await.unwrap();
-        let (beyond, root) = homes.made.lock().unwrap()[0].clone();
+        let (beyond, root, backing) = homes.made.lock().unwrap()[0].clone();
         assert!(beyond.kept.open("data").is_ok(), "made there too");
 
         let away = beyond.kept.create("away").unwrap().files();
@@ -2803,6 +2870,35 @@ mod tests {
         let got = client.get_volume("away").await.unwrap();
         assert_eq!((got.name.as_str(), got.size), ("away", 2));
         assert_eq!(self::status(client.get_volume("none").await), 404);
+
+        // The backend has no new size while a machine holds its volume.
+        let machine = backing.take_volume("data").await.unwrap().unwrap();
+        let request = backing.take_volume("data").await.unwrap().unwrap();
+        let file = beyond.here.open("data").unwrap().files().join("big");
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(12 << 20)
+            .unwrap();
+        assert_eq!(client.get_volume("data").await.unwrap().size, 12 << 20);
+        drop(request);
+        std::fs::write(&file, "changed").unwrap();
+        assert_eq!(client.get_volume("data").await.unwrap().size, 7);
+        let listed = client.list_volume().await.unwrap();
+        assert_eq!((listed[0].size, listed[1].size), (2, 7));
+        assert!(beyond.here.open("away").is_err());
+        // A tree too deep to measure leaves the backend's size, and the list still answers.
+        let deep = beyond.here.open("data").unwrap().files().join("d");
+        std::fs::create_dir_all(deep.join(vec!["d"; 128].join("/"))).unwrap();
+        let listed = client.list_volume().await.unwrap();
+        assert_eq!((listed[0].size, listed[1].size), (2, 12 << 20));
+        assert_eq!(client.get_volume("data").await.unwrap().size, 12 << 20);
+        std::fs::remove_dir_all(deep).unwrap();
+        // The last writer releases after the backend has read its older size.
+        *beyond.release_on_list.lock().unwrap() = Some(machine);
+        assert_eq!(client.get_volume("data").await.unwrap().size, 7);
+        assert!(backing.writing_volumes().is_empty());
+        std::fs::write(beyond.kept.open("data").unwrap().files().join("big"), "new").unwrap();
+        assert_eq!(client.get_volume("data").await.unwrap().size, 3);
 
         // Read, it is brought here; written, kept there once the write is done.
         let (status, read) = served

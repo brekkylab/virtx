@@ -92,7 +92,15 @@ let digest = client.build_image(recipe, "jq:latest").complete(true).await?;
 
 A build stores the image under the tag you gave. `create_sandbox` can boot it by that tag, or by its digest to use exactly that build.
 
-The image keeps the steps it was built with in its history, which `docker history` shows once you push it. It names its base in the labels `org.opencontainers.image.base.name` and `org.opencontainers.image.base.digest`. A `RUN` step's command is kept as written, so don't put a secret in a step: pass it to the commands the sandbox runs instead.
+The image keeps the steps it was built with in its history, which `docker history` shows once you push it. It names its base in the labels `org.opencontainers.image.base.name` and `org.opencontainers.image.base.digest`. A `RUN` step's command is kept as written, so keep credentials out of the command and `ENV`.
+
+Mount a UTF-8 file for just the step that needs it. For example, with a base that includes npm, use this instruction and run `virtx build --secret npm="$HOME/.npmrc" -t app:latest .`:
+
+```dockerfile
+RUN --mount=type=secret,id=npm,target=/root/.npmrc npm ci
+```
+
+Without `target`, the file appears at `/run/secrets/npm`. Repeat `--secret` and `--mount` for more files. The mount is read-only and the job omits the step's output. Use a trusted server, base and command. A program can still save credentials in a cache or send them over the network. Keep the source file outside directories you copy into the image.
 
 Every command in the sandbox runs with the image's environment variables and working directory. If that directory isn't there, the sandbox makes it as its VM boots. If it can't, because a file is in its place or it is under a read-only volume, commands run in `/` and the VM's kernel log, which `dmesg` prints, says why. A `RUN` step in a build fails instead of running in `/`. VirtX doesn't run the image's entrypoint or command. To start a server the image contains, run it with `exec`.
 

@@ -10,6 +10,7 @@
 mod call;
 #[cfg(feature = "ffi")]
 pub(crate) mod ffi;
+mod request;
 mod typed;
 
 #[cfg(feature = "ffi")]

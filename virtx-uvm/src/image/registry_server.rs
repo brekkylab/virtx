@@ -2,21 +2,19 @@
 //! (v1.1) over a [`Store`] -- its Pull, Push, Content Discovery and Content Management
 //! requests, and `_catalog` beside them.
 //!
-//! An image here is its manifest, and is served as it is (see [`Store`]): each layer an EROFS
-//! image, its blob the layer's file. Only such layers are taken: one pushed has to be an EROFS
-//! image this host writes the same, so that the layer filed from it is the blob that was
-//! pushed. Any other blob is a config, held as it is until the manifest naming it is put, and
-//! then kept with the image. An index is not taken.
+//! The registry serves the original manifest and blobs. At manifest PUT the store
+//! also makes each tar layer into an EROFS image for machines here. No index is taken.
 //!
 //! A repository and a tag are a [`Reference`], as the store tags an image: `alpine` is
 //! `docker.io/library/alpine`, as a pull of it is tagged. Blobs are the store's, whichever
 //! repository they were put in.
 
+use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -30,7 +28,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use tokio_util::io::ReaderStream;
 
-use super::registry_client::Reference;
+use super::registry_client::{LAYER_LIMIT, Reference};
 use super::store::{self, Store};
 use crate::HostPaths;
 use crate::backend::{Backing, TagError, Wanted};
@@ -39,12 +37,13 @@ use crate::fstree::{self, FsTree};
 /// What a response carries.
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 
-/// The largest manifest, or blob that is not a layer, taken: what the spec asks a registry to
-/// take of a manifest at least.
+/// Until a manifest arrives, a blob can also be a native EROFS image.
+const UPLOAD_LIMIT: u64 = 8 << 30;
+
+/// The largest manifest or config.
 const LIMIT: usize = 4 << 20;
 
-/// How long a push may leave a blob in the temp directory unfinished, or a config there that
-/// no manifest names, before it is dropped.
+/// How long a push may leave an unfinished blob in the temp directory.
 const UPLOAD_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// What the temp directory a server keeps its pushes in is named after.
@@ -55,9 +54,7 @@ pub struct RegistryServer {
     store: Store,
     /// The path the spec's `/v2/` is under, such as `/images`.
     base: String,
-    /// Each blob being pushed, until it is whole, and each whole one that is not a layer, until
-    /// a manifest names it: in the temp directory, and gone with this.
-    uploads: PathBuf,
+    uploads: Arc<Uploads>,
     host_paths: HostPaths,
     /// Where its images are kept beyond this machine, once its home is given that.
     backing: Backing,
@@ -81,13 +78,33 @@ impl std::fmt::Debug for Kept {
 pub type KeptTags =
     Arc<dyn Fn(&mut dyn FnMut(&dyn Fn(&Reference) -> Option<String>)) + Send + Sync>;
 
-impl Drop for RegistryServer {
+/// A server and its clones share their temporary uploads. Only one writer can
+/// check the offset and append to an upload, through filing its final digest.
+#[derive(Debug)]
+struct Uploads {
+    dir: PathBuf,
+    writing: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl Drop for Uploads {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.uploads);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Upload {
+    path: PathBuf,
+    uploads: Arc<Uploads>,
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.uploads.writing.lock().unwrap().remove(&self.path);
     }
 }
 
 /// A request refused, as the spec's `{"errors": [...]}` says it.
+#[derive(Debug)]
 struct Refusal {
     status: StatusCode,
     code: &'static str,
@@ -154,7 +171,10 @@ impl RegistryServer {
         Ok(RegistryServer {
             store,
             base: base.into(),
-            uploads,
+            uploads: Arc::new(Uploads {
+                dir: uploads,
+                writing: Mutex::default(),
+            }),
             host_paths: HostPaths::Hidden,
             backing: Backing::default(),
             kept: OnceLock::new(),
@@ -385,8 +405,9 @@ impl RegistryServer {
                             .await
                     }
                     Method::DELETE => {
-                        let path = self.upload_path(last)?;
-                        std::fs::remove_file(&path).map_err(on_file("removing", &path))?;
+                        let upload = self.writing(last)?;
+                        std::fs::remove_file(&upload.path)
+                            .map_err(on_file("removing", &upload.path))?;
                         Ok(empty(StatusCode::NO_CONTENT))
                     }
                     _ => Err(refusal(
@@ -560,10 +581,32 @@ impl RegistryServer {
                 manifest.config().digest().to_string(),
             )
         })?;
+        // An image already here was checked, and its layers converted, when it was first put.
+        // Renewed, so that a prune leaves it for the tag to come.
+        let here = {
+            let (store, digest) = (self.store.clone(), digest.clone());
+            tokio::task::spawn_blocking(move || store.renew_image(&digest)).await??
+        };
+        // A conversion holds the expanded tree in memory. Keep one at a time
+        // across projects, even if the request ends while the worker is running.
+        static CONVERT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = if !here
+            && manifest
+                .layers()
+                .iter()
+                .any(|l| l.media_type().to_string() != store::EROFS_LAYER)
+        {
+            Some(CONVERT.acquire().await.expect("the semaphore stays open"))
+        } else {
+            None
+        };
         // Filing waits for the store's change under way: blocking work.
-        let (store, uploads) = (self.store.clone(), self.uploads.clone());
-        let config_digest = manifest.config().digest().digest().to_owned();
+        let store = self.store.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let _permit = permit;
+            if here {
+                return Ok(());
+            }
             store
                 .insert_image_manifest(&body, &config)
                 .map_err(|e| match e {
@@ -575,8 +618,6 @@ impl RegistryServer {
                     store::Error::Malformed(what) => invalid(what),
                     e => e.into(),
                 })?;
-            // Kept with the image now.
-            let _ = std::fs::remove_file(uploads.join(config_digest));
             Ok(())
         })
         .await??;
@@ -706,7 +747,11 @@ impl RegistryServer {
     /// A layer, streamed from its file, or a config.
     async fn get_blob(&self, digest: &str, with_body: bool) -> Result<Response<Body>> {
         let blob = blob_digest(digest)?;
-        let path = self.store.layer_path(&blob);
+        let path = if self.store.contains_layer(&blob) {
+            self.store.layer_path(&blob)
+        } else {
+            self.store.blob_path(&blob)
+        };
         let (len, body) = match tokio::fs::File::open(&path).await {
             Ok(file) => (
                 file.metadata()
@@ -764,11 +809,8 @@ impl RegistryServer {
             self.store.remove_layer(&blob).map_err(denied)?;
             return Ok(empty(StatusCode::ACCEPTED));
         }
-        let config = self.uploads.join(blob.digest());
-        match std::fs::remove_file(&config) {
-            Ok(()) => return Ok(empty(StatusCode::ACCEPTED)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(on_file("removing", &config)(e)),
+        if self.store.remove_blob(&blob).map_err(denied)? {
+            return Ok(empty(StatusCode::ACCEPTED));
         }
         if self.config(&blob)?.is_some() {
             return Err(refusal(
@@ -796,25 +838,29 @@ impl RegistryServer {
         tagged(name, "latest")?;
         if let Some(mount) = mount {
             let blob = blob_digest(mount)?;
-            if self.store.contains_layer(&blob) || self.config(&blob)?.is_some() {
+            if self.store.contains_layer(&blob)
+                || self.store.blob_path(&blob).is_file()
+                || self.config(&blob)?.is_some()
+            {
                 return Ok(self.blob_created(name, &blob));
             }
         }
 
         let uploads = self.uploads.clone();
-        tokio::task::spawn_blocking(move || sweep(&uploads)).await?;
+        tokio::task::spawn_blocking(move || sweep(&uploads.dir)).await?;
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let path = self.uploads.join(&id);
+        let path = self.uploads.dir.join(&id);
         // Another server's sweep takes a directory it finds empty and old, this one's too.
-        tokio::fs::create_dir_all(&self.uploads)
+        tokio::fs::create_dir_all(&self.uploads.dir)
             .await
-            .map_err(on_file("making", &self.uploads))?;
+            .map_err(on_file("making", &self.uploads.dir))?;
         tokio::fs::File::create(&path)
             .await
             .map_err(on_file("making", &path))?;
         if let Some(digest) = digest {
-            append(&path, body).await?;
-            return self.finish(name, &path, digest).await;
+            let upload = self.writing(&id)?;
+            append(&upload.path, body, UPLOAD_LIMIT).await?;
+            return self.finish(name, upload, digest).await;
         }
         Ok(self.upload_accepted(name, &id, StatusCode::ACCEPTED, 0))
     }
@@ -831,10 +877,11 @@ impl RegistryServer {
         B: http_body::Body<Data = Bytes>,
         B::Error: std::fmt::Display,
     {
-        let path = self.upload_path(id)?;
-        let len = tokio::fs::metadata(&path)
+        let upload = self.writing(id)?;
+        let path = &upload.path;
+        let len = tokio::fs::metadata(path)
             .await
-            .map_err(on_file("reading", &path))?
+            .map_err(on_file("reading", path))?
             .len();
         if let Some(range) = range {
             let start = range
@@ -844,7 +891,7 @@ impl RegistryServer {
                 return Ok(self.upload_accepted(name, id, StatusCode::RANGE_NOT_SATISFIABLE, len));
             }
         }
-        let len = append(&path, body).await?;
+        let len = append(path, body, UPLOAD_LIMIT).await?;
         Ok(self.upload_accepted(name, id, StatusCode::ACCEPTED, len))
     }
 
@@ -860,22 +907,23 @@ impl RegistryServer {
         B: http_body::Body<Data = Bytes>,
         B::Error: std::fmt::Display,
     {
-        let path = self.upload_path(id)?;
-        append(&path, body).await?;
+        let upload = self.writing(id)?;
+        let path = &upload.path;
+        append(path, body, UPLOAD_LIMIT).await?;
         let digest = digest
             .ok_or_else(|| refusal(StatusCode::BAD_REQUEST, "DIGEST_INVALID", "no digest given"))?;
-        self.finish(name, &path, digest).await
+        self.finish(name, upload, digest).await
     }
 
     /// File the whole upload at `path`, if it is `digest`: an EROFS image as a layer, anything
-    /// else as a config. The upload is gone either way.
-    async fn finish(&self, name: &str, path: &Path, digest: &str) -> Result<Response<Body>> {
-        let (store, uploads) = (self.store.clone(), self.uploads.clone());
-        let (upload, digest) = (path.to_owned(), digest.to_owned());
+    /// else as a blob until a manifest says what it holds. The upload is gone either way.
+    async fn finish(&self, name: &str, upload: Upload, digest: &str) -> Result<Response<Body>> {
+        let store = self.store.clone();
+        let digest = digest.to_owned();
         // Reading the whole of it is blocking work.
         let filed = tokio::task::spawn_blocking(move || {
-            let filed = file_upload(&store, &uploads, &upload, &digest);
-            let _ = std::fs::remove_file(&upload);
+            let filed = file_upload(&store, &upload.path, &digest);
+            let _ = std::fs::remove_file(&upload.path);
             filed
         })
         .await??;
@@ -955,9 +1003,22 @@ impl RegistryServer {
 
     /// The config `blob`: one waiting for its manifest, or one an image keeps.
     fn config(&self, blob: &Digest) -> Result<Option<Vec<u8>>> {
-        let waiting = self.uploads.join(blob.digest());
-        match std::fs::read(&waiting) {
-            Ok(config) => return Ok(Some(config)),
+        let waiting = self.store.blob_path(blob);
+        match File::open(&waiting) {
+            Ok(file) => {
+                let mut config = Vec::new();
+                file.take(LIMIT as u64 + 1)
+                    .read_to_end(&mut config)
+                    .map_err(on_file("reading", &waiting))?;
+                if config.len() > LIMIT {
+                    return Err(refusal(
+                        StatusCode::BAD_REQUEST,
+                        "MANIFEST_INVALID",
+                        "config exceeds 4 MiB",
+                    ));
+                }
+                return Ok(Some(config));
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(on_file("reading", &waiting)(e)),
         }
@@ -974,11 +1035,28 @@ impl RegistryServer {
     /// The file the upload `id` is written to. Nothing but an id this gave is taken for one,
     /// since it becomes a path.
     fn upload_path(&self, id: &str) -> Result<PathBuf> {
-        let path = self.uploads.join(id);
+        // One writer key for both spellings, even on a case-insensitive filesystem.
+        let path = self.uploads.dir.join(id.to_ascii_lowercase());
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || !path.is_file() {
             return Err(refusal(StatusCode::NOT_FOUND, "BLOB_UPLOAD_UNKNOWN", id));
         }
         Ok(path)
+    }
+
+    fn writing(&self, id: &str) -> Result<Upload> {
+        let mut writing = self.uploads.writing.lock().unwrap();
+        let path = self.upload_path(id)?;
+        if !writing.insert(path.clone()) {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                "BLOB_UPLOAD_INVALID",
+                "upload busy",
+            ));
+        }
+        Ok(Upload {
+            path,
+            uploads: self.uploads.clone(),
+        })
     }
 
     /// Where an upload has got to: `len` bytes of it, which is what `Range` says.
@@ -1024,9 +1102,8 @@ impl RegistryServer {
     }
 }
 
-/// Drop what pushes left in the temp directory and never finished once it is [`UPLOAD_GRACE`]
-/// old -- uploads, and configs no manifest named -- this server's or any other's, and a
-/// directory left empty, which is a server's that is gone or has nothing in hand.
+/// Drop unfinished uploads older than [`UPLOAD_GRACE`] from any server and remove
+/// each upload directory left empty.
 fn sweep(uploads: &Path) {
     let old = |path: &Path| {
         std::fs::metadata(path)
@@ -1059,9 +1136,8 @@ fn sweep(uploads: &Path) {
 }
 
 /// File the upload at `path`, which has to be `digest`: as a layer if it is an EROFS image this
-/// host writes the same -- the layer is then the blob -- else, if it is small enough to be a
-/// config, in `uploads` until a manifest names it.
-fn file_upload(store: &Store, uploads: &Path, path: &Path, digest: &str) -> Result<Digest> {
+/// host writes the same, otherwise as an opaque blob until a manifest names its type.
+fn file_upload(store: &Store, path: &Path, digest: &str) -> Result<Digest> {
     let invalid = |what: String| refusal(StatusCode::BAD_REQUEST, "DIGEST_INVALID", what);
     let blob = blob_digest(digest)?;
     let opened = || File::open(path).map_err(on_file("opening", path));
@@ -1089,18 +1165,14 @@ fn file_upload(store: &Store, uploads: &Path, path: &Path, digest: &str) -> Resu
     let len = std::fs::metadata(path)
         .map_err(on_file("reading", path))?
         .len();
-    if len > LIMIT as u64 {
+    if len > LAYER_LIMIT {
         return Err(refusal(
             StatusCode::BAD_REQUEST,
             "BLOB_UPLOAD_INVALID",
-            format!("{digest} is not an EROFS image, and too large to be a config"),
+            "a layer exceeds 2 GiB",
         ));
     }
-    let waiting = uploads.join(blob.digest());
-    std::fs::rename(path, &waiting).map_err(|e| {
-        let account = format!("moving {} to {}: {e}", path.display(), waiting.display());
-        failed_on_host(e.kind(), account)
-    })?;
+    store.keep_blob(&blob, path)?;
     Ok(blob)
 }
 
@@ -1281,7 +1353,7 @@ fn paged(items: Vec<String>, n: Option<&str>, last: Option<&str>) -> Result<(Vec
 }
 
 /// Append what `body` carries to the upload at `path`, and answer with how long it is now.
-async fn append<B>(path: &Path, body: B) -> Result<u64>
+async fn append<B>(path: &Path, body: B, limit: u64) -> Result<u64>
 where
     B: http_body::Body<Data = Bytes>,
     B::Error: std::fmt::Display,
@@ -1291,6 +1363,11 @@ where
         .open(path)
         .await
         .map_err(on_file("opening", path))?;
+    let mut len = file
+        .metadata()
+        .await
+        .map_err(on_file("reading", path))?
+        .len();
     let mut body = std::pin::pin!(body);
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| {
@@ -1301,14 +1378,23 @@ where
             )
         })?;
         if let Ok(data) = frame.into_data() {
+            len = len.saturating_add(data.len() as u64);
+            if len > limit {
+                drop(file);
+                let _ = tokio::fs::remove_file(path).await;
+                return Err(refusal(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "SIZE_INVALID",
+                    format!("a blob exceeds {limit} bytes"),
+                ));
+            }
             file.write_all(&data)
                 .await
                 .map_err(on_file("writing", path))?;
         }
     }
     file.flush().await.map_err(on_file("writing", path))?;
-    let written = file.metadata().await.map_err(on_file("reading", path))?;
-    Ok(written.len())
+    Ok(len)
 }
 
 fn empty(status: StatusCode) -> Response<Body> {
@@ -1438,6 +1524,223 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_chunks_at_the_same_offset_append_only_once() {
+        let scratch = Scratch::new("offset");
+        let server = &scratch.1;
+        let (_, headers, _) =
+            send(server, Method::POST, "/images/v2/app/blobs/uploads/", b"").await;
+        let id = header(&headers, "docker-upload-uuid");
+        let patch =
+            || server.patch_upload("app", id, Some("0-0"), Full::new(Bytes::from_static(b"x")));
+        let held = server.writing(id).unwrap();
+        let other = server.clone();
+        let busy = other
+            .patch_upload(
+                "app",
+                &id.to_ascii_uppercase(),
+                Some("0-0"),
+                Full::new(Bytes::from_static(b"y")),
+            )
+            .await;
+        assert!(matches!(busy, Err(e) if e.status == StatusCode::CONFLICT));
+        drop(other);
+        drop(held);
+        assert!(matches!(patch().await, Ok(r) if r.status() == StatusCode::ACCEPTED));
+        assert!(matches!(patch().await, Ok(r) if r.status() == StatusCode::RANGE_NOT_SATISFIABLE));
+        assert_eq!(
+            std::fs::read(server.upload_path(id).unwrap()).unwrap(),
+            b"x"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chunk_over_the_upload_limit_removes_the_partial_blob() {
+        let scratch = Scratch::new("oversized");
+        let server = &scratch.1;
+        let path = server.uploads.dir.join("chunk");
+        std::fs::write(&path, b"abc").unwrap();
+        let chunk = || Full::new(Bytes::from_static(b"x"));
+        assert!(matches!(append(&path, chunk(), 4).await, Ok(4)));
+        assert_eq!(
+            append(&path, chunk(), 4).await.unwrap_err().status,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn pushed_archives_boot_as_erofs_and_still_serve_their_original_bytes_after_prune() {
+        for compressed in [
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            "application/vnd.docker.image.rootfs.diff.tar.gzip",
+        ] {
+            let scratch = Scratch::new("archives");
+            let server = &scratch.1;
+            let tree = FsTree::from_erofs(io::Cursor::new(erofs(b"archive"))).unwrap();
+            let mut tar = Vec::new();
+            tree.to_changeset(&MediaType::ImageLayer, &mut tar).unwrap();
+            let tree = FsTree::from_erofs(io::Cursor::new(erofs(b"second"))).unwrap();
+            let mut second = Vec::new();
+            tree.to_changeset(&MediaType::ImageLayer, &mut second)
+                .unwrap();
+            let mut gzip = Vec::new();
+            tree.to_changeset(&MediaType::ImageLayerGzip, &mut gzip)
+                .unwrap();
+            let config = config(&[&tar, &second]);
+            let body = manifest(
+                &config,
+                &[
+                    ("application/vnd.oci.image.layer.v1.tar", &tar),
+                    (compressed, &gzip),
+                ],
+            );
+            for blob in [&tar, &gzip, &config] {
+                let post = format!("/images/v2/app/blobs/uploads/?digest={}", sha256(blob));
+                assert_eq!(
+                    send(server, Method::POST, &post, blob).await.0,
+                    StatusCode::CREATED
+                );
+            }
+            let uri = "/images/v2/app/manifests/v1";
+            let mut wrong: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            wrong["config"]["size"] = json!(0);
+            assert_eq!(
+                send(
+                    server,
+                    Method::PUT,
+                    uri,
+                    &serde_json::to_vec(&wrong).unwrap()
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+            let (status, headers, answer) = send(server, Method::PUT, uri, &body).await;
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "{}",
+                String::from_utf8_lossy(&answer)
+            );
+            assert_eq!(
+                header(&headers, "docker-content-digest"),
+                sha256(&body).to_string()
+            );
+            scratch.0.prune(Duration::ZERO).unwrap();
+            let (_, stack) = scratch.0.get_image(&sha256(&body)).unwrap().unwrap();
+            assert_eq!(stack.len(), 2);
+            // Another image over the same layers finds them converted.
+            for (blob, local) in [&tar, &gzip].into_iter().zip(&stack) {
+                let origin = scratch.0.get_layer_origin(&sha256(blob)).unwrap();
+                assert_eq!(origin.as_ref(), Some(local));
+            }
+            let other = "/images/v2/app/manifests/v2";
+            let mut next = body.clone();
+            next.push(b'\n');
+            assert_eq!(
+                send(server, Method::PUT, other, &next).await.0,
+                StatusCode::CREATED
+            );
+            assert_eq!(
+                scratch.0.get_image(&sha256(&next)).unwrap().unwrap().1,
+                stack
+            );
+            let mut wrong: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            wrong["layers"][0]["mediaType"] = json!(compressed);
+            let wrong = serde_json::to_vec(&wrong).unwrap();
+            assert_eq!(
+                send(server, Method::PUT, other, &wrong).await.0,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(send(server, Method::GET, other, b"").await.2, next);
+            for (local, expected) in stack.into_iter().zip([b"archive".as_slice(), b"second"]) {
+                let layer = scratch.0.get_layer(&local).unwrap().unwrap();
+                assert!(
+                    matches!(layer.entry(b"etc/hostname").unwrap(),Some(Entry::File { data, .. }) if data == expected)
+                );
+            }
+            assert_eq!(send(server, Method::GET, uri, b"").await.2, body);
+            for blob in [&tar, &gzip, &config] {
+                let path = format!("/images/v2/app/blobs/{}", sha256(blob));
+                assert_eq!(send(server, Method::GET, &path, b"").await.2, *blob);
+                assert_eq!(
+                    send(server, Method::DELETE, &path, b"").await.0,
+                    StatusCode::METHOD_NOT_ALLOWED
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn data_after_the_tar_end_marker_leaves_the_tag_alone() {
+        let scratch = Scratch::new("trailing-data");
+        let server = &scratch.1;
+        let (_, original) = push(server, "app", Some("latest"), &erofs(b"old")).await;
+        let mut tar = vec![0; 1536];
+        tar[1024] = 1;
+        let config = config(&[&tar]);
+        for blob in [&tar, &config] {
+            let post = format!("/images/v2/app/blobs/uploads/?digest={}", sha256(blob));
+            assert_eq!(
+                send(server, Method::POST, &post, blob).await.0,
+                StatusCode::CREATED
+            );
+        }
+        let body = manifest(&config, &[("application/vnd.oci.image.layer.v1.tar", &tar)]);
+        let uri = "/images/v2/app/manifests/latest";
+        let (status, _, answer) = send(server, Method::PUT, uri, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&answer).contains("tar end marker"));
+        assert_eq!(
+            sha256(&send(server, Method::GET, uri, b"").await.2),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_diff_id_or_gzip_checksum_does_not_move_a_tag() {
+        let scratch = Scratch::new("wrong-diff");
+        let server = &scratch.1;
+        let (_, original) = push(server, "app", Some("latest"), &erofs(b"old")).await;
+        let tree = FsTree::new();
+        let mut gzip = Vec::new();
+        tree.to_changeset(&MediaType::ImageLayerGzip, &mut gzip)
+            .unwrap();
+        let mut tar = Vec::new();
+        tree.to_changeset(&MediaType::ImageLayer, &mut tar).unwrap();
+        let mut corrupt = gzip.clone();
+        let trailer = corrupt.len() - 8;
+        corrupt[trailer] ^= 1;
+        for (gzip, config, wrong_diff) in [
+            (gzip, config(&[b"wrong"]), true),
+            (corrupt, config(&[&tar]), false),
+        ] {
+            for blob in [&gzip, &config] {
+                let post = format!("/images/v2/app/blobs/uploads/?digest={}", sha256(blob));
+                assert_eq!(
+                    send(server, Method::POST, &post, blob).await.0,
+                    StatusCode::CREATED
+                );
+            }
+            let body = manifest(
+                &config,
+                &[("application/vnd.oci.image.layer.v1.tar+gzip", &gzip)],
+            );
+            let uri = "/images/v2/app/manifests/latest";
+            let (status, _, answer) = send(server, Method::PUT, uri, &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                String::from_utf8_lossy(&answer).contains("diff_id"),
+                wrong_diff
+            );
+            assert_eq!(
+                sha256(&send(server, Method::GET, uri, b"").await.2),
+                original
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn what_is_pushed_comes_back_as_it_was() {
         let scratch = Scratch::new("push");
         let server = &scratch.1;
@@ -1468,6 +1771,21 @@ mod tests {
         );
         let (status, _, _) = send(server, Method::POST, &post, &config).await;
         assert_eq!(status, StatusCode::CREATED);
+
+        let mut wrong: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+        wrong["layers"][0]["size"] = json!(0);
+        let wrong = serde_json::to_vec(&wrong).unwrap();
+        assert_eq!(
+            send(
+                server,
+                Method::PUT,
+                "/images/v2/team/app/manifests/v1",
+                &wrong
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
 
         let (status, headers, _) = send(
             server,
@@ -1847,7 +2165,7 @@ mod tests {
             let server = RegistryServer::new(scratch.0.clone(), "/images")
                 .unwrap()
                 .with_host_paths(host_paths);
-            let uploads = server.uploads.clone();
+            let uploads = server.uploads.dir.clone();
             std::fs::remove_dir_all(&uploads).unwrap();
             std::fs::write(&uploads, b"not a directory").unwrap();
             let post = "/images/v2/app/blobs/uploads/";

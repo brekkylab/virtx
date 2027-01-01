@@ -3032,6 +3032,67 @@ async fn an_image_s_environment_is_its_own_though_another_has_its_layers(home: H
     close(own).await;
 }
 
+/// A pushed tar layer must land above the base when the sandbox boots.
+async fn a_sandbox_reads_a_pushed_tar_layer_above_its_base(home: Home) {
+    use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
+
+    let server = virtx_uvm::RegistryServer::new(home.images.clone(), "/images").unwrap();
+    let alpine = home
+        .images
+        .get_tag(&ALPINE.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let (manifest, config) = home.images.get_image_manifest(&alpine).unwrap().unwrap();
+    let mut manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    let mut config: Value = serde_json::from_slice(&config).unwrap();
+    let upload = async |bytes: Vec<u8>, media: &str| {
+        let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+        let size = bytes.len();
+        let request = Request::post(format!(
+            "/images/v2/imported/blobs/uploads/?digest={digest}"
+        ))
+        .body(Body::from(bytes))
+        .unwrap();
+        assert_eq!(server.handle(request).await.status(), 201);
+        json!({"mediaType":media,"digest":digest,"size":size})
+    };
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(6);
+    tar.append_data(&mut header, "etc/alpine-release", &b"pushed"[..])
+        .unwrap();
+    let layer = upload(
+        tar.into_inner().unwrap(),
+        "application/vnd.oci.image.layer.v1.tar",
+    )
+    .await;
+    config["rootfs"]["diff_ids"]
+        .as_array_mut()
+        .unwrap()
+        .push(layer["digest"].clone());
+    manifest["layers"].as_array_mut().unwrap().push(layer);
+    manifest["config"] = upload(
+        serde_json::to_vec(&config).unwrap(),
+        "application/vnd.oci.image.config.v1+json",
+    )
+    .await;
+    let request = Request::put("/images/v2/imported/manifests/latest")
+        .body(Body::from(serde_json::to_vec(&manifest).unwrap()))
+        .unwrap();
+    assert_eq!(server.handle(request).await.status(), 201);
+    let sandbox = home
+        .sandbox(&SandboxCreateArgs::new("imported:latest"), None)
+        .await;
+    let (lines, code) = run(&sandbox, &["cat", "/etc/alpine-release"], None)
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(lines, ["pushed"]);
+    close(sandbox).await;
+}
+
 /// A build's machine takes no snapshot: its root image is the step's own, and its disk is in
 /// the temp directory, no home's.
 async fn a_build_s_machine_takes_no_snapshot(home: Home) {
@@ -5024,6 +5085,7 @@ fn main() -> ExitCode {
         a_guest_that_halts_ends_its_machine_and_its_jobs,
         a_shape_whose_restores_do_not_come_up_boots_without_its_snapshot,
         an_image_s_environment_is_its_own_though_another_has_its_layers,
+        a_sandbox_reads_a_pushed_tar_layer_above_its_base,
         a_build_s_machine_takes_no_snapshot,
         a_machine_has_the_host_s_clock,
         a_restore_that_fails_boots_in_full_and_leaves_the_snapshot_to_the_next,

@@ -56,6 +56,10 @@ const ALPINE: &str = "alpine:3.20";
 /// An image on glibc and bash, as most are: the base of Python's.
 const DEBIAN: &str = "debian:bookworm-slim";
 
+/// Debian's release whose CRIU, 4.1, knows the vDSO of an x86_64 kernel since 6.13; the one before
+/// it has 3.17, which takes it for a broken one.
+const DEBIAN_WITH_CRIU: &str = "debian:trixie-slim";
+
 /// The image a GPU sandbox is made of: edge, the one Alpine whose repositories carry venus's
 /// guest driver (`mesa-vulkan-virtio`); no stable branch does yet. Pulled only for the GPU's
 /// test.
@@ -2697,6 +2701,33 @@ async fn a_sandbox_bridges_a_network_namespace_as_a_container_engine_does(home: 
     close(sandbox).await;
 }
 
+/// CRIU in a sandbox checkpoints a process, which is then gone, and restores it: with its pid, and
+/// going on from what it held in memory.
+async fn a_sandbox_s_process_is_checkpointed_and_restored(home: Home) {
+    let mut args = SandboxCreateArgs::new(DEBIAN_WITH_CRIU);
+    args.memory_mib = Some(1024);
+    let sandbox = home.sandbox(&args, None).await;
+    let criu =
+        "{ apt-get update && apt-get install -y --no-install-recommends criu; } >/tmp/apt 2>&1 \\
+            || { tail -5 /tmp/apt; exit 9; }
+        cd /tmp && mkdir kept
+        criu check >said 2>&1 || { cat said; exit 1; }
+        setsid sh -c 'i=0; while :; do i=$((i + 1)); echo $i > /tmp/count; sleep 0.05; done' \\
+            </dev/null >/dev/null 2>&1 &
+        pid=$!
+        until [ \"$(cat count 2>/dev/null)\" -ge 20 ] 2>/dev/null; do sleep 0.05; done
+        criu dump -t $pid -D kept >said 2>&1 || { tail -5 said; exit 2; }
+        wait $pid
+        at=$(cat count); rm count
+        criu restore -d -D kept >said 2>&1 || { tail -5 said; exit 3; }
+        until [ -s count ]; do sleep 0.05; done
+        kill -0 $pid || exit 4
+        [ \"$(cat count)\" -gt $at ] || exit 5";
+    let ran = run(&sandbox, &["sh", "-c", criu], None).await.unwrap();
+    assert_eq!(ran, (vec![], 0));
+    close(sandbox).await;
+}
+
 async fn a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config(home: Home) {
     let mut args = SandboxCreateArgs::new(DEBIAN);
     args.memory_mib = Some(1024);
@@ -5049,9 +5080,9 @@ fn main() -> ExitCode {
     // the feature, the test fails -- the sandbox is refused -- rather than passing on nothing.
     let gpu = env::var_os("VIRTX_TEST_GPU").is_some_and(|v| v == "1");
     let pulled: &[&str] = if gpu {
-        &[ALPINE, DEBIAN, GPU_IMAGE]
+        &[ALPINE, DEBIAN, DEBIAN_WITH_CRIU, GPU_IMAGE]
     } else {
-        &[ALPINE, DEBIAN]
+        &[ALPINE, DEBIAN, DEBIAN_WITH_CRIU]
     };
     // Through Docker Hub's mirror, as a server with `registry_mirror` pulls: Docker Hub's own
     // limit on anonymous pulls is per address, which a runner shares with its whole network.
@@ -5145,6 +5176,7 @@ fn main() -> ExitCode {
         a_sandbox_s_port_on_local_is_reached_while_it_is_taken,
         a_sandbox_s_iptables_adds_the_rules_a_container_engine_does,
         a_sandbox_bridges_a_network_namespace_as_a_container_engine_does,
+        a_sandbox_s_process_is_checkpointed_and_restored,
         the_embedder_decides_and_hears_of_each_flow_to_the_internet,
         a_sandbox_of_an_image_on_glibc_runs_its_programs_under_its_config,
         a_sandbox_stands_in_its_image_s_working_directory_where_no_layer_has_it,

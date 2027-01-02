@@ -268,14 +268,24 @@ fn token(dir: &Path, sign_in: &SignIn, refused: bool) -> anyhow::Result<Kept> {
 fn logout(dir: &Path, sign_in: &SignIn) -> anyhow::Result<()> {
     let session = Session::new(dir, sign_in);
     let _lock = session.lock()?;
-    if let Some(refresh) = session.kept()?
-        && let Ok(provider) = discover(sign_in)
-    {
-        provider.revoke(&refresh);
-    }
+    // With no session kept there is none to end.
+    let revoked = match session.kept()? {
+        Some(refresh) => discover(sign_in).and_then(|provider| provider.revoke(&refresh)),
+        None => Ok(true),
+    };
+    // Forgotten here whatever the provider answered.
     session.forget()?;
     session.forget_id()?;
-    eprintln!("Signed out.");
+    match revoked {
+        Ok(true) => eprintln!("Signed out."),
+        Ok(false) => eprintln!(
+            "Signed out here; the provider offers no way to end a session, so it ends when it expires."
+        ),
+        Err(why) => bail!(
+            "signed out here, but the provider could not be told to end the session: {why:#}; \
+             a copy of its refresh token works until it expires"
+        ),
+    }
     Ok(())
 }
 
@@ -384,6 +394,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Sign out of a session at a provider of the test's own, which answers a revocation with
+    /// `status`, or names no endpoint for one where it is `None`.
+    fn logout_of(status: Option<u16>) -> anyhow::Result<()> {
+        use axum::{Json, Router, http::StatusCode, routing};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let mut document = json!({ "issuer": issuer, "token_endpoint": format!("{issuer}/token") });
+        let mut app = Router::new();
+        if let Some(status) = status {
+            document["revocation_endpoint"] = json!(format!("{issuer}/revoke"));
+            let status = StatusCode::from_u16(status).unwrap();
+            app = app.route("/revoke", routing::post(move || async move { status }));
+        }
+        let app = app.route(
+            "/.well-known/openid-configuration",
+            routing::get(move || async move { Json(document) }),
+        );
+        runtime.spawn(async move { axum::serve(listener, app).await });
+        signs_out(issuer)
+    }
+
+    /// Sign out of a session kept of `issuer`, which leaves none kept whatever comes of it.
+    fn signs_out(issuer: String) -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("virtx-cli-out-{}", uuid::Uuid::new_v4()));
+        let sign_in = SignIn {
+            issuer,
+            client_id: "virtx".into(),
+            client_secret: None,
+        };
+        let session = Session::new(&dir, &sign_in);
+        session.keep("refresh").unwrap();
+        let kept = Kept {
+            token: "id".into(),
+            expires_at: u64::MAX,
+        };
+        session.keep_id(&kept).unwrap();
+        let said = logout(&dir, &sign_in);
+        assert!(session.kept().unwrap().is_none() && session.kept_id().is_none());
+        // Nothing is left to end, so nothing is asked.
+        logout(&dir, &sign_in).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        said
+    }
+
+    #[test]
+    fn logout_fails_where_the_provider_did_not_end_the_session() {
+        logout_of(Some(200)).unwrap();
+        // No endpoint to ask is no failure.
+        logout_of(None).unwrap();
+
+        for (said, why) in [
+            (logout_of(Some(500)), "/revoke answered 500"),
+            (logout_of(Some(400)), "/revoke answered 400"),
+            // Nothing listens there.
+            (
+                signs_out("http://127.0.0.1:1".into()),
+                "reading http://127.0.0.1:1/",
+            ),
+        ] {
+            let said = said.unwrap_err().to_string();
+            assert!(said.starts_with("signed out here, but"), "{said}");
+            assert!(said.contains(why), "{said}");
+        }
+    }
+
     #[test]
     #[ignore = "against the fixture's provider, as `cargo xtask test` runs it"]
     fn login_asks_for_no_code_while_a_session_kept_gives_a_token_unless_forced() {
@@ -419,7 +497,7 @@ mod tests {
         assert!(!signs_in(false));
         assert!(session.kept_id().unwrap().expires_at - now() > FRESH_FOR);
         let lasting = session.kept().unwrap().unwrap();
-        discover(&sign_in).unwrap().revoke(&lasting);
+        assert!(discover(&sign_in).unwrap().revoke(&lasting).unwrap());
         assert!(
             signs_in(false),
             "a session ended at the provider is signed in again"

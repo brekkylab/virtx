@@ -171,17 +171,23 @@ pub(crate) async fn run(server: ServerArgs, command: ImageCommand) -> u8 {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    match execute(&server, command).await {
+    let token = server::token();
+    let tokenless = token.is_none() && server::host(&server).is_some();
+    match execute(&server, token, command).await {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("virtx: {}", report(&error));
+            eprintln!("virtx: {}", said(&error, tokenless));
             if error.is::<Interrupted>() { 130 } else { 1 }
         }
     }
 }
 
-async fn execute(server: &ServerArgs, command: ImageCommand) -> anyhow::Result<()> {
-    let client = server::connect(server).await?;
+async fn execute(
+    server: &ServerArgs,
+    token: Option<String>,
+    command: ImageCommand,
+) -> anyhow::Result<()> {
+    let client = server::connect(server, token).await?;
     let done = dispatch(&client, command).await;
     client.close().await;
     done
@@ -202,10 +208,66 @@ async fn dispatch(client: &Client, command: ImageCommand) -> anyhow::Result<()> 
     }
 }
 
+/// What `error` says to a person: its [`report`], a refusal in a registry's shape spelled as its
+/// codes and messages, and, where the server refused a request for its credentials (`401` or
+/// `403`) and `tokenless`, a host reached without a token, where a token goes.
+fn said(error: &anyhow::Error, tokenless: bool) -> String {
+    let mut said = spelled(error, |cause| {
+        let refusal = cause.downcast_ref::<crate::Error>()?;
+        let crate::Error::Refusal { status, body, .. } = refusal else {
+            return None;
+        };
+        let why = registry_errors(body.as_deref()?)?;
+        let reason = ::http::StatusCode::from_u16(*status)
+            .ok()
+            .and_then(|status| status.canonical_reason())
+            .unwrap_or("");
+        Some(format!("the server answered {status} {reason}: {why}"))
+    });
+    let unauthorized = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<crate::Error>())
+        .any(|refused| matches!(refused.status(), Some(401 | 403)));
+    if tokenless && unauthorized {
+        said.push_str(&format!("; set {} to a token or an API key", server::TOKEN));
+    }
+    said
+}
+
+/// The codes and messages of `body`, a registry's `{"errors": [{"code", "message"}]}`, as
+/// `CODE message`, joined by `; `: none for a body in any other shape, or with no errors.
+fn registry_errors(body: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Errors {
+        errors: Vec<ErrorItem>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ErrorItem {
+        code: String,
+        #[serde(default)]
+        message: String,
+    }
+    let Errors { errors } = serde_json::from_str(body).ok()?;
+    let errors: Vec<_> = errors
+        .iter()
+        .map(|e| format!("{} {}", e.code, e.message).trim().to_owned())
+        .collect();
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
 /// The error and its causes, as `cause: cause`, each cause its parent already spells skipped.
 pub(crate) fn report(error: &anyhow::Error) -> String {
+    spelled(error, |_| None)
+}
+
+/// The error and its causes as [`report`] gives them, a cause that `spell` spells as it says.
+fn spelled(
+    error: &anyhow::Error,
+    spell: impl Fn(&(dyn std::error::Error + 'static)) -> Option<String>,
+) -> String {
     let mut text = String::new();
-    for cause in error.chain().map(ToString::to_string) {
+    for cause in error.chain() {
+        let cause = spell(cause).unwrap_or_else(|| cause.to_string());
         if text.ends_with(&cause) {
             continue;
         }
@@ -448,6 +510,116 @@ mod tests {
         let after = Cli::try_parse_from(["virtx", "images", "--server", "./s"]).unwrap();
         assert_eq!(before.server, after.server);
         assert_eq!(before.server.server.as_deref(), Some(Path::new("./s")));
+    }
+
+    #[tokio::test]
+    async fn a_host_refusing_a_request_without_a_token_says_where_one_goes() {
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        // The hosted registry's `401`, in its own shape, to every request.
+        let refuse = async || {
+            (
+                ::http::StatusCode::UNAUTHORIZED,
+                [("content-type", "application/json")],
+                r#"{"errors":[{"code":"UNAUTHORIZED","message":"Unauthorized"}]}"#,
+            )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let router = Router::new().fallback(refuse);
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let server = ServerArgs {
+            host: Some(url),
+            project: None,
+            server: None,
+        };
+        let ls = || {
+            ImageCommand::Ls(LsArgs {
+                digests: false,
+                quiet: true,
+            })
+        };
+
+        let error = execute(&server, None, ls()).await.unwrap_err();
+        let message = said(&error, true);
+        assert!(
+            message.contains("401 Unauthorized")
+                && message.contains("UNAUTHORIZED Unauthorized")
+                && message.ends_with("; set VIRTX_TOKEN to a token or an API key"),
+            "{message}"
+        );
+
+        // A token went out, and was refused: the refusal alone.
+        let error = execute(&server, Some("vx_sk_x".into()), ls())
+            .await
+            .unwrap_err();
+        let message = said(&error, false);
+        assert!(message.contains("UNAUTHORIZED Unauthorized"), "{message}");
+        assert!(!message.contains("VIRTX_TOKEN"), "{message}");
+    }
+
+    #[test]
+    fn a_registry_s_refusal_reads_as_its_codes_and_messages() {
+        let refusal = |body: &str| {
+            anyhow::Error::new(crate::Error::Refusal {
+                retry_after: None,
+                status: 401,
+                description: "not the server's answer (application/json, 61 bytes)".into(),
+                body: Some(body.into()),
+            })
+            .context("listing")
+        };
+        let refused = refusal(r#"{"errors":[{"code":"UNAUTHORIZED","message":"Unauthorized"}]}"#);
+        assert_eq!(
+            said(&refused, false),
+            "listing: the server answered 401 Unauthorized: UNAUTHORIZED Unauthorized"
+        );
+        let two =
+            refusal(r#"{"errors":[{"code":"DENIED","message":"no"},{"code":"NAME_UNKNOWN"}]}"#);
+        assert_eq!(
+            said(&two, false),
+            "listing: the server answered 401 Unauthorized: DENIED no; NAME_UNKNOWN"
+        );
+        // No errors, or another shape: the refusal as the wire read it.
+        for body in [r#"{"errors":[]}"#, r#"{"detail":"no"}"#, "<html></html>"] {
+            assert_eq!(
+                said(&refusal(body), false),
+                "listing: the server answered 401 Unauthorized; \
+                 not the server's answer (application/json, 61 bytes)"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_refusal_of_credentials_without_a_token_says_where_one_goes() {
+        const HINT: &str = "; set VIRTX_TOKEN to a token or an API key";
+        let refusal = |status| {
+            anyhow::Error::new(crate::Error::Refusal {
+                retry_after: None,
+                status,
+                description: "not the server's answer (text/html, 9 bytes)".into(),
+                body: Some("<p>no</p>".into()),
+            })
+            .context("listing")
+        };
+        assert_eq!(
+            said(&refusal(401), true),
+            format!(
+                "listing: the server answered 401 Unauthorized; \
+                 not the server's answer (text/html, 9 bytes){HINT}"
+            )
+        );
+        let forbidden = anyhow::Error::new(crate::Error::Status(
+            403,
+            "forbidden: not yours".into(),
+            crate::Members::default(),
+        ));
+        assert!(said(&forbidden, true).ends_with(HINT));
+        assert!(!said(&refusal(401), false).contains("VIRTX_TOKEN"));
+        assert!(!said(&refusal(404), true).contains("VIRTX_TOKEN"));
+        let gone = anyhow::Error::new(crate::Error::Transport("connection reset".into()));
+        assert_eq!(said(&gone, true), "connection reset");
     }
 
     #[test]

@@ -152,6 +152,8 @@ The program is the same wherever the server runs. To use another server, replace
    export VIRTX_API_KEY=vx_sk_...
    ```
 
+   The [`virtx` command](/docs/reference/cli/) reads the key from `VIRTX_TOKEN` instead: `export VIRTX_TOKEN=$VIRTX_API_KEY`. It sends the key to whichever server `--host` names.
+
 4. Replace `Client.spawn()` with a client that connects to VirtX cloud with the key:
 
 <Tabs syncKey="lang">

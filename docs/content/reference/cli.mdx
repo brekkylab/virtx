@@ -56,7 +56,7 @@ virtx rmi jq:latest
 ### Which server
 
 Without options, the command starts `virtx-stdio` of its own version, fetched into the cache the first time, or the program `--server` (`$VIRTX_STDIO`) names.
-`--host URL` (`$VIRTX_HOST`) reaches a server over HTTP instead, with `$VIRTX_TOKEN` as its bearer token; the token comes from the environment alone, so it is never on a command line.
+`--host URL` (`$VIRTX_HOST`) reaches a server over HTTP instead, with `$VIRTX_TOKEN` as its bearer token, a token or an API key; the token comes from the environment alone, so it is never on a command line. A `401` or `403` to a command run without one ends its message with `set VIRTX_TOKEN to a token or an API key`.
 
 `--project NAME` (`$VIRTX_PROJECT`) names the project the requests belong to, a project of the user's by its name or any by its id, sent as the `virtx-project` header; without it, the requests are in the user's own, `default`.
 

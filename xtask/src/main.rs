@@ -21,7 +21,7 @@ usage: cargo xtask init     [--force]
        cargo xtask run      <cargo run args>... [-- <program args>...]
        cargo xtask test     [<cargo test args>... [-- <test harness args>...]]
        cargo xtask test     --no-run
-       cargo xtask test     abin
+       cargo xtask test     abin [--locked]
        cargo xtask fixture  -- <command>...
        cargo xtask fixture  --serve
 
@@ -79,7 +79,7 @@ components:
   --debug         builds unoptimized
   --target <triple>   (build) cross-compiles the client to <triple>; the servers and abin are
                       built for this host and its guest only
-  --locked        (build) passes --locked to cargo
+  --locked        (build, test abin) passes --locked to cargo
   --client        (check) checks the client only, even where the servers could be checked
   --gpu           (clippy) the servers with their `gpu` feature, the GPU libraries built first
   --with-abin     (archive) puts the abin and alib that were built in the archives too;
@@ -1036,7 +1036,7 @@ fn build(options: &Options) -> anyhow::Result<()> {
         build_servers(options)?;
     }
     if options.has(Component::Abin) {
-        abin::build(options.debug, &options.out().join("abin"))?;
+        abin::build(options)?;
     }
     let out = match &options.target {
         Some(target) => target_path().join(target).join(options.profile()),
@@ -1950,7 +1950,8 @@ fn test(args: Vec<OsString>) -> anyhow::Result<()> {
     }
     match args.as_slice() {
         [] => test_all(),
-        [abin] if abin == "abin" => abin::test(),
+        [abin] if abin == "abin" => abin::test(false),
+        [abin, locked] if abin == "abin" && locked == "--locked" => abin::test(true),
         // virtx-rs's tests are against the fixture too.
         _ if args.iter().any(|arg| arg == "virtx") => {
             let fixture = Fixture::start()?;
@@ -2153,7 +2154,7 @@ fn compile_tests() -> anyhow::Result<()> {
     let servers = fixture_servers();
     compile_servers(&servers)?;
     if env::var_os(ABIN_BUILT).is_none() {
-        abin::build(servers.debug, &servers.out().join("abin"))?;
+        abin::build(&servers)?;
     }
     for (name, _, commands) in PACKAGES {
         for argv in commands
@@ -2308,7 +2309,7 @@ impl Fixture {
         if env::var_os(ABIN_BUILT).is_some() && abin.is_dir() {
             eprintln!("xtask: abin as built already, in {}", abin.display());
         } else {
-            abin::build(options.debug, &abin)?;
+            abin::build(&options)?;
         }
         let built = |name: &str| {
             options

@@ -19,7 +19,9 @@ types (`lookup`, `forget`, `getattr`, `readdir`, `read`), and
 `FsDevice::new_external(tag, fs)`, a virtio-fs device whose server is that tree rather than
 the passthrough of a host directory. The guest mounts it under its tag like any other share.
 An error is the host's errno; files are `0444`, directories `0555`, and the guest may cache
-what it was told for a second. It touches `src/devices/src/virtio/fs/` (`external.rs` is new)
+what it was told for a second. Its requests are answered on the device's worker, never on the
+vCPU that asked, as a directory's are through the synchronous queues: a store may wait on a
+network. It touches `src/devices/src/virtio/fs/` (`external.rs` is new)
 and `src/libkrun/src/api/device_builders.rs`.
 
 `Served` (virtx-uvm/src/volume/served.rs) is `virtx-uvm`'s `ExternalFs`: it keeps the
@@ -31,17 +33,17 @@ runtime of its own, since libkrun calls in from its own threads.
 When upstream has a virtio-fs device an embedder serves itself.
 Nothing upstream does, so this stays until it is taken there.
 ---
- src/devices/src/virtio/fs/device.rs    |  17 +-
+ src/devices/src/virtio/fs/device.rs    |  19 +-
  src/devices/src/virtio/fs/external.rs  | 328 +++++++++++++++++++++++++
  src/devices/src/virtio/fs/mod.rs       |   2 +
  src/devices/src/virtio/fs/worker.rs    |  10 +
  src/libkrun/src/api/device_builders.rs |   9 +
  src/libkrun/src/api/mod.rs             |   2 +
- 6 files changed, 364 insertions(+), 4 deletions(-)
+ 6 files changed, 366 insertions(+), 4 deletions(-)
  create mode 100644 src/devices/src/virtio/fs/external.rs
 
 diff --git a/src/devices/src/virtio/fs/device.rs b/src/devices/src/virtio/fs/device.rs
-index 75720dd2..0d085cbc 100644
+index 75720dd2..636f291d 100644
 --- a/src/devices/src/virtio/fs/device.rs
 +++ b/src/devices/src/virtio/fs/device.rs
 @@ -22,6 +22,7 @@ use super::super::{
@@ -68,7 +70,16 @@ index 75720dd2..0d085cbc 100644
              worker_thread: None,
              worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
              exit_code: None,
-@@ -312,6 +315,11 @@ impl Fs {
+@@ -198,6 +201,8 @@ impl Fs {
+ 
+     /// Set the synchronous queue count before creating the MMIO transport.
+     pub fn set_num_sync_queues(&mut self, count: u32) {
++        // An `ExternalFs` may wait on a network, which would hold the vCPU that asked.
++        let count = if self.external.is_some() { 0 } else { count };
+         self.config.num_sync_queues = count.to_le();
+         self.queue_configs.resize(
+             self.first_sync_queue() + count as usize,
+@@ -312,6 +317,11 @@ impl Fs {
          Some(cfg.export_fsid)
      }
  
@@ -80,7 +91,7 @@ index 75720dd2..0d085cbc 100644
      pub fn add_virtual_entry(&mut self, entry: VirtualDirEntry<'static>) {
          self.virtual_entries.push(entry);
      }
-@@ -417,8 +425,9 @@ impl VirtioDevice for Fs {
+@@ -417,8 +427,9 @@ impl VirtioDevice for Fs {
  
          let inode_alloc = Arc::new(InodeAllocator::new());
          let virtual_entries = self.virtual_entries.clone();
@@ -92,7 +103,7 @@ index 75720dd2..0d085cbc 100644
                  let inner =
                      PassthroughFsRo::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
                          error!("virtio_fs: failed to create passthrough fs: {e}");
-@@ -431,7 +440,7 @@ impl VirtioDevice for Fs {
+@@ -431,7 +442,7 @@ impl VirtioDevice for Fs {
                      self.exit_code.clone(),
                  )))
              }
@@ -101,7 +112,7 @@ index 75720dd2..0d085cbc 100644
                  let inner = PassthroughFs::new(cfg.clone(), inode_alloc.clone()).map_err(|e| {
                      error!("virtio_fs: failed to create passthrough fs: {e}");
                      ActivateError::BadActivate
-@@ -443,7 +452,7 @@ impl VirtioDevice for Fs {
+@@ -443,7 +454,7 @@ impl VirtioDevice for Fs {
                      self.exit_code.clone(),
                  )))
              }

@@ -5,9 +5,9 @@
 # Windows, and a release or a bottle is whatever the packager built rather than the tag
 # pinned below.
 #
-# **Patched** with `3rdparty/_patches/libkrunfw/`, applied to the clone of the tag. A
-# kernel is the tag, the kernel commit below and those patches: any of them changing builds
-# it again from a new tree.
+# **Patched** with `3rdparty/_patches/libkrunfw/`, applied to the clone of the tag, and with
+# its `linux/`, applied to the kernel's source. A kernel is the tag, the kernel commit below
+# and those patches: any of them changing builds it again from a new tree.
 #
 # **Not below v5.6.2.** Before it, the x86_64 config had `CONFIG_MTRR` off, and
 # `CONFIG_X86_PAT` is `def_bool y` with `depends on MTRR`, so PAT went with it. A guest
@@ -41,7 +41,7 @@
 #   microVM; its native macOS build needs a case-sensitive volume and GNU tools besides.
 #
 # In the container the kernel tree lives in a named volume, not in the bind-mounted
-# `build/`. Docker Desktop shares host directories over VirtioFS, and untarring a kernel
+# `build/`. Docker Desktop shares host directories over VirtioFS, and unpacking a kernel
 # there fails intermittently -- tar sees directories change inode under it ("Directory
 # renamed before its status could be extracted") or fails to replace a symlink
 # ("Operation not supported"). Only the results cross the bind mount: the library into
@@ -51,15 +51,11 @@ set -eu
 
 # Pinned for the same reason the submodules are: the kernel config and the ABI version
 # have to match what libkrun expects (KRUNFW_NAME, ABI 6).
-LIBKRUNFW_TAG="${LIBKRUNFW_TAG:-v6.0.0}"
-# The kernel's source, a commit of libkrun/linux. The tag's Makefile fetches the head of a
-# branch (`libkrunfw-linux-7.3.x`), which moves, so the tag alone does not name a kernel;
-# this is the head that branch had when the tag was cut, given to make in place of the
-# branch's tarball. Upstream tags such a commit (`v5.6.4-6.12.115` for 6.12) only later, and
-# until then a force-push to the branch can take this one from GitHub's archives.
-LIBKRUNFW_KERNEL="${LIBKRUNFW_KERNEL:-68236f25ff94d308744506a41071f9e5bea49e88}"
-KERNEL_REMOTE="https://github.com/libkrun/linux/archive/$LIBKRUNFW_KERNEL.tar.gz"
-KERNEL_TARBALL="tarballs/linux-$LIBKRUNFW_KERNEL.tar.gz"
+LIBKRUNFW_TAG="${LIBKRUNFW_TAG:-v6.1.1}"
+# The kernel's source, a commit of libkrun/linux: the one the tag its Makefile clones
+# (`KERNEL_TAG`, `v6.1.1-7.3.8`) names. A tag can be moved, so a clone at another commit is
+# refused.
+LIBKRUNFW_KERNEL="${LIBKRUNFW_KERNEL:-b950734b8c1c191ad13e7e23e46eb1ac686a20b3}"
 KERNEL_SOURCES="linux-$LIBKRUNFW_KERNEL"
 IMAGE="${LIBKRUNFW_IMAGE:-ubuntu:24.04}"
 
@@ -67,11 +63,12 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD="$ROOT/build/libkrunfw-build"
 PREFIX="$ROOT/build/krunfw"
 PATCHES="$ROOT/3rdparty/_patches/libkrunfw"
+KERNEL_PATCHES="$PATCHES/linux"
 
 # What a kernel is built from: the tag, the kernel commit and the patches, which `.virtx-tree`
 # records in the clone and the container's copy of it, and `.virtx-tree-$TARGET` beside each
 # target's library.
-TREE="$LIBKRUNFW_TAG $LIBKRUNFW_KERNEL $(cat "$PATCHES"/*.patch 2>/dev/null | cksum | cut -d' ' -f1)"
+TREE="$LIBKRUNFW_TAG $LIBKRUNFW_KERNEL $(cat "$PATCHES"/*.patch "$KERNEL_PATCHES"/*.patch 2>/dev/null | cksum | cut -d' ' -f1)"
 
 case "$(uname -s)" in
     Linux) HOST=linux ;;
@@ -92,14 +89,9 @@ esac
 # arm64 Linux machine.
 TARGET="${LIBKRUNFW_TARGET:-$HOST}"
 
-# The kernel tree's volume. Windows' has one of its own: its kernel is configured from
-# another file (`config-libkrunfw-windows_x86_64`), and the Makefile copies a config in only
-# when it unpacks a tree -- so a tree shared with the Linux build would keep the Linux one.
-# macOS and Linux share, since on one architecture they build the same kernel.
-case "$TARGET" in
-    windows) VOLUME="${LIBKRUNFW_VOLUME:-virtx-uvm-libkrunfw-windows}" ;;
-    *) VOLUME="${LIBKRUNFW_VOLUME:-virtx-uvm-libkrunfw}" ;;
-esac
+# The kernel tree's volume, shared by every target: on one architecture they build the same
+# kernel.
+VOLUME="${LIBKRUNFW_VOLUME:-virtx-uvm-libkrunfw}"
 
 # What the library is called. The Linux name carries the ABI version (`libkrunfw.so.6`,
 # renamed so below), so it is matched rather than named.
@@ -143,6 +135,12 @@ if [ "$(cat "$BUILD/libkrunfw/.virtx-tree" 2>/dev/null)" != "$TREE" ]; then
         [ -e "$patch" ] || continue
         git -C "$BUILD/libkrunfw" apply "$patch"
     done
+    # Beside what they are applied to, since the kernel's source is cloned in the container.
+    mkdir "$BUILD/libkrunfw/kernel-patches"
+    for patch in "$KERNEL_PATCHES"/*.patch; do
+        [ -e "$patch" ] || continue
+        cp "$patch" "$BUILD/libkrunfw/kernel-patches/"
+    done
     echo "$TREE" > "$BUILD/libkrunfw/.virtx-tree"
 fi
 
@@ -178,22 +176,31 @@ fi
 
 cd "$SRC"
 # The tree is shared by the targets one tag, kernel commit and patches build, so a library
-# another target linked here would be copied out with this one's.
-rm -f libkrunfw*
-# The kernel's source is fetched here, since make's own rule tries once and saves an error's
-# body as the tarball, which the volume keeps and the next build fails on. `--retry-all-errors`
-# retries a download cut short too. Without `-f` it leaves a 404 alone, and `gzip -t` fails on
-# the body that came with it.
-if ! gzip -t "$KERNEL_TARBALL" 2>/dev/null; then
-    mkdir -p tarballs
-    curl -SL --no-progress-meter --retry 8 --retry-all-errors --connect-timeout 30 \
-        --speed-limit 1024 --speed-time 60 -w 'HTTP %{http_code}\n' \
-        -o "$KERNEL_TARBALL" "$KERNEL_REMOTE"
-    gzip -t "$KERNEL_TARBALL"
+# another target linked here would be copied out with this one's, and the `kernel.c` made for
+# it, aligned as its host has it, linked into this one's.
+rm -f libkrunfw* kernel.c
+# The kernel's source is cloned by make's own rule, which configures it too, and tried again
+# here, since the rule tries once and leaves what a cut clone made.
+if [ "$(git -C "$KERNEL_SOURCES" rev-parse HEAD 2>/dev/null)" != "$KERNEL_COMMIT" ]; then
+    for wait in 5 15 45 0; do
+        rm -rf "$KERNEL_SOURCES"
+        make KERNEL_SOURCES="$KERNEL_SOURCES" "$KERNEL_SOURCES" && break
+        [ "$wait" != 0 ] || exit 1
+        sleep "$wait"
+    done
+    at="$(git -C "$KERNEL_SOURCES" rev-parse HEAD)"
+    if [ "$at" != "$KERNEL_COMMIT" ]; then
+        rm -rf "$KERNEL_SOURCES"
+        echo "libkrunfw's kernel tag is at $at, not the pinned $KERNEL_COMMIT" >&2
+        exit 1
+    fi
+    for patch in kernel-patches/*.patch; do
+        [ -e "$patch" ] || continue
+        git -C "$KERNEL_SOURCES" apply "$SRC/$patch" || { rm -rf "$KERNEL_SOURCES"; exit 1; }
+    done
 fi
 # bin2cbundle.py needs pyelftools; the kernel build needs the rest.
-make KERNEL_REMOTE="$KERNEL_REMOTE" KERNEL_TARBALL="$KERNEL_TARBALL" \
-    KERNEL_SOURCES="$KERNEL_SOURCES" ${MAKE_ARGS:-} -j"$(nproc)"
+make KERNEL_SOURCES="$KERNEL_SOURCES" ${MAKE_ARGS:-} -j"$(nproc)"
 cp -v libkrunfw* /out/ 2>/dev/null || true
 if [ -n "${COPY_BACK:-}" ]; then
     cp -v $COPY_BACK /build/libkrunfw/
@@ -204,8 +211,7 @@ EOF
     # is what stops it turning the container-side ones into Windows paths.
     MSYS_NO_PATHCONV=1 docker run --rm \
         -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
-        -e KERNEL_REMOTE="$KERNEL_REMOTE" \
-        -e KERNEL_TARBALL="$KERNEL_TARBALL" \
+        -e KERNEL_COMMIT="$LIBKRUNFW_KERNEL" \
         -e KERNEL_SOURCES="$KERNEL_SOURCES" \
         -e MAKE_ARGS="${MAKE_ARGS:-}" \
         -e COPY_BACK="${COPY_BACK:-}" \

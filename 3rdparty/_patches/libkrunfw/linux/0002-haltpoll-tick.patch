@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khj809 <onsealeatang@gmail.com>
+Date: Tue, 29 Dec 2026 07:20:00 +0900
+Subject: haltpoll-tick: a guest that polls before it halts keeps the tick through a short halt
+
+## Why virtx needs it
+
+`virtx-uvm/src/machine/boot.rs` has an idle vCPU of a guest on KVM poll for up to 25 us before it halts, with the kernel's `cpuidle_haltpoll`. That driver's governor stops the scheduler's tick at every halt, and the vCPU starts it again as it wakes. Each is a write of the timer's MSR, which exits to the host, and under nested virtualization to the outer hypervisor: a wait of 50 to 200 us, too long to be polled through and too short for the tick to matter, took 10 to 20% longer than without the driver.
+
+## What it changes
+
+The governor stops the tick only once it has ended the CPU's last halt, as the idle loop itself does where no driver is loaded (`cpuidle_idle_call` in `kernel/sched/idle.c`). A CPU with nothing to do then wakes once more, within a tick, before it stops it.
+
+## When it can go
+
+When the governor keeps the tick through a short halt itself, or the kernel has another way for a guest's idle CPU to poll that does.
+---
+ drivers/cpuidle/governors/haltpoll.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/cpuidle/governors/haltpoll.c b/drivers/cpuidle/governors/haltpoll.c
+index b367d10..c33eb71 100644
+--- a/drivers/cpuidle/governors/haltpoll.c
++++ b/drivers/cpuidle/governors/haltpoll.c
+@@ -40,6 +40,9 @@ module_param(guest_halt_poll_grow_start, uint, 0644);
+ static bool guest_halt_poll_allow_shrink __read_mostly = true;
+ module_param(guest_halt_poll_allow_shrink, bool, 0644);
+ 
++/* Whether the tick ended the CPU's last halt */
++static DEFINE_PER_CPU(bool, woken_by_tick);
++
+ /**
+  * haltpoll_select - selects the next idle state to enter
+  * @drv: cpuidle driver containing state data
+@@ -55,6 +58,13 @@ static int haltpoll_select(struct cpuidle_driver *drv,
+ 		return 0;
+ 	}
+ 
++	/*
++	 * The tick is stopped once it has ended a halt, as where no driver is
++	 * loaded: stopping it for a short halt and starting it again are each
++	 * an exit to the host.
++	 */
++	*stop_tick = __this_cpu_read(woken_by_tick);
++
+ 	if (dev->poll_limit_ns == 0)
+ 		return 1;
+ 
+@@ -119,8 +129,10 @@ static void haltpoll_reflect(struct cpuidle_device *dev, int index)
+ {
+ 	dev->last_state_idx = index;
+ 
+-	if (index != 0)
++	if (index != 0) {
++		__this_cpu_write(woken_by_tick, tick_nohz_idle_got_tick());
+ 		adjust_poll_limit(dev, dev->last_residency_ns);
++	}
+ }
+ 
+ /**

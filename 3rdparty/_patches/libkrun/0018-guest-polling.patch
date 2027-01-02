@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: khj809 <onsealeatang@gmail.com>
+Date: Tue, 29 Dec 2026 07:02:21 +0900
+Subject: guest-polling: a guest that polls before it halts leaves the host's own polling on
+
+## Why virtx needs it
+
+`virtx-uvm/src/machine/boot.rs` has an idle vCPU of a guest on KVM poll for up to 25 us before it halts, with the kernel's `cpuidle_haltpoll`. As that driver starts it turns the host's own halt polling off for the vCPU, through an MSR it is told of in CPUID (`KVM_FEATURE_POLL_CONTROL`), since it takes itself to replace it. At 25 us it does not: what a vCPU waits longer for, such as a disk's answer, would then find it halted with no one polling, and be slower to go on than without the driver.
+
+With the patch the guest is not told of the MSR, and the host polls as it does for any guest.
+
+## When it can go
+
+When libkrun lets its embedder say which of KVM's features a guest is told of, or the driver has an option to leave the host's polling on.
+---
+ src/cpuid/src/cpu_leaf.rs           |  9 +++++++++
+ src/cpuid/src/transformer/amd.rs    |  2 ++
+ src/cpuid/src/transformer/common.rs | 12 ++++++++++++
+ src/cpuid/src/transformer/intel.rs  |  2 ++
+ 4 files changed, 25 insertions(+)
+
+diff --git a/src/cpuid/src/cpu_leaf.rs b/src/cpuid/src/cpu_leaf.rs
+index baf7955b..514ed8cb 100644
+--- a/src/cpuid/src/cpu_leaf.rs
++++ b/src/cpuid/src/cpu_leaf.rs
+@@ -257,6 +257,15 @@ pub mod leaf_0xd {
+     }
+ }
+ 
++#[cfg(not(feature = "tdx"))]
++pub mod leaf_0x40000001 {
++    pub const LEAF_NUM: u32 = 0x4000_0001;
++
++    pub mod eax {
++        pub const POLL_CONTROL_BITINDEX: u32 = 12;
++    }
++}
++
+ pub mod leaf_0x80000000 {
+     pub const LEAF_NUM: u32 = 0x8000_0000;
+ 
+diff --git a/src/cpuid/src/transformer/amd.rs b/src/cpuid/src/transformer/amd.rs
+index d8c4b642..fce3ea03 100644
+--- a/src/cpuid/src/transformer/amd.rs
++++ b/src/cpuid/src/transformer/amd.rs
+@@ -152,6 +152,8 @@ impl CpuidTransformer for AmdCpuidTransformer {
+             leaf_0x80000008::LEAF_NUM => Some(amd::update_amd_features_entry),
+             leaf_0x8000001d::LEAF_NUM => Some(amd::update_extended_cache_topology_entry),
+             leaf_0x8000001e::LEAF_NUM => Some(amd::update_extended_apic_id_entry),
++            #[cfg(not(feature = "tdx"))]
++            leaf_0x40000001::LEAF_NUM => Some(common::update_kvm_features_entry),
+             0x8000_0002..=0x8000_0004 => Some(common::update_brand_string_entry),
+             _ => None,
+         }
+diff --git a/src/cpuid/src/transformer/common.rs b/src/cpuid/src/transformer/common.rs
+index 0767334f..4f177d7b 100644
+--- a/src/cpuid/src/transformer/common.rs
++++ b/src/cpuid/src/transformer/common.rs
+@@ -40,6 +40,18 @@ pub fn update_invariant_tsc_entry(
+     Ok(())
+ }
+ 
++/// Leaves the guest no way to turn off the host's halt polling.
++#[cfg(not(feature = "tdx"))]
++pub fn update_kvm_features_entry(
++    entry: &mut kvm_cpuid_entry2,
++    _vm_spec: &VmSpec,
++) -> Result<(), Error> {
++    use crate::cpu_leaf::leaf_0x40000001::*;
++
++    entry.eax.write_bit(eax::POLL_CONTROL_BITINDEX, false);
++    Ok(())
++}
++
+ pub fn update_feature_info_entry(
+     entry: &mut kvm_cpuid_entry2,
+     vm_spec: &VmSpec,
+diff --git a/src/cpuid/src/transformer/intel.rs b/src/cpuid/src/transformer/intel.rs
+index 73f0e5bf..13123a17 100644
+--- a/src/cpuid/src/transformer/intel.rs
++++ b/src/cpuid/src/transformer/intel.rs
+@@ -200,6 +200,8 @@ impl CpuidTransformer for IntelCpuidTransformer {
+             leaf_0xd::LEAF_NUM => Some(intel::update_0xd_for_tdx),
+             #[cfg(feature = "tdx")]
+             0x4000_0001 => Some(intel::update_kvm_features),
++            #[cfg(not(feature = "tdx"))]
++            leaf_0x40000001::LEAF_NUM => Some(common::update_kvm_features_entry),
+             0x8000_0002..=0x8000_0004 => Some(common::update_brand_string_entry),
+             leaf_0x80000007::LEAF_NUM => Some(common::update_invariant_tsc_entry),
+             _ => None,

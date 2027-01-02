@@ -3451,6 +3451,35 @@ async fn a_guest_s_kernel_boots_seeded(home: Home) {
     close(sandbox).await;
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn an_idle_vcpu_polls_for_25_us_and_leaves_the_host_s_polling_on(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let ask = "cat /sys/devices/system/cpu/cpuidle/current_driver \
+        /sys/module/haltpoll/parameters/guest_halt_poll_ns; \
+        dmesg | grep -o 'host does not support poll control'";
+    let (lines, _) = run(&sandbox, &["sh", "-c", ask], None).await.unwrap();
+    assert_eq!(
+        lines,
+        ["haltpoll", "25000", "host does not support poll control"]
+    );
+    close(sandbox).await;
+}
+
+/// A thousand waits of a millisecond, far less than a tick is long: few of them stop it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn an_idle_vcpu_keeps_the_tick_through_a_short_wait(home: Home) {
+    let sandbox = home.sandbox(&small(), None).await;
+    let wait = "stopped() { awk '/\\.idle_sleeps/ { n += $3 } END { print n }' /proc/timer_list; }
+        mkfifo /tmp/silent && exec 3<>/tmp/silent
+        before=$(stopped)
+        for i in $(seq 1000); do read -t 0.001 -u 3 line; done
+        echo $(($(stopped) - before))";
+    let (lines, _) = run(&sandbox, &["sh", "-c", wait], None).await.unwrap();
+    let stopped: u32 = lines.concat().parse().unwrap();
+    assert!(stopped < 600, "{stopped}");
+    close(sandbox).await;
+}
+
 /// An i386 ELF that is `exit(42)` through `int 0x80` and nothing else: a 32-bit program that
 /// needs no libc of an image's.
 #[cfg(target_arch = "x86_64")]
@@ -3659,6 +3688,37 @@ async fn a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go(home: Hom
     assert!(in_use());
     close(reader).await;
     home.volumes.remove("data").unwrap();
+}
+
+/// A sandbox's requests to a volume are done by the vCPU that asks, with no interrupt to say so,
+/// but for one that may take as long as a file is large, such as an `fsync`: its vCPU would run
+/// nothing else until it was done.
+async fn a_volume_s_requests_are_done_by_the_vcpu_that_asks_but_the_long_ones(home: Home) {
+    home.volumes.create("here").unwrap();
+    let args = SandboxCreateArgs {
+        volumes: vec![VolumeMount {
+            volume: Some("here".into()),
+            path: "/here".into(),
+            readonly: false,
+        }],
+        ..small()
+    };
+    let sandbox = home.sandbox(&args, None).await;
+    let count = "shares=\" $(cd /sys/bus/virtio/drivers/virtiofs && echo virtio*) \"
+        interrupts() {
+            awk -v shares=\"$shares\" 'index(shares, \" \" $NF \" \") { for (i = 2; i < NF; i++) if ($i ~ /^[0-9]+$/) n += $i }
+                END { print n + 0 }' /proc/interrupts
+        }
+        before=$(interrupts)
+        dd if=/dev/zero of=/here/small bs=1k count=1000 2>/dev/null
+        written=$(interrupts)
+        for i in $(seq 100); do echo $i >> /here/synced; fsync /here/synced; done
+        synced=$(interrupts)
+        [ $((written - before)) -lt 100 ] && echo written
+        [ $((synced - written)) -ge 100 ] && echo synced";
+    let (lines, _) = run(&sandbox, &["sh", "-c", count], None).await.unwrap();
+    assert_eq!(lines, ["written", "synced"]);
+    close(sandbox).await;
 }
 
 /// A volume's file that a write through `>` empties keeps its owner and mode: the guest's
@@ -5168,6 +5228,7 @@ fn main() -> ExitCode {
         a_machine_that_did_not_start_tells_why_without_this_host_s_paths,
         a_sandbox_sees_a_file_replaced_through_the_volume_it_mounts,
         a_volume_two_sandboxes_mount_is_shared_and_held_until_both_go,
+        a_volume_s_requests_are_done_by_the_vcpu_that_asks_but_the_long_ones,
         a_sandbox_mounting_many_volumes_reaches_each,
         a_parked_sandbox_holds_its_volume_against_removal,
         a_volume_mounted_over_etc_is_left_without_a_resolver_file,
@@ -5192,6 +5253,12 @@ fn main() -> ExitCode {
     // The x86_64 kernels are seeded by their CPU.
     #[cfg(target_arch = "aarch64")]
     beside.extend(tests![a_guest_s_kernel_boots_seeded]);
+    // Only a guest of KVM's polls.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    beside.extend(tests![
+        an_idle_vcpu_polls_for_25_us_and_leaves_the_host_s_polling_on,
+        an_idle_vcpu_keeps_the_tick_through_a_short_wait,
+    ]);
     // A machine measures itself on Linux and macOS alone.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     beside.extend(tests![

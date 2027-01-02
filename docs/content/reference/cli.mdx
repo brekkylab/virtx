@@ -88,7 +88,7 @@ Each sign-in command acts on one provider, chosen in this order:
 
 `virtx login <the server's URL>` asks the server which provider to sign in to and as which client: the `issuer` and `client_id` of its `oidc`. `--issuer` (`$VIRTX_OIDC_ISSUER`) and `--client-id` (`$VIRTX_OIDC_CLIENT_ID`) name the two without asking a server, and `--client-secret` (`$VIRTX_OIDC_CLIENT_SECRET`) gives the secret of a provider that has one for its public clients.
 
-`virtx token` prints the ID token, which the server checks against the provider's keys. `virtx logout` asks the provider to end the session, where the provider takes that.
+`virtx token` prints the ID token, which the server checks against the provider's keys. `virtx logout` asks the provider to end the session, where the provider takes that. If the provider can't be reached or refuses, the command says so and exits with `1`. The session is forgotten on this machine all the same.
 
 The session is kept under `~/.config/virtx/`. The refresh token and the ID token last issued are kept in files, beside `oidc.json`, which holds the provider last signed in to, with its client secret if one was given. The token files are named for the client and the provider: `virtx@idp.example.token` and `virtx@idp.example.id` for the `oidc` of the server in [Running your own server](/docs/tutorials/self-hosting/#configure).
 
